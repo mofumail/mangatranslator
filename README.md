@@ -92,9 +92,10 @@ works like a scanlation team:
    flagged), runs a consistency pass and exports.
 
 [`docs/agents/`](docs/agents) has Claude Code agent definitions for the translator and the
-letterers, limited to the studio tools each needs (copy them into the agent session's
-`.claude/agents/`): a subagent then starts without Claude Code's general-purpose tools, which in
-run 3 were most of each worker's tokens. [`eval/usage.py`](eval/usage.py) reports what a run cost
+letterers, limited to the studio tools each needs: a subagent then starts without Claude Code's
+general-purpose tools, which in run 3 were most of each worker's tokens. Link them into your
+user-level agents so every Claude Code session has them, and edits here reach them:
+`mkdir -p ~/.claude/agents && ln -sf "$PWD"/docs/agents/*.md ~/.claude/agents/`. [`eval/usage.py`](eval/usage.py) reports what a run cost
 from Claude Code's transcripts.
 
 ## The tools
