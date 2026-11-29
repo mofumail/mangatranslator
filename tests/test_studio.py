@@ -211,3 +211,19 @@ def test_hints_flag_text_touching_its_bubble_and_short_text_left_small():
     assert _hint(region(kind="bubble", margin=4.0, fill=0.5)) is None
     assert _hint(region(kind="outside", margin=0.0, fill=0.5)) is None  # text on the art: no edge
     assert "bigger scale" in str(_hint(region(kind="bubble", margin=9.0, fill=0.1)))
+
+
+def test_the_consistency_pass_reads_a_sentence_across_linked_bubbles_and_line_breaks():
+    """Run 3: three false warnings, a name broken by \\n and a term whose source and English sat
+    in different halves of a linked sentence."""
+    from mangatl.studio.workspace import sentences
+
+    regions = [
+        ("001", {"id": "r1", "ocr": "トルティ", "translation": "Mister", "linked_with": ["r2"]}),
+        ("001", {"id": "r2", "ocr": "ヤーノ様", "translation": "Tortiyano!", "linked_with": ["r1"]}),
+        ("001", {"id": "r3", "ocr": "毒だ", "translation": "It's\nnerve\npoison"}),
+    ]
+    assert sentences(regions) == [
+        ("001", "r1+r2", "トルティヤーノ様", "Mister Tortiyano!"),
+        ("001", "r3", "毒だ", "It's nerve poison"),
+    ]

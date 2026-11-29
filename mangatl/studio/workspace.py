@@ -1109,21 +1109,21 @@ class StudioProject:
                 ]
         missing, variants, honorifics, problems = [], defaultdict(set), [], []
         no_speaker = [f"{p} {r['id']}" for p, r in regions if r["kind"] == "bubble" and not r.get("speaker")]
+        units = sentences(regions)
         for e in self.glossary():
             english = e["english"]
             word = re.compile(rf"\b{re.escape(english)}\b", re.I)
             variant = re.compile(rf"\b{re.escape(english)}(\w+)\b", re.I)
-            for p, r in regions:
-                if e["source"] in (r["ocr"] or "") and r["translation"] and not word.search(r["translation"]):
-                    missing.append(
-                        f"{p} {r['id']}: source has {e['source']} but not '{english}': {r['translation']}"
-                    )
-                for m in variant.finditer(r["translation"] or ""):
-                    variants[english].add(f"{m.group(0)} ({p} {r['id']})")
+            for p, ids, source, text in units:
+                if e["source"] in source and text and not word.search(text):
+                    missing.append(f"{p} {ids}: source has {e['source']} but not '{english}': {text}")
+                for m in variant.finditer(text):
+                    variants[english].add(f"{m.group(0)} ({p} {ids})")
         hon = re.compile(r"\b\w+-(san|kun|chan|sama|senpai|sensei|dono|tan)\b", re.I)
+        for p, ids, _, text in units:
+            for m in hon.finditer(text):
+                honorifics.append(f"{p} {ids}: {m.group(0)}")
         for p, r in regions:
-            for m in hon.finditer(r["translation"] or ""):
-                honorifics.append(f"{p} {r['id']}: {m.group(0)}")
             if r.get("problem"):
                 problems.append(f"{p} {r['id']}: {r['problem']}")
         speakers: dict[str, int] = defaultdict(int)
@@ -1195,6 +1195,24 @@ class StudioProject:
     def regions_for_overlay(self, page_id: str) -> tuple[tuple[int, int], list[dict]]:
         info = self.page_info(page_id)
         return tuple(info["size"]), info["regions"]  # type: ignore[return-value]
+
+
+def sentences(regions: list[tuple[str, dict]]) -> list[tuple[str, str, str, str]]:
+    """(page, ids, source, English) per sentence: linked bubbles together, in reading order, line
+    breaks read as spaces; what the consistency pass checks names and terms in."""
+    groups: dict[tuple[str, str], list[dict]] = {}
+    for page, r in regions:
+        key = "+".join(sorted([r["id"], *r.get("linked_with", [])]))
+        groups.setdefault((page, key), []).append(r)
+    return [
+        (
+            page,
+            "+".join(r["id"] for r in rs),
+            "".join(r["ocr"] or "" for r in rs),
+            re.sub(r"\s+", " ", " ".join(r["translation"] or "" for r in rs)).strip(),
+        )
+        for (page, _), rs in groups.items()
+    ]
 
 
 def _set_field(item: dict, key: str, value) -> None:
