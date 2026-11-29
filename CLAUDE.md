@@ -29,14 +29,16 @@ uv run python eval/rebuild_check.py eval/runs/X                                 
 - The harness must report zero differences unless a change is meant to alter output (then take a
   new `ref` and say so). Variants are runs with `--set` overrides checked against their own
   references: `ref-redraw` (`typesetting.sfx=redraw`), `ref-keep` (`ocr.keep_other_language=true`,
-  `--fixtures eval/fixtures/keep`), `ref-budget` (`runtime.vram_budget_mb=1200`, must equal `ref`), `ref-auto`
-  (`typesetting.auto_lettering=true` with a `shout` preset: the studio's routine lettering);
+  `--fixtures eval/fixtures/keep`), `ref-budget` (`runtime.vram_budget_mb=1200`, must equal `ref`), `ref-grow`
+  (`typesetting.grow_short_text=true`: the studio's one automatic lettering choice);
   `check --against ref-keep` reuses its overrides and fixtures. See `eval/README.md`.
 - CI runs ruff, pyright and the light tests with a minimal package set (see
   `.github/workflows/ci.yml`): light tests must not import torch or cv2.
 
 ## Gotchas
-- Token cost is a design constraint (#34): every agent re-reads the tool list and all earlier
+- Token cost is a design constraint (#34), measured with `eval/usage.py` on the run's Claude Code
+  transcripts (run 3: 24.5M tokens, 94% cache reads; half the workers' tokens were their 30.7k
+  startup context re-read on every request): every agent re-reads the tool list and all earlier
   results on each call. Tool results go through `agent_page` / `agent_region` (no empty fields,
   no defaults, each problem once, edits return only what changed); keep tool descriptions short
   and don't add a tool where a parameter of an existing one does.
@@ -47,9 +49,11 @@ uv run python eval/rebuild_check.py eval/runs/X                                 
   (`mangatl/project/model.py` Region) and in `stages.TEXT_STAGE_KEYS`, so they survive re-preparation.
 - Fonts `fonts/CC Wild Words` and `fonts/Anime Ace` are licensed, user-supplied and gitignored; the
   studio's default style sheet uses them. Comic Neue and Bangers are bundled (OFL).
-- The studio's lettering defaults (presets, em dash, synthetic styles, `auto_lettering`) are off in
-  the harness (`PLAIN`) and the studio GPU test, so a page can be compared pixel for pixel with
-  the harness output; `ref-auto` covers `auto_lettering`.
+- The studio's lettering defaults (presets, em dash, synthetic styles, `grow_short_text`) are off
+  in the harness (`PLAIN`) and the studio GPU test, so a page can be compared pixel for pixel with
+  the harness output; `ref-grow` covers `grow_short_text`.
+- Lettering decisions belong to the agent, as to a professional letterer: the studio measures and
+  fits sizes, it doesn't choose presets or stack letters on its own (`LetterStyle.layout`).
 - skia's bundled fontconfig prints "Fontconfig error" lines at start; entry points call
   `mangatl.typeset.fontconfig.start_fontconfig_quietly()` first. Never pipe fd 2 through a Python
   thread (it deadlocks on the GIL).

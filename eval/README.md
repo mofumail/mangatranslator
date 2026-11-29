@@ -38,11 +38,23 @@ uv run python eval/rebuild_check.py eval/runs/x             # every page rebuilt
   `run --name ref-keep --sets djn --set ocr.keep_other_language=true --fixtures eval/fixtures/keep`
   (keeping the other-language block changes the translations, so this variant has its own fixtures),
   `run --name ref-budget --sets om10,ch6 --set runtime.vram_budget_mb=1200`,
-  `run --name ref-auto --sets om10,ch6 --set typesetting.auto_lettering=true --set 'typesetting.presets={"shout":{"bold":true,"scale":1.3}}'`.
-- The studio's lettering defaults (presets, em dash, synthetic styles, auto lettering) are off in
-  harness runs, so the fixtures decide all styling; `ref-auto` turns the routine lettering on.
+  `run --name ref-grow --sets om10,ch6 --set typesetting.grow_short_text=true`.
+- The studio's lettering defaults (presets, em dash, synthetic styles, growing short text) are off
+  in harness runs, so the fixtures decide all styling; `ref-grow` turns growing short text on.
 - `fixtures --from RUN` writes the fixtures from a run's projects (one region per line). The
   fixtures of `om10` and `strip` are in git; those of the local-only sets (`ch6`, `djn`, and
   `keep/djn`) are not.
 - `meta.json` in each run records the git commit, whether the tree was dirty, the overrides, the
   fixtures and the model files with their sizes. Runs live in `runs/` (git-ignored).
+
+## Token usage of a studio run
+
+`eval/usage.py` reads a Claude Code session transcript (the coordinator's, with its subagents'
+transcripts beside it) and adds up what the run cost: per agent the requests, total tokens,
+cache reads, output, the startup context (system prompt, tools, task) and final context, and per
+tool what its results cost, including their re-reads on every later request.
+
+```bash
+uv run python eval/usage.py ~/.claude/projects/<project-dir>/<session>.jsonl
+```
+
