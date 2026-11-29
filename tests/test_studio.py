@@ -182,3 +182,24 @@ def test_page_notes_go_to_their_page(tmp_path):
     assert p.page_notes() == {}
     with pytest.raises(ValueError, match="no page"):
         p.update_notes("x", "replace", page="9")
+
+
+def test_the_agent_definitions_name_real_tools():
+    """docs/agents: the translator's and letterer's tool lists are tools the studio has."""
+    from mcp import Client
+
+    from mangatl.studio import tools
+
+    class NoStudio:
+        projects: dict = {}
+
+    async def listed():
+        async with Client(tools.build(NoStudio())) as c:  # type: ignore[arg-type]
+            return {t.name for t in (await c.list_tools()).tools}
+
+    names = asyncio.run(listed())
+    root = Path(__file__).resolve().parent.parent / "docs/agents"
+    for f in sorted(root.glob("*.md")):
+        listed_tools = next(line for line in f.read_text().splitlines() if line.startswith("tools:"))
+        wanted = {t.strip().removeprefix("mcp__mangatl-studio__") for t in listed_tools[6:].split(",")}
+        assert wanted <= names, (f.name, wanted - names)
