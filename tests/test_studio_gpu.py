@@ -67,6 +67,18 @@ def test_an_agent_translates_a_page_over_mcp(tmp_path):
             _, text = await call("project_status", project=pid, wait_seconds=600)
             assert next(p for p in json.loads(text)["pages"] if p["page"] == PAGE)["draft"] == "drafted"
 
+            # the translator's pass: the script for the page, then what still needs work
+            _, text = await call("get_script", project=pid, pages=[PAGE])
+            assert "(panel" in text and " ~" in text
+            _, text = await call(
+                "set_script", project=pid, pages={PAGE: {"translations": translations}}, worker="translator"
+            )
+            done = json.loads(text)[PAGE]
+            assert (
+                done["translated"] == f"{len(translations)}/{len(translations)}"
+                and "untranslated" not in done
+            )
+
             _, text = await call("start_pages", project=pid, pages=[PAGE], worker="page-002")
             start = json.loads(text)
             assert [r["id"] for r in start["pages"][PAGE]["regions"]] == list(translations)
@@ -123,7 +135,7 @@ def test_an_agent_translates_a_page_over_mcp(tmp_path):
                 "preset": "shout",
                 "align": "left",
             }
-            await call("release_page", project=pid, page=PAGE, worker="page-002", report="done")
+            await call("release_pages", project=pid, worker="page-002", reports={PAGE: "done"})
             await workflow(call, pid, list(translations))
             return {**info, "same_as_harness": same}
 
@@ -144,7 +156,7 @@ def test_an_agent_translates_a_page_over_mcp(tmp_path):
         page = start["pages"][PAGE]
         assert page["state"] == "in_progress" and page["reviews"][-1]["notes"] == "Make it rougher."
         assert start["page_notes"] == {PAGE: "r1 is a pun"}
-        await call("release_page", project=pid, page=PAGE, worker="page-002b", report="rougher now")
+        await call("release_pages", project=pid, worker="page-002b", reports={PAGE: "rougher now"})
         _, text = await call("get_page", project=pid, page=PAGE)
         assert [r["text"] for r in json.loads(text)["reports"]] == ["done", "rougher now"]
 

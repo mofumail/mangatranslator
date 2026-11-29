@@ -93,7 +93,7 @@ def test_tool_results_leave_out_what_says_nothing():
     }
     shout = region(kind="bubble", preset="shout", style={"preset": "shout"}, panel=0)
     assert "preset" not in agent_region(shout) and agent_region(shout)["panel"] == 0
-    assert set(agent_region(region(kind="bubble", ocr="あ"), drop=STATIC)) == {
+    assert set(agent_region(region(kind="bubble", ocr="あ", fits=12), drop=STATIC)) == {
         "id",
         "translation",
         "outcome",
@@ -121,12 +121,15 @@ def test_an_edit_result_names_the_rest_of_the_pages_work_once():
     assert "reviews" not in out and "size" not in out
 
 
-def test_the_worker_playbook_leaves_out_the_coordinators_part():
+def test_each_role_reads_its_own_part_of_the_playbook():
     from mangatl.studio.tools import playbook
 
-    worker = playbook("worker")
-    assert "## Worker" in worker and "## Lettering" in worker and "## Reading the outcomes" in worker
-    assert "## Coordinator" not in worker and len(worker) < 0.8 * len(playbook("coordinator"))
+    full, translator, letterer = playbook("coordinator"), playbook("translator"), playbook("letterer")
+    assert "## Translator" in translator and "## Writing for the bubble" in translator
+    assert "## Lettering" not in translator and "## Letterer" not in translator
+    assert "## Letterer" in letterer and "## Lettering" in letterer and "## Reading the outcomes" in letterer
+    assert "## Translator" not in letterer and "## Coordinator" not in letterer
+    assert len(letterer) < 0.8 * len(full) and len(translator) < 0.6 * len(full)
 
 
 def test_the_tool_list_is_lean():
@@ -142,8 +145,9 @@ def test_the_tool_list_is_lean():
             return (await c.list_tools()).tools
 
     names = {t.name: t for t in asyncio.run(listed())}
-    assert {"start_pages", "view_regions", "view_pages"} <= set(names)
-    assert not {"claim_page", "get_context", "get_glossary", "set_style", "view_region"} & set(names)
+    assert {"start_pages", "view_regions", "view_pages", "set_script", "release_pages"} <= set(names)
+    gone = {"claim_page", "get_context", "get_glossary", "set_style", "view_region", "release_page"}
+    assert not gone & set(names)
     assert '"title"' not in json.dumps([t.input_schema for t in names.values()])
 
 

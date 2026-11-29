@@ -50,25 +50,27 @@ al., AAAI 2021; CC BY-NC 4.0): *Tojime no Siora*, `eval/in/tojime_no_siora/`.
 ## How it works
 
 ```
- the agent (MCP client)               the studio (local GPU server)
- ──────────────────────               ─────────────────────────────
+ the agents (MCP clients)             the studio (local GPU server)
+ ────────────────────────             ─────────────────────────────
  coordinator
    open_project, draft     ──►        detect bubbles, text on the art, panels,
                                       reading order; erase the text; OCR;
                                       size the lettering per page
-   get_script, set_glossary,
-   update_notes, set_style_sheet
- worker (a batch of pages)
-   start_pages             ◄──        notes, glossary, regions: OCR text, panel,
-                                      size cap; the script around the batch
-   annotate_regions,
-   set_translations,       ──►        re-render; per region: fit / too small /
-   preview_region                     doesn't fit, size, fill, margin, lines
+   set_style_sheet
+ translator (the whole chapter)
+   get_script, view_pages  ◄──        the chapter as a script (by panel, each
+                                      bubble's length budget) and the art
+   set_glossary, update_notes
+   set_script              ──►        render; the lines that don't fit
+ letterer (a batch of pages)
+   start_pages             ◄──        notes, regions with their translations
+   set_translations        ──►        re-render; per region: fit / too small /
+   (styles), preview_region           doesn't fit, size, fill, margin, lines
    view_page, view_regions ◄──        the page (or original beside rendered),
                                       or several regions, as one image
-   release_page (report)
+   release_pages (reports)
  coordinator
-   review_page, check_consistency
+   get_script, review_page, check_consistency
    export_project          ──►        script.md, .cbz, what's still unresolved
 ```
 
@@ -77,26 +79,28 @@ translation, voice, names, which lettering a bubble calls for, whether a detecti
 and whether a page reads well. The studio does what models do reliably (detection, inpainting, OCR)
 and reports exact measurements back, so the agent never has to guess whether its text fits.
 
-The workflow the agent follows is in [`mangatl/studio/playbook.md`](mangatl/studio/playbook.md).
-The server gives it to the agent (`get_playbook`, and the `translate_folder` prompt):
-1. The **coordinator** drafts the chapter and reads all of it as a script.
-2. It writes the glossary, character notes (speaker names, how each character talks, honorific and
-   SFX policy) and lettering conventions.
-3. It hands out pages to **workers**, one sub-agent per scene or 3-4 pages (simple batches can
-   go to a cheaper model); pages with a line or two it does itself.
-4. It reviews each page and requests changes where needed.
-5. It runs a consistency pass and exports.
+The workflow the agents follow is in [`mangatl/studio/playbook.md`](mangatl/studio/playbook.md),
+given to each role by the server (`get_playbook(role)`, and the `translate_folder` prompt). It
+works like a scanlation team:
+1. The **coordinator** drafts the chapter and sets up the lettering's style sheet.
+2. One **translator** reads the whole chapter (the script and the art), fixes the reading order and
+   the OCR, writes the glossary and the notes for letterers, and translates every line in one
+   voice, within each bubble's length budget, rewording what doesn't fit.
+3. **Letterers**, one per scene or 4-6 pages, letter the script: presets, sizes, line breaks,
+   placement. They change wording only to make a line fit, and report every change.
+4. The coordinator reviews the pages (the script for flow, the rendered page where something is
+   flagged), runs a consistency pass and exports.
 
 ## The tools
 
 | Area | Tools |
 |---|---|
-| Project | `get_playbook` (coordinator or worker), `open_project`, `list_projects`, `draft`, `project_status` |
-| Reading | `start_pages` (claim a batch: notes, glossary, regions, reviews, neighbouring script), `get_page`, `view_page` (a layer, or original beside rendered for review), `view_regions` (several close up in one image), `view_pages` (12 thumbnails per image), `get_script` (whole chapter or one speaker), `region_history` |
-| Translating | `set_translations` (with speakers and styles), `annotate_regions` (speaker, corrected source, dismiss a false detection, link the bubbles of one sentence), `set_order` |
-| Lettering | `preview_region` (up to four variants side by side, nothing saved), `get_style_sheet`, `set_style_sheet`, `list_fonts` |
+| Project | `get_playbook` (coordinator, translator or letterer), `open_project`, `list_projects`, `draft`, `project_status` |
+| Reading | `get_script` (by panel, with length budgets; or one speaker), `view_pages` (3 or 12 pages per image), `view_page` (a layer, or original beside rendered for review), `view_regions` (several close up in one image), `get_page`, `region_history` |
+| Translating | `set_script` (several pages: order, corrected source, speakers, links, dismissals, translations), `set_translations` (with speakers and styles), `annotate_regions`, `set_order` |
+| Lettering | `start_pages` (claim a batch), `preview_region` (up to four variants side by side, nothing saved), `get_style_sheet`, `set_style_sheet`, `list_fonts` |
 | Chapter | `get_notes`, `update_notes` (chapter or page notes), `set_glossary`, `check_consistency` (glossary misses, name variants, honorifics, lines without a speaker) |
-| Workflow | `release_page` (worker report), `review_page` (approve / request changes), `export_project` (script, CBZ) |
+| Workflow | `release_pages` (letterer reports), `review_page` (approve / request changes), `export_project` (script, CBZ) |
 
 **Lettering.** Each project has a style sheet of presets. By default:
 

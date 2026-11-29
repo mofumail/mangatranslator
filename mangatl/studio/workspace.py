@@ -43,6 +43,11 @@ ACTIVITY_KEPT = 5000  # in memory, for the UI (all of it stays in activity.jsonl
 SMALL_TEXT = 0.75  # font size under this share of the region's size cap reads as crowded
 UNDERFILLED = 0.2  # text at its size cap covering less of the bubble than this: a hint to go bigger
 MAX_PREVIEWS = 4
+REGION_FIELDS = {"speaker", "source", "dismissed", "link"}  # what annotate / set_script regions set
+SCRIPT_FIELDS = {"order", "regions", "translations", "speakers", "styles"}
+# About how many characters a bubble holds at its size cap: k * width * height / cap^2 (run 3:
+# text that fitted at its cap had a median of 0.43; bubble shape matters as much as length)
+FITS_PER_AREA = 0.45
 
 # The style sheet new projects start with: lettering in capitals, as in English manga
 DEFAULT_PRESETS = {
@@ -295,9 +300,9 @@ class StudioProject:
                     self.claims[page_id] = (worker, now)
 
     def start(self, pages: list[str], worker: str, take_over: bool = False) -> dict:
-        """Claim a batch of pages for `worker` (all or none) and return what it needs to work on
-        them: the chapter notes and these pages' notes, the glossary entries that concern them,
-        each page (regions, reviews, reports) and the script either side of the batch."""
+        """Claim a batch of pages for a letterer (all or none) and return what it needs: the notes
+        for letterers and these pages' notes, the style sheet's presets, and each page (regions
+        with their translations, reviews, reports)."""
         if not pages:
             raise StudioError("give the pages to work on")
         for page_id in pages:
@@ -311,24 +316,25 @@ class StudioProject:
                             f"page {page_id} is claimed by {holder}; take_over=true once that worker has finished"
                         )
             taken = [h for p in pages if (h := self.claim(p, worker, take_over))]
-        infos = {p: self.page_info(p) for p in pages}
-        index = sorted(self.pages.index(p) for p in pages)
-        before = self.pages[index[0] - 1] if index[0] > 0 else None
-        after = self.pages[index[-1] + 1] if index[-1] + 1 < len(self.pages) else None
         out: dict[str, Any] = {"worker": worker, "notes": self.notes() or "(no notes yet)"}
         page_notes = {p: n for p, n in self.page_notes().items() if p in pages}
         if page_notes:
             out["page_notes"] = page_notes
-        glossary = self.glossary_for(list(infos.values()))
-        if glossary:
-            out["glossary"] = glossary
-        for key, neighbour in (("before", before), ("after", after)):
-            if neighbour and neighbour not in pages and self.page(neighbour).get("draft") == "drafted":
-                out[key] = self.script([neighbour])
-        out["pages"] = {p: agent_page(info, full=True) for p, info in infos.items()}
+        out["presets"] = sorted(self.config.typesetting.presets)
+        out["pages"] = {p: agent_page(self.page_info(p), full=True) for p in pages}
         if taken:
             out["taken_over_from"] = sorted(set(taken))
         return out
+
+    def release_all(self, reports: dict[str, str], worker: str) -> None:
+        """Release a letterer's pages, each with its report (all checked first)."""
+        for page_id in reports:
+            self.page(page_id)
+            holder = self.claimed_by(page_id)
+            if holder and holder != worker:
+                raise StudioError(f"page {page_id} is claimed by {holder}, not {worker}")
+        for page_id, report in reports.items():
+            self.release(page_id, worker, report)
 
     def release(self, page_id: str, worker: str, report: str) -> None:
         self.claim(page_id, worker)  # only the holder releases
@@ -545,6 +551,105 @@ class StudioProject:
                 self._work.popitem(last=False)
         return w
 
+    def edit(
+        self,
+        page_id: str,
+        worker: str,
+        *,
+        order: list[str] | None = None,
+        regions: dict[str, dict] | None = None,
+        translations: dict[str, str] | None = None,
+        styles: dict | None = None,
+        speakers: dict[str, str] | None = None,
+    ) -> dict:
+        """Every change to a page's text in one render: the reading order (every translatable
+        region, once), region fields (speaker; source: the corrected Japanese; dismissed: why it
+        isn't text, "" restores it; link: a name shared by the bubbles of one sentence, "" unlinks),
+        translations, styles (merged into each region's) and speakers. Everything is checked
+        before anything changes."""
+        regions, translations, styles, speakers = (
+            regions or {},
+            translations or {},
+            styles or {},
+            speakers or {},
+        )
+        self._drafted(page_id)
+        self._may_edit(page_id, worker)
+        with self._page_locks[page_id]:
+            w = self.work(page_id)
+            ids = [item["region_id"] for item in w.ordered]
+            if order is not None and sorted(order) != sorted(ids):
+                missing, extra = set(ids) - set(order), set(order) - set(ids)
+                raise StudioError(
+                    f"{page_id}: give every region once; missing {sorted(missing)}, unknown {sorted(extra)}"
+                )
+            unknown = [r for r in [*regions, *translations, *styles, *speakers] if r not in ids]
+            if unknown:
+                raise StudioError(f"no translatable region {unknown} on {page_id}; its regions: {ids}")
+            for rid, fields in regions.items():
+                extra = set(fields) - REGION_FIELDS
+                if extra:
+                    raise StudioError(
+                        f"{rid}: unknown fields {sorted(extra)}; allowed: {sorted(REGION_FIELDS)}"
+                    )
+            new_styles = {
+                rid: self._merged_style(w.ordered[ids.index(rid)], st) for rid, st in styles.items()
+            }
+            n = len(ids)
+            if len(w.translations) != n:
+                w.translations = [""] * n
+            if len(w.ocr_texts) != n:
+                w.ocr_texts = [item.get("ocr_text") or "" for item in w.ordered]
+            if order is not None:
+                pick = [ids.index(r) for r in order]
+                w.ordered = [w.ordered[k] for k in pick]
+                w.translations = [w.translations[k] for k in pick]
+                w.ocr_texts = [w.ocr_texts[k] for k in pick]
+                ids = list(order)
+            ran: set[str] = {"typeset"}
+            for rid, fields in regions.items():
+                item = w.ordered[ids.index(rid)]
+                for key in ("speaker", "dismissed", "link"):
+                    if key in fields:
+                        _set_field(item, key, fields[key])
+                if "source" in fields:
+                    text = (fields["source"] or "").strip()
+                    w.ocr_texts[ids.index(rid)] = text
+                    item["ocr_text"] = text
+                    ran.add("ocr")
+            for rid, name in speakers.items():
+                _set_field(w.ordered[ids.index(rid)], "speaker", name)
+            for rid, text in translations.items():
+                w.translations[ids.index(rid)] = text.strip()
+            if translations:
+                ran.add("translate")
+            for rid, st in new_styles.items():
+                _set_style(w.ordered[ids.index(rid)], st)
+            changed = list(dict.fromkeys([*regions, *speakers, *translations, *new_styles]))
+            kinds = [
+                k
+                for k, v in (
+                    ("order", order),
+                    ("regions", regions),
+                    ("text", translations or new_styles or speakers),
+                )
+                if v
+            ]
+            labels = {
+                "order": f"reading order by {worker}",
+                "regions": f"regions annotated by {worker}",
+                "text": f"{'translations' if translations else 'styles'} by {worker}",
+            }
+            label = (
+                labels[kinds[0]]
+                if len(kinds) == 1
+                else labels["text"]
+                if not kinds
+                else f"script by {worker}"
+            )
+            self._commit(page_id, w, worker, label, ran, None if order is not None else changed)
+        return self.page_info(page_id, only=None if order is not None else changed)
+
     def set_translations(
         self,
         page_id: str,
@@ -554,36 +659,32 @@ class StudioProject:
         speakers: dict[str, str] | None = None,
     ) -> dict:
         """Set translations, styles (merged into each region's) and speakers, and re-render."""
-        self._drafted(page_id)
-        self._may_edit(page_id, worker)
-        with self._page_locks[page_id]:
-            w = self.work(page_id)
-            ids = [item["region_id"] for item in w.ordered]
-            unknown = [r for r in [*translations, *(styles or {}), *(speakers or {})] if r not in ids]
-            if unknown:
-                raise StudioError(f"no translatable region {unknown} on {page_id}; its regions: {ids}")
-            for rid, name in (speakers or {}).items():
-                _set_field(w.ordered[ids.index(rid)], "speaker", name)
-            new_styles = {
-                rid: self._merged_style(w.ordered[ids.index(rid)], st) for rid, st in (styles or {}).items()
-            }
-            if len(w.translations) != len(ids):
-                w.translations = [""] * len(ids)
-            for rid, text in translations.items():
-                w.translations[ids.index(rid)] = text.strip()
-            for rid, st in new_styles.items():
-                _set_style(w.ordered[ids.index(rid)], st)
-            changed: list[str] = list(dict.fromkeys([*translations, *new_styles, *(speakers or {})]))
-            ran = {"translate", "typeset"} if translations else {"typeset"}
-            self._commit(
-                page_id,
-                w,
-                worker,
-                f"{'translations' if translations else 'styles'} by {worker}",
-                ran,
-                changed,
-            )
-        return self.page_info(page_id, only=changed)
+        return self.edit(page_id, worker, translations=translations, styles=styles, speakers=speakers)
+
+    def set_script(self, pages: dict[str, dict], worker: str) -> dict:
+        """The translator's pass over several pages: per page any of order, regions, translations,
+        speakers (as edit), one render each. Returns per page only what still needs work: the
+        regions untranslated and those whose text doesn't fit or comes out small."""
+        for page_id, change in pages.items():
+            self._drafted(page_id)
+            extra = set(change) - SCRIPT_FIELDS
+            if extra:
+                raise StudioError(
+                    f"{page_id}: unknown fields {sorted(extra)}; allowed: {sorted(SCRIPT_FIELDS)}"
+                )
+        out = {}
+        for page_id, change in pages.items():
+            self.edit(page_id, worker, **change)
+            info = self.page_info(page_id)
+            entry: dict[str, Any] = {"translated": f"{info['translated']}/{info['regions_total']}"}
+            untranslated = [e.split(": ", 1)[0] for e in info["problems"] if e.endswith(": not translated")]
+            problems = dict(e.split(": ", 1) for e in info["problems"] if not e.endswith(": not translated"))
+            if untranslated:
+                entry["untranslated"] = untranslated
+            if problems:
+                entry["problems"] = problems
+            out[page_id] = entry
+        return out
 
     def _merged_style(self, item: dict, change: dict | None) -> dict | None:
         """A region's own style with `change` merged in (a field set to None is cleared; None for
@@ -638,60 +739,12 @@ class StudioProject:
             self._save_meta()
 
     def annotate(self, page_id: str, regions: dict[str, dict], worker: str) -> dict:
-        """Per region, any of: speaker, source (the corrected Japanese), dismissed (why it isn't
-        text; "" or None restores it), link (a name shared by the bubbles of one sentence; None
-        unlinks). Re-renders the page."""
-        self._drafted(page_id)
-        self._may_edit(page_id, worker)
-        allowed = {"speaker", "source", "dismissed", "link"}
-        with self._page_locks[page_id]:
-            w = self.work(page_id)
-            ids = [item["region_id"] for item in w.ordered]
-            for rid, fields in regions.items():
-                if rid not in ids:
-                    raise StudioError(f"no translatable region {rid} on {page_id}; its regions: {ids}")
-                extra = set(fields) - allowed
-                if extra:
-                    raise StudioError(f"{rid}: unknown fields {sorted(extra)}; allowed: {sorted(allowed)}")
-            if len(w.ocr_texts) != len(ids):
-                w.ocr_texts = [item.get("ocr_text") or "" for item in w.ordered]
-            ran: set[str] = {"typeset"}
-            for rid, fields in regions.items():
-                item = w.ordered[ids.index(rid)]
-                for key in ("speaker", "dismissed", "link"):
-                    if key in fields:
-                        _set_field(item, key, fields[key])
-                if "source" in fields:
-                    text = (fields["source"] or "").strip()
-                    w.ocr_texts[ids.index(rid)] = text
-                    item["ocr_text"] = text
-                    ran.add("ocr")
-            self._commit(page_id, w, worker, f"regions annotated by {worker}", ran, list(regions))
-        return self.page_info(page_id, only=list(regions))
+        """Region fields (speaker, source, dismissed, link: see edit), and re-render."""
+        return self.edit(page_id, worker, regions=regions)
 
     def set_order(self, page_id: str, order: list[str], worker: str) -> dict:
         """Put the page's regions in this reading order (every translatable region, once)."""
-        self._drafted(page_id)
-        self._may_edit(page_id, worker)
-        with self._page_locks[page_id]:
-            w = self.work(page_id)
-            ids = [item["region_id"] for item in w.ordered]
-            if sorted(order) != sorted(ids):
-                missing, extra = set(ids) - set(order), set(order) - set(ids)
-                raise StudioError(
-                    f"give every region once; missing {sorted(missing)}, unknown {sorted(extra)}"
-                )
-            n = len(ids)
-            if len(w.translations) != n:
-                w.translations = [""] * n
-            if len(w.ocr_texts) != n:
-                w.ocr_texts = [item.get("ocr_text") or "" for item in w.ordered]
-            pick = [ids.index(r) for r in order]
-            w.ordered = [w.ordered[i] for i in pick]
-            w.translations = [w.translations[i] for i in pick]
-            w.ocr_texts = [w.ocr_texts[i] for i in pick]
-            self._commit(page_id, w, worker, f"reading order by {worker}", {"typeset"}, None)
-        return self.page_info(page_id)
+        return self.edit(page_id, worker, order=order)
 
     def history(self, page_id: str, region_id: str) -> list[dict]:
         """A region's past translations, source reads, speakers, styles and dismissals."""
@@ -864,6 +917,10 @@ class StudioProject:
             source_size = _source_size(glyphs, item["bbox"])
             if source_size:
                 region["source_size"] = source_size
+            cap = o.get("max_font") or dialogue
+            if region["kind"] == "bubble" and cap:
+                x1, y1, x2, y2 = region["bbox"]
+                region["fits"] = round(FITS_PER_AREA * (x2 - x1) * (y2 - y1) / cap**2)
             for key in ("speaker", "dismissed"):
                 if item.get(key):
                     region[key] = item[key]
@@ -946,9 +1003,13 @@ class StudioProject:
         }
 
     # ------------------------------------------------------------------ the chapter as text
-    def script(self, pages: list[str] | None = None, speaker: str | None = None) -> str:
+    def script(
+        self, pages: list[str] | None = None, speaker: str | None = None, budgets: bool = False
+    ) -> str:
         """The chapter as a script: per page, each region in reading order on one line:
-        number, id, [speaker], source → translation, and what's wrong with it."""
+        number, id, [speaker], source → translation, and what's wrong with it; a line where a
+        new panel starts. budgets: each bubble's `~N` (about how many characters fit at full
+        size)."""
         lines = []
         for page_id in pages or self.pages:
             if self.page(page_id).get("draft") != "drafted":
@@ -966,48 +1027,27 @@ class StudioProject:
             lines.append(
                 f"## {page_id} ({info['state']}, {info['translated']}/{info['regions_total']} translated)"
             )
+            panel = None
             for r in rows:
+                if speaker is None and r.get("panel") is not None and r["panel"] != panel:
+                    panel = r["panel"]
+                    lines.append(f"(panel {panel})")
                 who = f"[{r['speaker']}] " if r.get("speaker") else ""
                 kind = " (art)" if r["kind"] == "outside" else ""
                 link = f" (+{','.join(r['linked_with'])})" if r.get("linked_with") else ""
                 if r.get("dismissed"):
                     lines.append(f"{r['order']}. {r['id']}{kind}: dismissed ({r['dismissed']})")
                     continue
+                fits = f" ~{r['fits']}" if budgets and r.get("fits") else ""
                 tail = f"   !! {r['problem']}" if r.get("problem") else ""
                 lines.append(
-                    f"{r['order']}. {r['id']}{kind}{link} {who}{r['ocr']} → {r['translation'] or '—'}{tail}"
+                    f"{r['order']}. {r['id']}{kind}{fits}{link} {who}{r['ocr']} → {r['translation'] or '—'}{tail}"
                 )
         return "\n".join(lines)
-
-    def context(self, page_id: str) -> str:
-        """The pages either side of this one, as script (their latest translations, or the source)."""
-        i = self.pages.index(page_id) if page_id in self.pages else -1
-        if i < 0:
-            self.page(page_id)  # raises
-        around = [
-            p
-            for p in (
-                self.pages[i - 1] if i > 0 else None,
-                self.pages[i + 1] if i + 1 < len(self.pages) else None,
-            )
-            if p
-        ]
-        return self.script(around) if around else "(no other pages)"
 
     # ------------------------------------------------------------------ glossary
     def glossary(self) -> list[dict]:
         return list(self.meta.get("glossary") or [])
-
-    def glossary_for(self, infos: list[dict]) -> list[dict]:
-        """The entries that concern these pages: every name (a misread can hide one), and the
-        terms whose source or English appears on them."""
-        source = "\n".join(r["ocr"] or "" for info in infos for r in info["regions"])
-        english = "\n".join(r["translation"] or "" for info in infos for r in info["regions"]).lower()
-        return [
-            e
-            for e in self.glossary()
-            if e.get("kind") == "name" or e["source"] in source or e["english"].lower() in english
-        ]
 
     def set_glossary(self, entries: list[dict], replace: bool) -> list[dict]:
         """Entries {source, english, kind?, note?} by source term; english None removes one."""
@@ -1225,7 +1265,7 @@ def font_samples(max_width: int = 900) -> Image.Image:
 
 
 # What an edit doesn't change (the agent has it from start_pages / get_page, or just sent it)
-STATIC = ("kind", "bbox", "ocr", "panel", "detected_as", "source_size")
+STATIC = ("kind", "bbox", "ocr", "panel", "detected_as", "source_size", "fits")
 SENT = ("translation", "speaker")
 
 
@@ -1474,18 +1514,23 @@ def review_image(project: StudioProject, page_id: str) -> tuple[Image.Image, dic
     return out, dict(flags)
 
 
-SHEET_WIDTH, SHEET_COLS, SHEET_PAGES = 1568, 6, 12
+SHEET_WIDTH, SHEET_COLS = 1568, 6
 
 
-def contact_sheet(project: StudioProject, pages: list[str], layer: str = "original") -> list[Image.Image]:
-    """Thumbnails of the pages, 12 per image, with each drafted page's regions boxed and labelled
-    by id: the chapter's layout at a glance (the text itself is in get_script)."""
-    thumb_w = (SHEET_WIDTH - 8 * (SHEET_COLS - 1)) // SHEET_COLS
-    font = _font(13)
+def contact_sheet(
+    project: StudioProject, pages: list[str], layer: str = "original", per_image: int = 12
+) -> list[Image.Image]:
+    """The pages side by side, `per_image` per image (12: thumbnails, the chapter's layout at a
+    glance; 3: big enough to read faces and follow the action), each drafted page's regions
+    boxed and labelled by id (the text itself is in get_script)."""
+    per_image = max(1, min(per_image, 12))
+    cols = min(per_image, SHEET_COLS)
+    thumb_w = (SHEET_WIDTH - 8 * (cols - 1)) // cols
+    font = _font(max(13, thumb_w // 28))
     sheets = []
-    for start in range(0, len(pages), SHEET_PAGES):
+    for start in range(0, len(pages), per_image):
         thumbs = []
-        for page_id in pages[start : start + SHEET_PAGES]:
+        for page_id in pages[start : start + per_image]:
             im = project.image(page_id, layer)
             scale = thumb_w / im.width
             th = im.resize((thumb_w, max(1, round(im.height * scale))), Image.Resampling.LANCZOS)
@@ -1508,7 +1553,7 @@ def contact_sheet(project: StudioProject, pages: list[str], layer: str = "origin
             d.rectangle((0, 0, thumb_w, 20), fill=(0, 0, 0))
             d.text((4, 2), page_id, fill=(255, 255, 255), font=_font(15))
             thumbs.append(th)
-        rows = [thumbs[k : k + SHEET_COLS] for k in range(0, len(thumbs), SHEET_COLS)]
+        rows = [thumbs[k : k + cols] for k in range(0, len(thumbs), cols)]
         row_h = [max(t.height for t in row) for row in rows]
         sheet = Image.new("RGB", (SHEET_WIDTH, sum(row_h) + 8 * (len(rows) - 1)), (128, 128, 128))
         y = 0
@@ -1516,5 +1561,5 @@ def contact_sheet(project: StudioProject, pages: list[str], layer: str = "origin
             for k, t in enumerate(row):
                 sheet.paste(t, (k * (thumb_w + 8), y))
             y += h + 8
-        sheets.append(sheet)
+        sheets.append(fit(sheet, SHEET_WIDTH))
     return sheets

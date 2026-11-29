@@ -65,7 +65,8 @@ uv run python eval/rebuild_check.py eval/runs/X                                 
 ## Layout
 - `mangatl/studio/`: workspace.py (projects, drafts, renders with outcomes, batch claims, reviews,
   glossary, chapter and page notes, script, export, the agent's images), tools.py (MCP tools),
-  web.py + static/ (inspector UI), playbook.md (split by role: `get_playbook(role="worker")`)
+  web.py + static/ (inspector UI), playbook.md (split by role: coordinator, translator,
+  letterer)
 - `mangatl/pipeline/stages.py` (the stage API), `draft.py` (drafting a file, long strips cut into
   sections), `stored.py` (stages on a stored page)
 - `mangatl/engine/`: models, VRAM budget, priority GPU slot, jobs

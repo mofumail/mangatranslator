@@ -38,31 +38,36 @@ from mangatl.studio.workspace import (
 )
 
 PLAYBOOK = (Path(__file__).parent / "playbook.md").read_text()
-# A worker reads its own steps and the shared guidelines, not the coordinator's
-WORKER_SECTIONS = (
-    "Worker",
-    "Writing for the bubble",
-    "Lettering",
-    "Reading the outcomes",
-    "Limits of this version",
-)
+# Each role reads its own steps and the guidelines it uses
+ROLE_SECTIONS = {
+    "coordinator": None,  # all of it
+    "translator": ("Translator", "Writing for the bubble", "Reading the outcomes", "Limits of this version"),
+    "letterer": (
+        "Letterer",
+        "Writing for the bubble",
+        "Lettering",
+        "Reading the outcomes",
+        "Limits of this version",
+    ),
+}
 
 
 def playbook(role: str) -> str:
-    if role == "coordinator":
+    keep = ROLE_SECTIONS[role]
+    if keep is None:
         return PLAYBOOK
     sections = re.split(r"(?m)^## ", PLAYBOOK)
     return "\n".join(
-        [sections[0].strip(), ""]
-        + ["## " + s for s in sections[1:] if s.split("\n", 1)[0].strip() in WORKER_SECTIONS]
+        [sections[0].strip(), ""] + ["## " + s for s in sections[1:] if s.split("\n", 1)[0].strip() in keep]
     )
 
 
 INSTRUCTIONS = """\
 Manga translation studio: it detects the text on manga pages, removes it from the art and reads the \
-Japanese; you write the English and letter it. A coordinator runs the chapter and hands batches of \
-pages to workers (subagents). Call get_playbook first (workers: role="worker") and follow it. Tools \
-that change a page need `worker`: a name for whoever calls."""
+Japanese; agents write the English and letter it, as a scanlation team: a coordinator, one \
+translator for the whole chapter, letterers for batches of pages. Call get_playbook first with your \
+role ("coordinator", "translator" or "letterer") and follow it. Tools that change a page need \
+`worker`: a name for whoever calls."""
 
 
 def _lean_schema(schema: Any) -> Any:
@@ -111,10 +116,10 @@ def build(studio: Studio) -> MCPServer:
 
     @read
     def get_playbook(role: str = "coordinator") -> str:
-        """The workflow and the translation and lettering guidelines. Read it first.
-        role: "coordinator" (all of it) or "worker" (a worker's steps and the guidelines)."""
-        if role not in ("coordinator", "worker"):
-            raise ToolError("role is 'coordinator' or 'worker'")
+        """The workflow and the guidelines. Read it first. role: "coordinator" (all of it),
+        "translator" or "letterer" (that role's steps and the guidelines it uses)."""
+        if role not in ROLE_SECTIONS:
+            raise ToolError(f"role is one of {sorted(ROLE_SECTIONS)}")
         return playbook(role)
 
     @tool
@@ -162,11 +167,11 @@ def build(studio: Studio) -> MCPServer:
 
     @tool
     def start_pages(project: str, pages: list[str], worker: str, take_over: bool = False) -> str:
-        """Claim a batch of pages (all or none) and get everything needed to work on them: the
-        chapter notes and these pages' notes, the glossary entries for them, each page's regions
-        (reading order, OCR, translation, outcome), reviews and reports, and the script of the
-        page before and after the batch. Claims lapse after 15 minutes without a call by the
-        worker. take_over: replace another worker's claim, once that worker has returned."""
+        """A letterer's start: claim a batch of pages (all or none) and get the notes for letterers
+        and these pages' notes, the style sheet's presets, and each page's regions (reading order,
+        translation, outcome, measurements), reviews and reports. Claims lapse after 15 minutes
+        without a call by the worker. take_over: replace another worker's claim, once that worker
+        has returned."""
 
         def run(p: StudioProject) -> dict:
             out = p.start(pages, worker, take_over)
@@ -215,13 +220,18 @@ def build(studio: Studio) -> MCPServer:
 
     @read
     def view_pages(
-        project: str, pages: list[str] | None = None, layer: str = "original", worker: str = ""
+        project: str,
+        pages: list[str] | None = None,
+        layer: str = "original",
+        per_image: int = 12,
+        worker: str = "",
     ) -> list:
-        """Thumbnails of the chapter (or `pages`), 12 per image, each region boxed with its id:
-        the layout of many pages for the cost of one. Read the text with get_script."""
+        """The chapter (or `pages`) side by side, all in one result, each region boxed with its id.
+        per_image: 12 (thumbnails: the layout at a glance) or 3 (big enough to read faces and
+        follow the action, as a translator reads the raws). The text is in get_script."""
 
         def run(p: StudioProject) -> list:
-            sheets = contact_sheet(p, pages or p.pages, layer)
+            sheets = contact_sheet(p, pages or p.pages, layer, per_image)
             return [Image(data=encode(s, quality=80), format="jpeg") for s in sheets]
 
         return call("view_pages", project, worker, None, run)
@@ -369,10 +379,10 @@ def build(studio: Studio) -> MCPServer:
     def get_script(
         project: str, pages: list[str] | None = None, speaker: str | None = None, worker: str = ""
     ) -> str:
-        """The chapter (or some pages) as a script: per page, each region in reading order with
-        its speaker, source and translation, and its problem if any. `speaker`: only that
-        character's lines. For reading the chapter, reviewing and the consistency pass."""
-        return call("get_script", project, worker, None, lambda p: p.script(pages, speaker))
+        """The chapter (or some pages) as a script: per page, each region in reading order, grouped
+        by panel, with its speaker, source and translation, `~N` (about how many characters fit in
+        a bubble at full size) and its problem if any. `speaker`: only that character's lines."""
+        return call("get_script", project, worker, None, lambda p: p.script(pages, speaker, budgets=True))
 
     @read
     def get_notes(project: str, worker: str = "") -> str:
@@ -431,15 +441,29 @@ def build(studio: Studio) -> MCPServer:
         return _json(call("region_history", project, worker, page, lambda p: p.history(page, region)))
 
     @tool
-    def release_page(project: str, page: str, worker: str, report: str) -> str:
-        """Release a page when done, with a short report: decisions made and problems left (missed
-        text, bad cleaning, unreadable OCR). The report is kept with the page."""
+    def set_script(project: str, pages: dict[str, dict[str, Any]], worker: str) -> str:
+        """The translator's pass over several pages: {page: {"order": [every region id, in reading
+        order], "regions": {region_id: fields as annotate_regions}, "translations": {region_id:
+        text}, "speakers": {region_id: name}}}, all optional. Each page is rendered once; returns
+        per page only what still needs work: untranslated regions, and lines that don't fit or
+        come out small."""
 
         def run(p: StudioProject) -> dict:
-            p.release(page, worker, report)
-            return {"page": page, "released": True, "summary": report[:200]}
+            out = p.set_script(pages, worker)
+            return {**out, "summary": f"script for {len(pages)} pages"}
 
-        return _json(call("release_page", project, worker, page, run))
+        return _json(call("set_script", project, worker, next(iter(pages), None), run))
+
+    @tool
+    def release_pages(project: str, worker: str, reports: dict[str, str]) -> str:
+        """Release your pages when done, {page: report}: per page what you decided, every wording
+        change, and what you couldn't fix (missed text, bad cleaning). Kept with the pages."""
+
+        def run(p: StudioProject) -> dict:
+            p.release_all(reports, worker)
+            return {"released": list(reports), "summary": f"released {', '.join(reports)}"}
+
+        return _json(call("release_pages", project, worker, next(iter(reports), None), run))
 
     @tool
     def review_page(
