@@ -43,6 +43,7 @@ ACTIVITY_KEPT = 5000  # in memory, for the UI (all of it stays in activity.jsonl
 SMALL_TEXT = 0.75  # font size under this share of the region's size cap reads as crowded
 UNDERFILLED = 0.2  # text at its size cap covering less of the bubble than this: a hint to go bigger
 MAX_PREVIEWS = 4
+TAKEN_OVER = 0.6  # a text-on-art region this much inside an added box is replaced by it
 REGION_FIELDS = {"speaker", "source", "dismissed", "link"}  # what annotate / set_script regions set
 SCRIPT_FIELDS = {"order", "regions", "links", "translations", "speakers", "styles"}
 SCRIPT_REGION_FIELDS = REGION_FIELDS - {"link"}  # set_script links sentences with `links`
@@ -776,6 +777,104 @@ class StudioProject:
         """Put the page's regions in this reading order (every translatable region, once)."""
         return self.edit(page_id, worker, order=order)
 
+    def fix_regions(
+        self,
+        page_id: str,
+        worker: str,
+        *,
+        add: list[list[int]] | None = None,
+        split: dict[str, list[list[int]]] | None = None,
+        merge: list[list[str]] | None = None,
+        clean: list[list[int]] | None = None,
+    ) -> dict:
+        """Region editing on the art, in one render: `add` text the detector missed (one box per
+        text; text-on-art regions mostly inside the box are replaced), `split` a text-on-art region into several boxes, `merge` text-on-art regions into
+        one, `clean` leftover lettering in boxes. Boxes are page pixels [x1, y1, x2, y2].
+        Everything is checked before anything changes. Returns the new regions (read, not yet
+        translated) and what the replaced ones carried."""
+        from mangatl.pipeline import regions as edit
+
+        add, split, merge, clean = add or [], split or {}, merge or [], clean or []
+        if not (add or split or merge or clean):
+            raise StudioError("give add, split, merge or clean")
+        self._drafted(page_id)
+        self._may_edit(page_id, worker)
+        with self._page_locks[page_id]:
+            w = self.work(page_id)
+            size = w.image.size
+            outside = {i["region_id"]: i for i in w.outside}
+            ordered = {item["region_id"]: k for k, item in enumerate(w.ordered)}
+
+            def boxes(values: list, where: str) -> list:
+                try:
+                    return [edit.check_box(b, size) for b in values]
+                except (TypeError, ValueError) as e:
+                    raise StudioError(f"{page_id} {where}: {e}") from e
+
+            def on_art(rid: str, where: str) -> None:
+                if rid not in outside:
+                    kind = "a bubble" if rid in ordered else "not a region of this page"
+                    raise StudioError(
+                        f"{page_id} {where}: {rid} is {kind}; only text on the art (kind outside) "
+                        "can be split or merged (bubbles of one sentence: link them)"
+                    )
+
+            added = boxes(add, "add")
+            splits = {}
+            for rid, parts in split.items():
+                on_art(rid, "split")
+                if len(parts) < 2:
+                    raise StudioError(f"{page_id} split {rid}: give two or more boxes")
+                splits[rid] = boxes(parts, f"split {rid}")
+            merges = []
+            for group in merge:
+                for rid in group:
+                    on_art(rid, "merge")
+                if len(set(group)) < 2:
+                    raise StudioError(f"{page_id} merge: give two or more regions per group")
+                bounds = [_bounds(outside[r]) for r in group]
+                union = (
+                    min(b[0] for b in bounds),
+                    min(b[1] for b in bounds),
+                    max(b[2] for b in bounds),
+                    max(b[3] for b in bounds),
+                )
+                merges.append((list(group), boxes([union], "merge")))
+            # an added box takes over the text-on-art regions mostly inside it (a fragment)
+            taken = [rid for rid, item in outside.items() if any(_inside(_bounds(item), b) for b in added)]
+            used = [*taken, *splits, *(r for g, _ in merges for r in g)]
+            if len(used) != len(set(used)):
+                raise StudioError(f"{page_id}: a region can be added over, split or merged once per call")
+            cleans = boxes(clean, "clean")
+
+            replaced = {}
+            for rid in used:
+                k = ordered.get(rid)
+                if k is not None:
+                    text = w.translations[k] if k < len(w.translations) else ""
+                    replaced[rid] = {"ocr": w.ordered[k].get("ocr_text") or "", "translation": text}
+            new: list[str] = []
+            if added:
+                new += edit.add_text(w, added, remove=taken)
+            for rid, parts in splits.items():
+                new += edit.add_text(w, parts, remove=[rid])
+            for group, union in merges:
+                new += edit.add_text(w, union, remove=group)
+            if cleans:
+                edit.clean_up(w, cleans)
+            what = [
+                f"{len(added)} added" if added else "",
+                f"{len(splits)} split" if splits else "",
+                f"{len(merges)} merged" if merges else "",
+                f"{len(cleans)} cleaned" if cleans else "",
+            ]
+            label = f"regions {', '.join(x for x in what if x)} by {worker}"
+            self._commit(page_id, w, worker, label, {"detect", "clean", "ocr", "typeset"}, new)
+        info = self.page_info(page_id, only=new)
+        if replaced:
+            info["replaced"] = replaced
+        return info
+
     def history(self, page_id: str, region_id: str) -> list[dict]:
         """A region's past translations, source reads, speakers, styles and dismissals."""
         self._drafted(page_id)
@@ -1273,6 +1372,19 @@ def sentences(regions: list[tuple[str, dict]]) -> list[tuple[str, str, str, str]
     ]
 
 
+def _bounds(item: dict) -> tuple:
+    """A text-on-art region's lettering (its detection, before the box grew for rendering)."""
+    return tuple(item.get("original_bbox") or item["bbox"])
+
+
+def _inside(box, outer, share: float = TAKEN_OVER) -> bool:
+    """Whether at least `share` of `box` lies inside `outer`."""
+    ix = max(0, min(box[2], outer[2]) - max(box[0], outer[0]))
+    iy = max(0, min(box[3], outer[3]) - max(box[1], outer[1]))
+    area = max(1, (box[2] - box[0]) * (box[3] - box[1]))
+    return ix * iy >= share * area
+
+
 def _set_field(item: dict, key: str, value) -> None:
     if value in (None, ""):
         item.pop(key, None)
@@ -1500,6 +1612,45 @@ def overlay(image: Image.Image, work_size: tuple[int, int], regions: list[dict])
         tb = draw.textbbox((box[0], box[1]), label, font=font)
         draw.rectangle((tb[0] - 2, tb[1] - 2, tb[2] + 2, tb[3] + 2), fill=color)
         draw.text((box[0], box[1]), label, fill=(255, 255, 255), font=font)
+    return ruler(image, work_size)
+
+
+RULER_STEP = 100  # page px between ruler ticks (labelled every other tick)
+
+
+def ruler(image: Image.Image, work_size: tuple[int, int]) -> Image.Image:
+    """Ticks in page pixels along the top and left edges, so boxes for fix_regions and styles
+    can be read off a scaled view."""
+    sx, sy = image.width / work_size[0], image.height / work_size[1]
+    draw = ImageDraw.Draw(image)
+    font = _font(max(11, round(image.width / 80)))
+    long_tick = max(8, round(image.width / 90))
+    for x in range(RULER_STEP, work_size[0], RULER_STEP):
+        labelled = x % (2 * RULER_STEP) == 0
+        n = long_tick if labelled else long_tick // 2
+        draw.line((x * sx, 0, x * sx, n), fill=(255, 0, 255), width=2)
+        if labelled:
+            draw.text(
+                (x * sx + 2, n - 2),
+                str(x),
+                fill=(255, 0, 255),
+                font=font,
+                stroke_width=2,
+                stroke_fill="white",
+            )
+    for y in range(RULER_STEP, work_size[1], RULER_STEP):
+        labelled = y % (2 * RULER_STEP) == 0
+        n = long_tick if labelled else long_tick // 2
+        draw.line((0, y * sy, n, y * sy), fill=(255, 0, 255), width=2)
+        if labelled:
+            draw.text(
+                (n + 2, y * sy - 6),
+                str(y),
+                fill=(255, 0, 255),
+                font=font,
+                stroke_width=2,
+                stroke_fill="white",
+            )
     return image
 
 

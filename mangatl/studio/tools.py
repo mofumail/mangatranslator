@@ -201,20 +201,23 @@ def build(studio: Studio) -> MCPServer:
         need a look boxed: red problem, orange hint, blue untranslated; overlay_regions and
         max_side don't apply). overlay_regions: each region's box, reading order and id,
         coloured by outcome (green fit, orange too small, red doesn't fit, blue untranslated,
-        purple original kept)."""
+        purple original kept), and a ruler in page pixels."""
 
         def run(p: StudioProject) -> list:
             if layer == "review":
                 image, flags = review_image(p, page)
                 return [_json({"page": page, **flags}), Image(data=encode(image, quality=80), format="jpeg")]
             image = p.image(page, layer)
-            if overlay_regions and p.page(page).get("draft") == "drafted":
+            size = image.size
+            ruled = overlay_regions and p.page(page).get("draft") == "drafted"
+            if ruled:
                 size, regions = p.regions_for_overlay(page)
                 image = overlay(image, size, regions)
-            return [
-                f"{page} ({layer})",
-                Image(data=encode(fit(image, min(max_side, 1600)), quality=80), format="jpeg"),
-            ]
+            shown = fit(image, min(max_side, 1600))
+            where = f"page {size[0]}x{size[1]} px, shown at {shown.width / size[0]:.2f}x"
+            if ruled:
+                where += "; the magenta ruler marks page pixels (boxes are given in page pixels)"
+            return [f"{page} ({layer}): {where}", Image(data=encode(shown, quality=80), format="jpeg")]
 
         return call("view_page", project, worker, page, run)
 
@@ -296,6 +299,34 @@ def build(studio: Studio) -> MCPServer:
             }
 
         return _json(call("set_translations", project, worker, page, run))
+
+    @tool
+    def fix_regions(
+        project: str,
+        page: str,
+        worker: str,
+        add: list[list[int]] | None = None,
+        split: dict[str, list[list[int]]] | None = None,
+        merge: list[list[str]] | None = None,
+        clean: list[list[int]] | None = None,
+    ) -> str:
+        """Fix what detection and cleaning got wrong on the art, boxes in page pixels [x1, y1, x2,
+        y2] (as region bboxes): add: text the detector missed, one box per text (it is erased,
+        read and comes back as a new region to translate; a region on the art mostly inside the
+        box, a fragment, is replaced); split: {region_id: [box, box, ...]}
+        one text-on-art region that holds several texts; merge: [[region ids]] text-on-art
+        regions that are one text; clean: boxes around leftover lettering to erase. One render;
+        returns the new regions and the replaced ones' source and translation."""
+
+        def run(p: StudioProject) -> dict:
+            info = p.fix_regions(page, worker, add=add, split=split, merge=merge, clean=clean)
+            out = agent_page(info)
+            if info.get("replaced"):
+                out["replaced"] = info["replaced"]
+            n = len(info["regions"])
+            return {**out, "summary": f"{n} new regions; {len(clean or [])} cleaned"}
+
+        return _json(call("fix_regions", project, worker, page, run))
 
     @read
     def preview_region(

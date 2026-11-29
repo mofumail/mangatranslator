@@ -95,8 +95,9 @@ def test_an_agent_translates_a_page_over_mcp(tmp_path):
                 "set_translations", project=pid, page=PAGE, translations=translations, worker="page-002"
             )
             info = json.loads(text)
-            result, _ = await call("view_page", project=pid, page=PAGE)
+            result, text = await call("view_page", project=pid, page=PAGE)
             assert [x.type for x in result.content] == ["text", "image"]
+            assert "px, shown at" in text and "ruler" in text  # boxes are read off it in page pixels
             result, _ = await call("view_regions", project=pid, page=PAGE, regions=list(translations)[:3])
             assert [x.type for x in result.content] == ["text", "image"]
             result, text = await call("view_page", project=pid, page=PAGE, layer="review")
@@ -311,5 +312,116 @@ def test_a_long_strip_is_worked_section_by_section(tmp_path):
 
     try:
         asyncio.run(run())
+    finally:
+        engine.close()
+
+
+def test_regions_on_the_art_are_added_split_merged_and_cleaned(tmp_path):
+    """ch6 015 (run 3/4): the detector caught only ュウ of the sound effect シュゥゥ. A box over
+    the whole effect replaces the fragment with a region read and erased like a detection;
+    splitting and merging regions on the art, and a cleaning touch-up, keep the page rebuildable
+    from the project file. The translator's reading order is left as it was."""
+    import shutil
+
+    import numpy as np
+    from PIL import Image
+
+    from mangatl.engine import Engine
+    from mangatl.project.rebuild import rebuild_page
+    from mangatl.studio.workspace import Studio, StudioError
+
+    if not torch.cuda.is_available():
+        pytest.skip("no GPU")
+    src = ROOT / "eval/ch6/jp/015.jpg"
+    if not src.exists():
+        pytest.skip("no local ch6 chapter")
+    folder = tmp_path / "ch6"
+    folder.mkdir()
+    shutil.copy(src, folder / "015.jpg")
+    engine = Engine()
+    try:
+        studio = Studio(engine, tmp_path / "ws")
+        p = studio.open(folder)
+        p.start_draft(None, False)
+        p.wait_draft(600)
+        page = "015.jpg"
+        info = p.page_info(page)
+        regions = {r["id"]: r for r in info["regions"]}
+        fragment = next(
+            r
+            for r in info["regions"]
+            if r["kind"] == "outside" and 700 < r["bbox"][0] < 780 and r["bbox"][1] > 600
+        )
+        order = [r["id"] for r in info["regions"]][::-1]  # a translator's order (not the automatic one)
+        p.edit(page, "translator", order=order, translations={order[0]: "Fixed."})
+
+        def written() -> np.ndarray:
+            return np.asarray(Image.open(p.output_path(page)))
+
+        def rebuilt() -> np.ndarray:
+            image = rebuild_page(p.store, page)
+            return np.asarray(image.convert(Image.open(p.output_path(page)).mode))
+
+        # add: the whole effect, over the fragment
+        before = written()
+        out = p.fix_regions(page, "letterer", add=[[640, 580, 835, 805]])
+        (new,) = out["regions"]
+        assert new["kind"] == "outside" and "シュ" in new["ocr"], new
+        assert list(out["replaced"]) == [fragment["id"]]
+        ids = [r["id"] for r in p.page_info(page)["regions"]]
+        assert fragment["id"] not in ids and ids.index(new["id"]) == order.index(fragment["id"])
+        assert [r for r in ids if r != new["id"]] == [r for r in order if r != fragment["id"]]
+        x1, y1, x2, y2 = new["bbox"]
+        after = written()
+        assert not np.array_equal(before[y1:y2, x1:x2], after[y1:y2, x1:x2])  # the effect erased
+        assert np.array_equal(rebuilt(), after)
+
+        # split it in two, merge them back
+        mid = (y1 + y2) // 2
+        out = p.fix_regions(page, "letterer", split={new["id"]: [[x1, y1, x2, mid], [x1, mid, x2, y2]]})
+        top, bottom = (r["id"] for r in out["regions"])
+        assert np.array_equal(rebuilt(), written())
+        out = p.fix_regions(page, "letterer", merge=[[top, bottom]])
+        assert len(out["regions"]) == 1 and set(out["replaced"]) == {top, bottom}
+        assert np.array_equal(rebuilt(), written())
+
+        # clean: a touch-up changes the page inside its box only
+        bubble = next(r for r in regions.values() if r["kind"] == "bubble")
+        bx1, by1, bx2, by2 = bubble["bbox"]
+        box = [bx1 + 4, by1 + 4, bx1 + 40, by1 + 40]
+        before = written()
+        p.fix_regions(page, "letterer", clean=[box])
+        after = written()
+        outside_box = np.ones(after.shape[:2], bool)
+        outside_box[box[1] : box[3], box[0] : box[2]] = False
+        assert np.array_equal(before[outside_box], after[outside_box])
+        assert np.array_equal(rebuilt(), after)
+
+        # a box moves the English off the art's column: it lands inside the box, and the original
+        # lettering stays erased (run 3: the text stayed in the original column)
+        column = next(
+            r for r in p.page_info(page)["regions"] if r["kind"] == "outside" and r["id"] != new["id"]
+        )
+        cx1, cy1, cx2, cy2 = column["bbox"]
+        target = [max(0, cx1 - 330), cy1, max(60, cx1 - 30), cy1 + 160]
+        original = np.asarray(Image.open(src).convert("RGB"))
+        p.edit(
+            page,
+            "letterer",
+            translations={column["id"]: "SO GOOD"},
+            styles={column["id"]: {"box": target, "rotation": 0}},
+        )
+        text_box = p.page(page)["outcomes"][column["id"]]["text_box"]
+        assert target[0] - 2 <= text_box[0] and text_box[2] <= target[2] + 2, (text_box, target)
+        assert target[1] - 2 <= text_box[1] and text_box[3] <= target[3] + 2, (text_box, target)
+        after = written()
+        cleaned = np.asarray(p.image(page, "cleaned"))
+        column_area = (slice(cy1, cy2), slice(cx1, cx2))
+        assert not np.array_equal(cleaned[column_area], original[column_area])  # the lettering erased...
+        assert np.array_equal(after[column_area][..., :3], cleaned[column_area])  # ...and nothing drawn there
+        assert np.array_equal(rebuilt(), after)
+
+        with pytest.raises(StudioError, match="only text on the art"):
+            p.fix_regions(page, "letterer", split={bubble["id"]: [box, box]})
     finally:
         engine.close()

@@ -40,7 +40,8 @@ the pages; you read their results.
      of those can be approved from the script.
    - `review_page`: `approved`, or `changes_requested` with notes saying exactly what to change. A
      lettering fix goes to a letterer (it gets your notes from `start_pages`); fix a translation
-     yourself with `set_translations`. At most two rounds per page. A worker that ended without
+     yourself with `set_translations`, and missed text a letterer reported with `fix_regions`
+     (then translate what it adds). At most two rounds per page. A worker that ended without
      releasing still holds its claims: once it has returned, `start_pages(..., take_over=true)`.
 7. Last, the consistency pass: `check_consistency` (glossary misses, name variants, honorifics,
    bubbles without a speaker, open problems) and `get_script(speaker=...)` for each main character's
@@ -63,7 +64,13 @@ You read the whole chapter and write its script, as a scanlation translator does
      order (`[["r2", "r7"]]`); the result shows the page's groups, and the script marks a linked
      bubble with `(+r7)`;
    - misread OCR (`source`), detections that aren't text (`dismissed`, with why), and every
-     bubble's `speaker`.
+     bubble's `speaker`;
+   - the regions on the art, with `fix_regions` (one call per page; boxes in page pixels, read
+     off `view_page`'s ruler): `add` a box around each text the detector missed (sound effects, signs:
+     every untranslated Japanese on the page counts); a box over a fragment the detector caught
+     replaces it; `split` a region that holds two texts (a label and a sound effect); `merge`
+     regions that are one text. The new regions come back read: check their source, translate
+     them with the rest. Small text in a margin that is only a page number is left as drawn.
 3. Set down what others need: `set_glossary` (names romanized and consistent, terms with their
    English); `update_notes` for the letterers: the lettering conventions of this chapter (which
    kinds of lines are shouts, whispers, thoughts, captions; the sound-effect policy), and with
@@ -89,12 +96,13 @@ You letter a batch of pages from the translator's script; work through them in o
    2. Letter every region in one `set_translations` call with `styles` (see Lettering) and the line
       breaks the bubbles need.
    3. Fix every problem and consider every hint in one more call with only the regions you change.
+      Lettering the cleaning left behind (a stroke, dots): `fix_regions(clean=[box, ...])`.
       When unsure between options, `preview_region` shows up to four side by side; don't preview
       what the measurements already tell you.
    4. Check the page once: `view_page(page, layer="review")`; `view_regions` for anything doubtful.
 3. `release_pages(project, worker, reports)` once, at the end: per page a few lines on what you
-   decided, every wording change, and what you could not fix (missed text the detector didn't find,
-   bad cleaning).
+   decided, every wording change, and what you could not fix (Japanese the translator left
+   without a region: say where, so the coordinator adds it).
 
 **The words are the translator's.** Line breaks are yours. Change wording only when a line doesn't
 fit (a problem) and line breaks, the preset's size, `padding` or a `box` into free space don't
@@ -190,5 +198,6 @@ considered, and the rendered page reads naturally from top right to bottom left.
 
 ## Limits of this version
 
-You can't yet add regions the detector missed, split or merge regions, curve text along a path, or
-touch the cleaning. Report those (letterers: in `release_pages`; the translator: in its report).
+Bubbles can't be split or merged (link the bubbles of one sentence), text can't follow a curved
+path, and regions added by hand are text on the art only. Report what you couldn't fix
+(letterers: in `release_pages`; the translator: in its report).
