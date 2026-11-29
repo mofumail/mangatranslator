@@ -45,13 +45,17 @@ uv run python eval/rebuild_check.py eval/runs/X                                 
 - `mangatl/project/capture.py` `READ_KEYS`: every region key typesetting reads must be listed there
   (and carried by capture `_region` / `_item`); `tests/test_project.py` enforces it. Keys the
   renderer writes (`mt_outcome`, `mt_font_size`, `mt_max_font`, `mt_layout`) are listed in the test.
-- Region fields the agent sets (`style`, `speaker`, `dismissed`, `link`) live in the page document
-  (`mangatl/project/model.py` Region) and in `stages.TEXT_STAGE_KEYS`, so they survive re-preparation.
+- Region fields the agent sets (`style`, `speaker`, `dismissed`, `link`) and the OCR's doubt
+  (`ocr_alt`) live in the page document (`mangatl/project/model.py` Region) and in
+  `stages.TEXT_STAGE_KEYS`, so they survive re-preparation.
+- Editing a drafted page never re-sorts its reading order (the translator's fixes stand): new
+  regions are inserted where they belong (`regions._insert`).
 - Fonts `fonts/CC Wild Words` and `fonts/Anime Ace` are licensed, user-supplied and gitignored; the
   studio's default style sheet uses them. Comic Neue and Bangers are bundled (OFL).
-- The studio's lettering defaults (presets, em dash, synthetic styles, `grow_short_text`) are off
-  in the harness (`PLAIN`) and the studio GPU test, so a page can be compared pixel for pixel with
-  the harness output; `ref-grow` covers `grow_short_text`.
+- The studio's lettering defaults (presets, em dash, synthetic styles, `grow_short_text`, no
+  hyphenation) are off in the harness (`PLAIN`) and the studio GPU test, so a
+  page can be compared pixel for pixel with the harness output; `ref-grow` covers
+  `grow_short_text`.
 - Lettering decisions belong to the agent, as to a professional letterer: the studio measures and
   fits sizes, it doesn't choose presets or stack letters on its own (`LetterStyle.layout`).
 - skia's bundled fontconfig prints "Fontconfig error" lines at start; entry points call
@@ -68,7 +72,8 @@ uv run python eval/rebuild_check.py eval/runs/X                                 
   web.py + static/ (inspector UI), playbook.md (split by role: coordinator, translator,
   letterer); `docs/agents/` (Claude Code agent definitions for the translator and letterers)
 - `mangatl/pipeline/stages.py` (the stage API), `draft.py` (drafting a file, long strips cut into
-  sections), `stored.py` (stages on a stored page)
+  sections), `stored.py` (stages on a stored page), `regions.py` (regions edited by hand: text on
+  the art added, split or merged as drafting would have found it; cleaning touch-ups)
 - `mangatl/engine/`: models, VRAM budget, priority GPU slot, jobs
 - `mangatl/project/`: page document, op log with undo, the SQLite project file
 - `mangatl/typeset/`: layout, rendering, `style.py` (per-region lettering)

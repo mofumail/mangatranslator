@@ -105,6 +105,7 @@ from Claude Code's transcripts.
 | Project | `get_playbook` (coordinator, translator or letterer), `open_project`, `list_projects`, `draft`, `project_status` |
 | Reading | `get_script` (by panel, with length budgets; or one speaker), `view_pages` (3 or 12 pages per image), `view_page` (a layer, or original beside rendered for review), `view_regions` (several close up in one image), `get_page`, `region_history` |
 | Translating | `set_script` (several pages: order, corrected source, speakers, links, dismissals, translations), `set_translations` (with speakers and styles), `annotate_regions`, `set_order` |
+| Regions | `fix_regions` (text on the art: add what the detector missed, split, merge; clean up leftover lettering) |
 | Lettering | `start_pages` (claim a batch), `preview_region` (up to four variants side by side, nothing saved), `get_style_sheet`, `set_style_sheet`, `list_fonts` |
 | Chapter | `get_notes`, `update_notes` (chapter or page notes), `set_glossary`, `check_consistency` (glossary misses, name variants, honorifics, lines without a speaker) |
 | Workflow | `release_pages` (letterer reports), `review_page` (approve / request changes), `export_project` (script, CBZ) |
@@ -186,11 +187,11 @@ instance on a chapter, and its output and its own feedback on the tools become t
 Done so far:
 - the MCP server and the inspector;
 - per-region lettering with measurements and previews;
-- chapter bookkeeping: speakers, glossary, script, reviews, history, export.
+- chapter bookkeeping: speakers, glossary, script, reviews, history, export;
+- region editing on the art (add, split, merge) and cleaning touch-ups.
 
 Not yet possible:
-- adding, splitting or merging regions the detector got wrong;
-- re-cleaning a region;
+- splitting or merging bubbles;
 - curved text;
 - editing in the UI.
 
