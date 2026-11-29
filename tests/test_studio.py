@@ -16,6 +16,7 @@ from PIL import Image  # noqa: E402
 from mangatl.studio.workspace import (  # noqa: E402
     STATIC,
     StudioProject,
+    _hint,
     _natural_key,
     _problem,
     _slug,
@@ -203,3 +204,10 @@ def test_the_agent_definitions_name_real_tools():
         listed_tools = next(line for line in f.read_text().splitlines() if line.startswith("tools:"))
         wanted = {t.strip().removeprefix("mcp__mangatl-studio__") for t in listed_tools[6:].split(",")}
         assert wanted <= names, (f.name, wanted - names)
+
+
+def test_hints_flag_text_touching_its_bubble_and_short_text_left_small():
+    assert "touches" in str(_hint(region(kind="bubble", margin=0.0, fill=0.5)))
+    assert _hint(region(kind="bubble", margin=4.0, fill=0.5)) is None
+    assert _hint(region(kind="outside", margin=0.0, fill=0.5)) is None  # text on the art: no edge
+    assert "bigger scale" in str(_hint(region(kind="bubble", margin=9.0, fill=0.1)))

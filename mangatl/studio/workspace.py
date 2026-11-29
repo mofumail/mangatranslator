@@ -734,7 +734,7 @@ class StudioProject:
         with self.lock:
             self.page(page_id)["summary"] = {
                 k: info[k] if k != "problems" else len(info[k])
-                for k in ("regions_total", "translated", "dismissed", "problems")
+                for k in ("regions_total", "translated", "dismissed", "problems", "hints")
             }
             self._save_meta()
 
@@ -895,7 +895,7 @@ class StudioProject:
         for item in ordered:
             if item.get("link"):
                 links[item["link"]].append(item["region_id"])
-        regions, problems = [], []
+        regions, problems, hints = [], [], 0
         for n, (item, text, read) in enumerate(zip(ordered, translations, ocr, strict=True), 1):
             rid = item["region_id"]
             o = outcomes.get(rid, {})
@@ -943,6 +943,7 @@ class StudioProject:
                 hint = _hint(region)
                 if hint:
                     region["hint"] = hint
+                    hints += 1
             if only is None or rid in only:
                 regions.append(region)
         dismissed = sum(1 for item in ordered if item.get("dismissed"))
@@ -959,6 +960,7 @@ class StudioProject:
             "regions_total": len(ordered) - dismissed,
             "dismissed": dismissed,
             "problems": problems,
+            "hints": hints,
             "regions": regions,
             "output": str(self.output_path(page_id)),
         }
@@ -1195,7 +1197,10 @@ def _source_size(glyphs: dict, bbox) -> float | None:
 
 
 def _hint(region: dict) -> str | None:
-    """Not a problem, but worth a look: short text left small in a big bubble."""
+    """Not a problem, but worth a look: short text left small in a big bubble, text touching
+    a bubble's edge."""
+    if region["outcome"] == "fit" and region["kind"] == "bubble" and region.get("margin") == 0:
+        return "text touches the bubble's edge: rebreak, pad or shorten"
     fill, size, cap = region.get("fill"), region.get("font_size"), region.get("max_font")
     if (
         region["outcome"] == "fit"

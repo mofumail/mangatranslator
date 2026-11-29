@@ -164,7 +164,8 @@ Regions come back with only the fields that apply, in reading order:
 - `preset` (when not the kind's default) / `style`: the lettering the region uses.
 - `speaker`, `linked_with`, `dismissed`, `panel`, and `source_size` (the source lettering's size
   relative to the page's: above ~1.4 is loud).
-- `problem`: needs work. `hint`: worth a look, e.g. short text left small in a big bubble.
+- `problem`: needs work. `hint`: worth a look (short text left small in a big bubble, text touching
+  the bubble's edge).
 - A result after an edit lists the regions you changed; `untranslated_elsewhere` and
   `problems_elsewhere` name the rest of the page's open work.
 
