@@ -44,3 +44,20 @@ def test_a_bubbles_budget_before_its_first_render_uses_the_renderers_size_cap():
     assert _size_cap(None, 20, 2.0) == pytest.approx(20 * 2.0**1.5)  # a shout
     assert _size_cap(LetterStyle(scale=1.3), 20, 2.0) == pytest.approx(26)  # a style decides
     assert _size_cap(LetterStyle(size=40), 20, None) == 40
+
+
+@pytest.mark.parametrize("deg", [-40, -12, 7, 30, 45, 70])
+def test_rotated_text_is_fitted_in_frames_inside_its_area(deg):
+    """Text on the art rotated by its tilt or the letterer's angle is laid out in rectangles that
+    stay inside the area once rotated (run 3: a diagonal sound effect got the upright box), the
+    flatter ones longer: a diagonal effect can run along the diagonal."""
+    import math
+
+    from mangatl.typeset.page import _rotated_frames
+
+    area = (100, 50, 400, 250)
+    frames = _rotated_frames(area, deg, padding=5)
+    c, s = abs(math.cos(math.radians(deg))), abs(math.sin(math.radians(deg)))
+    for fw, fh in frames:
+        assert fw * c + fh * s <= 290 + 1e-6 and fw * s + fh * c <= 190 + 1e-6
+    assert frames[0][0] > frames[-1][0]  # the flatter frames are longer

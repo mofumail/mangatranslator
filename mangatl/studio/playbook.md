@@ -148,15 +148,19 @@ the way a professional letterer makes it, by looking at the source: set it per r
   in a big bubble), smaller for asides. The size is a ceiling: the text is fitted at or below it.
 - **Shape.** `align` left/right for text that hugs one side of a bubble or a caption; `line_spacing`
   to loosen or tighten; `padding` for more room to the edge; `rotation` for tilted bubbles and
-  text on the art; `box` / `offset` to put text where the bubble's centre is wrong (a tail, an
-  overlap with art).
+  text on the art (rotated text is fitted along the rotated frame, so a diagonal sound effect
+  runs the length of its diagonal); `box` / `offset` to put text where the bubble's centre is
+  wrong (a tail, an overlap with art). On the art a `box` moves the English anywhere (free space
+  beside a narrow column); the original lettering is still erased.
+- **Hyphens.** Words aren't broken with hyphens: a long word that doesn't fit comes out smaller.
+  Rebreak, give the text more room or say it shorter; `hyphenate: true` only for a long word in
+  a narrow bubble with no other way.
 - **Vertical source lettering.** Japanese is written in columns; English is lettered in
   horizontal lines, in bubbles always. On the art, look at how the source is drawn: a word drawn
   big down a tall column (a brush sound effect, a technique name, "DEMON!?") is usually lettered
   stacked, one letter per line, with `layout: "stacked"`: it is then as big as the column allows
   (a `size` caps it). A phrase, or lettering that runs along the art at an angle, stays horizontal
-  (`rotation` to follow it). Nothing is stacked unless you ask; never hyphenate a single word to
-  fit, stack it or say it shorter.
+  (`rotation` to follow it). Nothing is stacked unless you ask.
 - **Colour.** `color`, `outline`, `outline_color` for text over art or in dark bubbles.
 
 ## Reading the outcomes

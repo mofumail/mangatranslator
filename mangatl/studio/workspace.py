@@ -117,6 +117,7 @@ class Studio:
                 "typesetting.synthetic_styles": True,
                 "typesetting.em_dash": True,
                 "typesetting.grow_short_text": True,
+                "typesetting.hyphenate_before_scaling": False,
             }
         )
         return settings.overridden(self.overrides)
@@ -541,6 +542,7 @@ class StudioProject:
                 "typesetting.synthetic_styles": ts.synthetic_styles,
                 "typesetting.em_dash": ts.em_dash,
                 "typesetting.grow_short_text": ts.grow_short_text,
+                "typesetting.hyphenate_before_scaling": ts.hyphenate_before_scaling,
             }
         )
         if w.typeset_done and drafted_base != ts.base_size:

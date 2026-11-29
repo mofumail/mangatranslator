@@ -44,6 +44,9 @@ class LetterStyle(BaseModel):
     )
     offset: tuple[float, float] | None = None  # move the text block by (dx, dy) px
     padding: float | None = Field(default=None, ge=0)  # margin to the bubble's edge (px)
+    # break a word too long for its line with a hyphen ("APOTHE-/CARY"); the studio leaves it off,
+    # as letterers avoid it, and a region turns it on where a long word has no other way to fit
+    hyphenate: bool | None = None
 
     def over(self, base: LetterStyle | None) -> LetterStyle:
         """This style on top of `base`: fields set here win."""

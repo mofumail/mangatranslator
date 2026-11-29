@@ -284,6 +284,7 @@ def build(studio: Studio) -> MCPServer:
           color / outline_color: "#rrggbb"; outline: width in px (0 none)
           box: [x1, y1, x2, y2] the text area on the page instead of the bubble's
           offset: [dx, dy] move the text block in px; padding: margin to the bubble's edge in px
+          hyphenate: true lets a word too long for its line break with a hyphen (off by default)
         Refuses a page another worker holds."""
 
         def run(p: StudioProject) -> dict:

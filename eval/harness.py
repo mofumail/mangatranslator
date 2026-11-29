@@ -51,6 +51,7 @@ PLAIN = [
     "typesetting.em_dash=false",
     "typesetting.synthetic_styles=false",
     "typesetting.grow_short_text=false",
+    "typesetting.hyphenate_before_scaling=true",
 ]
 
 

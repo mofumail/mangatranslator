@@ -367,7 +367,6 @@ def render_text_skia(
     layout_only: bool = False,
     fallback_padding_pixels: float | None = None,
     layout_dimensions: tuple[float, float] | None = None,
-    oriented_dimensions: tuple[float, float] | None = None,
     offset: tuple[float, float] | None = None,
 ) -> Image.Image:
     """
@@ -530,6 +529,7 @@ def render_text_skia(
         log_message(f"Rendered at size {layout_data['font_size']}", verbose=verbose)
         result = Image.new("RGBA", (1, 1))
         result.info["font_size"] = layout_data["font_size"]
+        result.info["lines"] = len(layout_data["lines"])
         return result
 
     loaded_typefaces, loaded_hb_faces = _load_style_variants(

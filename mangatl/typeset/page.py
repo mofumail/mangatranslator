@@ -255,6 +255,7 @@ def _styled_config(rc: RenderingConfig, style: LetterStyle | None) -> RenderingC
         outline_px=style.outline if style.outline is not None else rc.outline_px,
         outline_color_rgb=rgb(style.outline_color) or rc.outline_color_rgb,
         align=style.align or rc.align,
+        hyphenate_before_scaling=rc.hyphenate_before_scaling if style.hyphenate is None else style.hyphenate,
     )
 
 
@@ -265,11 +266,20 @@ def _styled_font(style: LetterStyle | None, default_dir: str) -> str:
 _OsbAttempt = tuple[float, bool, tuple[float, float] | None]
 
 
+def _osb_area(bubble: dict[str, Any], style: LetterStyle | None) -> tuple:
+    """Where text on the art goes: the style's box (the original lettering is still cleaned), else
+    the region's box."""
+    return tuple(style.box) if style is not None and style.box else tuple(bubble["bbox"])
+
+
 def _osb_render_attempts(bubble: dict[str, Any], config: Settings, sizes: _RenderSizes) -> list[_OsbAttempt]:
-    """(rotation, vertical stack, layout dimensions) to try for an outside text, in order."""
+    """(rotation, vertical stack, layout dimensions) to try for an outside text, in order; the
+    dimensions of a rotated attempt are chosen when fitting (_rotated_frames)."""
+    style = _style_of(bubble, config, "outside")
+    if style is not None and style.rotation is not None:  # the letterer's angle
+        return [(float(style.rotation), False, None)]
     verbose = config.verbose
     osb = config.typesetting.outside
-    bbox = bubble["bbox"]
     rotation_deg = 0.0
     if osb.follow_tilt:
         rotation_deg = compute_effective_tilt_angle(
@@ -286,20 +296,52 @@ def _osb_render_attempts(bubble: dict[str, Any], config: Settings, sizes: _Rende
                 f"OSB tilt applied: {rotation_deg:.1f} deg (conf: {conf:.2f}, axis: {bubble.get('tilt_axis', 'none')})",
                 verbose=verbose,
             )
-
-    tilted_layout_dims = None
-    if abs(rotation_deg) > 0.01:
-        shrink = max(0.70, math.cos(math.radians(rotation_deg)))
-        avail_w = max(1.0, (bbox[2] - bbox[0]) - 2 * sizes.osb_padding_pixels)
-        avail_h = max(1.0, (bbox[3] - bbox[1]) - 2 * sizes.osb_padding_pixels)
-        tilted_layout_dims = (avail_w * shrink, avail_h * shrink)
-
     # The detected tilt first, then upright. Letters are stacked only when the agent asks for it
     # (LetterStyle.layout): whether a word drawn in a column is stacked is a letterer's call
-    attempts = [(rotation_deg, False, tilted_layout_dims)]
+    attempts = [(rotation_deg, False, None)]
     if abs(rotation_deg) > 0.01:
         attempts.append((0.0, False, None))
     return attempts
+
+
+def _frame_inside(w: float, h: float, deg: float, frame_h: float) -> tuple[float, float] | None:
+    """The longest frame `frame_h` tall that fits in a w x h box when rotated by `deg`."""
+    c, s = abs(math.cos(math.radians(deg))), abs(math.sin(math.radians(deg)))
+    limits = [
+        (w - frame_h * s) / c if c > 1e-6 else math.inf,
+        (h - frame_h * c) / s if s > 1e-6 else math.inf,
+    ]
+    frame_w = min(limits)
+    return (frame_w, frame_h) if frame_w >= 1 and frame_h >= 1 else None
+
+
+def _largest_frame(w: float, h: float, deg: float) -> tuple[float, float]:
+    """The largest-area rectangle, rotated by `deg`, inside a w x h box (its sides along the
+    rotated axes)."""
+    s, c = abs(math.sin(math.radians(deg))), abs(math.cos(math.radians(deg)))
+    long_side, short_side = max(w, h), min(w, h)
+    if short_side <= 2 * s * c * long_side or abs(s - c) < 1e-10:
+        x = short_side / 2
+        return (x / s, x / c) if w >= h else (x / c, x / s)
+    cos_2a = c * c - s * s
+    return (w * c - h * s) / cos_2a, (h * c - w * s) / cos_2a
+
+
+ROTATED_FRAME_HEIGHTS = (0.25, 0.5, 1.0)  # shares of the largest frame's height, flattest first
+# a rotated frame that breaks the text into one more line must letter it this much bigger
+# (ch6 012: "GUH..." one line at 15 px over "GUH / ..." at 16)
+EXTRA_LINE_GAIN = 1.1
+
+
+def _rotated_frames(area: tuple, rotation: float, padding: float) -> list[tuple[float, float]]:
+    """Layout areas for text rotated by `rotation` inside `area` (padded), flattest first: the
+    largest rotated rectangle that fits and longer, flatter ones (a diagonal sound effect runs
+    along the diagonal). Each fits inside the area, so the text never reaches past it."""
+    w = max(1.0, area[2] - area[0] - 2 * padding)
+    h = max(1.0, area[3] - area[1] - 2 * padding)
+    largest = _largest_frame(w, h, rotation)
+    frames = [f for k in ROTATED_FRAME_HEIGHTS if (f := _frame_inside(w, h, rotation, largest[1] * k))]
+    return frames or [(w, h)]
 
 
 def _render_osb_attempt(
@@ -317,8 +359,6 @@ def _render_osb_attempt(
     style = _style_of(bubble, config, "outside")
     sizes = _styled_sizes(sizes, style, outside=True)
     text = styled_text(text, style, config.typesetting.em_dash)
-    if style is not None and style.rotation is not None:
-        rotation_deg = style.rotation
     is_dark_text = bubble.get("is_dark_text", True)
     text_color_rgb = bubble.get("text_color_rgb", None)
     if style is not None and style.color:
@@ -331,7 +371,7 @@ def _render_osb_attempt(
         else:
             text_bg_rgb = (0, 0, 0) if is_dark_text else (255, 255, 255)
 
-    area = style.box if style is not None and style.box else bubble["bbox"]
+    area = _osb_area(bubble, style)
     render_config = _styled_config(_text_render_config(config, sizes, is_outside_text=True), style)
     render_config = _stacked_config(render_config, style, area)
     return render_text_skia(
@@ -378,18 +418,35 @@ def _fitting_osb_attempts(
     config: Settings,
     sizes: _RenderSizes,
 ) -> list[_OsbAttempt]:
-    """The OSB attempts from the first one whose layout fits; empty if none fits."""
+    """The OSB attempts from the first one whose layout fits, a rotated one in the frame its text
+    comes out biggest in (an extra line has to earn EXTRA_LINE_GAIN; the flattest of equals);
+    empty if none fits."""
     attempts = _osb_render_attempts(bubble, config, sizes)
-    for k, attempt in enumerate(attempts):
-        try:
-            _render_osb_attempt(image, bubble, text, bubble_id, config, sizes, attempt, True)
-        except Exception as e:
-            log_message(
-                f"OSB layout failed at {attempt[0]:.1f} deg (vertical_stack={attempt[1]}): {e}",
-                verbose=config.verbose,
-            )
-            continue
-        return attempts[k:]
+    style = _style_of(bubble, config, "outside")
+    area = _osb_area(bubble, style)
+    padding = _styled_config(_text_render_config(config, sizes, is_outside_text=True), style).padding_pixels
+    for k, (rotation, stacked, dims) in enumerate(attempts):
+        frames = [dims]
+        if abs(rotation) > 0.01 and not (stacked or _stacked(style)):
+            frames = _rotated_frames(area, rotation, padding)
+        best: tuple[float, tuple[float, float] | None] | None = None
+        for frame in frames:
+            try:
+                out = _render_osb_attempt(
+                    image, bubble, text, bubble_id, config, sizes, (rotation, stacked, frame), True
+                )
+            except Exception as e:
+                log_message(
+                    f"OSB layout failed at {rotation:.1f} deg (vertical_stack={stacked}, frame {frame}): {e}",
+                    verbose=config.verbose,
+                )
+                continue
+            lines = int(out.info.get("lines") or 1)
+            size = float(out.info.get("font_size") or 0) / EXTRA_LINE_GAIN ** (lines - 1)
+            if best is None or size > best[0]:
+                best = (size, frame)
+        if best is not None:
+            return [(rotation, stacked, best[1]), *attempts[k + 1 :]]
     return []
 
 
