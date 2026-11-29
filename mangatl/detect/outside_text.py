@@ -422,10 +422,10 @@ def _drop_page_numbers(
 ) -> list:
     """Drop OSB detections that OCR as page numbers.
 
-    Only small detections in the top/bottom margin are OCR'd."""
+    Only small detections in a margin are OCR'd: top and bottom, and the sides, where page
+    numbers run down the edge (ch6 015: "161")."""
     suspicious_crops = []
     suspicious_indices = []
-    safe_results = []
 
     margin_threshold = max(0.0, min(0.3, config.detection.outside_text.page_filter_margin))
     min_area_threshold = max(0.0, min(0.2, config.detection.outside_text.page_filter_min_area))
@@ -433,9 +433,14 @@ def _drop_page_numbers(
     for i, res in enumerate(outside_text_results):
         bbox, _ = res
         x1, y1, x2, y2 = [int(c) for c in bbox]
-        cy = (y1 + y2) / 2
+        cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
 
-        is_in_margin = (cy < img_h * margin_threshold) or (cy > img_h * (1 - margin_threshold))
+        is_in_margin = (
+            cy < img_h * margin_threshold
+            or cy > img_h * (1 - margin_threshold)
+            or cx < img_w * margin_threshold
+            or cx > img_w * (1 - margin_threshold)
+        )
 
         area = (x2 - x1) * (y2 - y1)
         is_small = area < (img_w * img_h * min_area_threshold)
@@ -443,8 +448,6 @@ def _drop_page_numbers(
         if is_in_margin and is_small:
             suspicious_crops.append(pil_image.crop((x1, y1, x2, y2)))
             suspicious_indices.append(i)
-        else:
-            safe_results.append(res)
 
     if suspicious_crops:
         log_message(
@@ -453,13 +456,13 @@ def _drop_page_numbers(
         )
         suspicious_texts = extract_text_with_manga_ocr(suspicious_crops, config.models, verbose=verbose)
 
-        for i, text in enumerate(suspicious_texts):
-            if not _is_page_number(text):
-                safe_results.append(outside_text_results[suspicious_indices[i]])
-            else:
+        numbers = set()
+        for i, text in zip(suspicious_indices, suspicious_texts, strict=True):
+            if _is_page_number(text):
+                numbers.add(i)
                 log_message(f"Filtered out page number: '{text}'", verbose=verbose)
-
-        outside_text_results = safe_results
+        # the rest keep their detection order (later steps number regions and seed by it)
+        outside_text_results = [res for i, res in enumerate(outside_text_results) if i not in numbers]
         log_message(
             f"Remaining OSB regions after filtering: {len(outside_text_results)}",
             verbose=verbose,

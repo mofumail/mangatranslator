@@ -51,7 +51,8 @@ the pages; you read their results.
 
 You read the whole chapter and write its script, as a scanlation translator does from the raws.
 1. Read it: `get_script(project)` (every page in reading order, grouped by panel; each bubble with
-   `~N`, about how many characters fit in it at full size) and `get_notes`. Then the art, in one
+   `~N`, about how many characters fit in it at full size; `(or X?)` where the two OCR passes
+   read the lettering differently; `(spiky)` / `(rectangle)` bubble outlines) and `get_notes`. Then the art, in one
    call: `view_pages(project, per_image=3)` (three pages per image at reading size, regions
    labelled by id). Read it the way a reader does: who says each line (tails, faces), what happens
    in each panel, the mood, the visual gags. `view_regions` for lettering the OCR got wrong.
@@ -137,10 +138,11 @@ sized automatically up to the page's dialogue size; short text (an exclamation, 
 would sit small in a big bubble is lettered bigger. Every other lettering decision is yours, made
 the way a professional letterer makes it, by looking at the source: set it per region with
 `styles` in `set_translations` (a region's own `size` or `scale` also replaces the automatic size).
-- **Preset by bubble type.** Spiky bubble or big shaky lettering: `shout` (`source_size` 1.5 and
-  up usually means a shout, but big lettering can also be a calm line in a big bubble: look).
-  Cloud bubble: `thought`. Small lettering or a dotted bubble: `whisper`. Rectangular caption box:
-  `narration`.
+- **Preset by bubble type.** Spiky bubble (`shape: spiky`) or big shaky lettering: `shout`
+  (`source_size` 1.5 and up usually means a shout, but big lettering can also be a calm line in a
+  big bubble: look; a spiky outline is only flagged when it is clearly spiky).
+  Cloud bubble: `thought`. Small lettering or a dotted bubble: `whisper`. Rectangular caption box
+  (`shape: rectangle`): `narration`.
 - **Size.** `scale` relative to the page's dialogue size (or `size` in px). Keep one size for
   ordinary dialogue across the page; go bigger for emphasis (a hint flags short text still small
   in a big bubble), smaller for asides. The size is a ceiling: the text is fitted at or below it.
@@ -172,6 +174,8 @@ Regions come back with only the fields that apply, in reading order:
 - `preset` (when not the kind's default) / `style`: the lettering the region uses.
 - `speaker`, `linked_with`, `dismissed`, `panel`, and `source_size` (the source lettering's size
   relative to the page's: above ~1.4 is loud).
+- `ocr_alt`: the other OCR pass's read where the two disagree: look at the lettering and set
+  `source`. `shape`: a bubble's outline when it is spiky or a rectangle.
 - `problem`: needs work. `hint`: worth a look (short text left small in a big bubble, text touching
   the bubble's edge).
 - A result after an edit lists the regions you changed; `untranslated_elsewhere` and

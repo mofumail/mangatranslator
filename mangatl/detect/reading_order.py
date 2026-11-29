@@ -1,5 +1,21 @@
 from typing import Any
 
+# Detected panel boxes overlap where gutters are thin or slanted: two panels still count as one
+# above (or beside) the other when they overlap by up to this share of the smaller one's height
+# (width), or PANEL_OVERLAP_PX (ch6 002: 54 px of a 444 px panel; 007: 68 px of a 318 px one)
+PANEL_OVERLAP_SHARE = 0.25
+PANEL_OVERLAP_PX = 50
+
+
+def _overlap_allowed(a, b, axis: int) -> float:
+    """How far boxes a and b may overlap along `axis` (0: x, 1: y) and still be in sequence."""
+    return max(PANEL_OVERLAP_PX, PANEL_OVERLAP_SHARE * min(a[axis + 2] - a[axis], b[axis + 2] - b[axis]))
+
+
+def _above(a, b) -> bool:
+    """Whether box a ends above box b starts (allowing for the boxes' overlap)."""
+    return a[3] <= b[1] + _overlap_allowed(a, b, 1)
+
 
 def sort_panels_by_reading_order(panels, reading_direction="rtl"):
     """Return panel indices in reading order using the same logic as bubble sorting."""
@@ -42,7 +58,7 @@ def sort_panels_by_reading_order(panels, reading_direction="rtl"):
         for parent in nodes:
             if node["id"] == parent["id"]:
                 continue
-            is_above = parent["bbox"][3] <= (node["bbox"][1] + 50)
+            is_above = _above(parent["bbox"], node["bbox"])
             x_overlap = _iou_x(parent["bbox"], node["bbox"])
             if is_above and x_overlap > 0.2:
                 is_root = False
@@ -52,9 +68,9 @@ def sort_panels_by_reading_order(panels, reading_direction="rtl"):
 
     if root_nodes:
         current = (
-            max(root_nodes, key=lambda n: n["bbox"][2])
+            max(root_nodes, key=lambda n: (n["bbox"][2], -n["bbox"][1]))
             if rtl
-            else min(root_nodes, key=lambda n: n["bbox"][0])
+            else min(root_nodes, key=lambda n: (n["bbox"][0], n["bbox"][1]))
         )
     else:
         current = min(nodes, key=lambda n: n["bbox"][1])
@@ -92,10 +108,10 @@ def sort_panels_by_reading_order(panels, reading_direction="rtl"):
         for cand in candidates:
             cand_box = cand["bbox"]
             if rtl:
-                is_row_neighbor = cand_box[2] <= (c_box[0] + 50)
+                is_row_neighbor = cand_box[2] <= c_box[0] + _overlap_allowed(cand_box, c_box, 0)
                 dist_x = c_box[0] - cand_box[2]
             else:
-                is_row_neighbor = cand_box[0] >= (c_box[2] - 50)
+                is_row_neighbor = cand_box[0] >= c_box[2] - _overlap_allowed(cand_box, c_box, 0)
                 dist_x = cand_box[0] - c_box[2]
 
             if is_row_neighbor:
@@ -104,22 +120,20 @@ def sort_panels_by_reading_order(panels, reading_direction="rtl"):
                     row_candidates.append((dist_x, cand))
 
         if row_candidates:
-            row_candidates.sort(key=lambda x: x[0])
-            row_cand = row_candidates[0][1]
+            # the nearest gap first (overlapping boxes count as no gap), then the top one
+            row_candidates.sort(key=lambda x: (int(max(0, x[0]) / 50), x[1]["bbox"][1]))
 
-        # Veto ceiling for row_cand to prevent jumping to bottom of previous column
-        if row_cand:
-            is_blocked = False
+        # Veto ceiling: the nearest row neighbour with no unread panel above it (one with a panel
+        # above would jump to the bottom of the previous column)
+        def _ceiling_blocked(cand) -> bool:
             for other in candidates:
-                if other["id"] == row_cand["id"]:
+                if other["id"] == cand["id"]:
                     continue
-                is_above = other["bbox"][3] <= (row_cand["bbox"][1] + 50)
-                x_overlap = _iou_x(other["bbox"], row_cand["bbox"])
-                if is_above and x_overlap > 0.2:
-                    is_blocked = True
-                    break
-            if is_blocked:
-                row_cand = None
+                if _above(other["bbox"], cand["bbox"]) and _iou_x(other["bbox"], cand["bbox"]) > 0.2:
+                    return True
+            return False
+
+        row_cand = next((cand for _, cand in row_candidates if not _ceiling_blocked(cand)), None)
 
         # Dual veto: ceiling (topological) + right-neighbor (row start)
         if col_cand:
@@ -127,7 +141,7 @@ def sort_panels_by_reading_order(panels, reading_direction="rtl"):
             for other in candidates:
                 if other["id"] == col_cand["id"]:
                     continue
-                is_above = other["bbox"][3] <= (col_cand["bbox"][1] + 50)
+                is_above = _above(other["bbox"], col_cand["bbox"])
                 x_overlap = _iou_x(other["bbox"], col_cand["bbox"])
                 if is_above and x_overlap > 0.2:
                     is_blocked = True
@@ -166,7 +180,7 @@ def sort_panels_by_reading_order(panels, reading_direction="rtl"):
                 for parent in candidates:
                     if node["id"] == parent["id"]:
                         continue
-                    is_above = parent["bbox"][3] <= (node["bbox"][1] + 50)
+                    is_above = _above(parent["bbox"], node["bbox"])
                     x_overlap = _iou_x(parent["bbox"], node["bbox"])
                     if is_above and x_overlap > 0.2:
                         is_root = False
@@ -176,9 +190,9 @@ def sort_panels_by_reading_order(panels, reading_direction="rtl"):
 
             if sub_roots:
                 next_node = (
-                    max(sub_roots, key=lambda n: n["bbox"][2])
+                    max(sub_roots, key=lambda n: (n["bbox"][2], -n["bbox"][1]))
                     if rtl
-                    else min(sub_roots, key=lambda n: n["bbox"][0])
+                    else min(sub_roots, key=lambda n: (n["bbox"][0], n["bbox"][1]))
                 )
             else:
                 next_node = min(candidates, key=lambda n: n["bbox"][1])

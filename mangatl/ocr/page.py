@@ -116,6 +116,8 @@ def _refine_ocr_reads(
     from mangatl.ocr import line_ocr
 
     changed = False
+    for meta in bubble_metadata:
+        meta.pop("ocr_alt", None)  # set again below when this read's two passes disagree
     for i, meta in enumerate(bubble_metadata):
         if i >= len(texts) or not meta.get("is_outside_text"):
             continue
@@ -131,7 +133,11 @@ def _refine_ocr_reads(
         with models.use(Model.HAYAI) as hayai:
             reads = hayai.read([c.convert("RGB") for _, c in ok], max_patches=512, max_new_tokens=160)
         for (i, _), t in zip(ok, reads):
-            picked = line_ocr.pick_read(texts[i] if texts[i] != "[OCR FAILED]" else "", t.strip())
+            first = texts[i] if texts[i] != "[OCR FAILED]" else ""
+            picked = line_ocr.pick_read(first, t.strip())
+            alt = line_ocr.other_read(first, t.strip(), picked)
+            if alt:
+                bubble_metadata[i]["ocr_alt"] = alt
             if picked and picked != texts[i]:
                 texts[i] = picked
                 changed = True

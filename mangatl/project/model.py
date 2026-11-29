@@ -119,6 +119,7 @@ class Region(_Doc):
     seg_mask: MaskRef | None = None
     neighbors: list[Box] | None = None  # conjoined bubbles next to this one
     ocr: str | None = None
+    ocr_alt: str | None = None  # the other OCR pass's read, when the two disagree
     translation: str | None = None
     skip: bool = False  # erased, not translated (e.g. a Chinese block beside the Japanese)
     outside: OutsideText | None = None

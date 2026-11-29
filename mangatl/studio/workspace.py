@@ -161,6 +161,7 @@ class StudioProject:
         self._page_locks: dict[str, threading.RLock] = defaultdict(threading.RLock)
         self._work: OrderedDict[str, Any] = OrderedDict()  # page id -> WorkPage
         self._work_lock = threading.Lock()  # the cache (a page's own use is under its page lock)
+        self._shapes: dict[tuple, str | None] = {}  # bubble outlines, by page, region and box
         self.claims: dict[str, tuple[str, float]] = {}
         self.job = None
         meta_path = directory / "studio.json"
@@ -620,6 +621,7 @@ class StudioProject:
                     text = (fields["source"] or "").strip()
                     w.ocr_texts[ids.index(rid)] = text
                     item["ocr_text"] = text
+                    item.pop("ocr_alt", None)  # the doubt is settled
                     ran.add("ocr")
             for rid, name in speakers.items():
                 _set_field(w.ordered[ids.index(rid)], "speaker", name)
@@ -916,6 +918,16 @@ class StudioProject:
             dialogue = getattr(w.sizes, "main_max_font", None)
             config = w.config
             glyphs = dict(w.glyphs or {})
+            masks = {
+                tuple(c["bbox"]): c.get("base_mask") for c in w.cleaning if c.get("base_mask") is not None
+            }
+            shapes = {
+                item["region_id"]: self._shape(
+                    page_id, item, masks.get(tuple(item["bbox"]), item.get("seg_mask"))
+                )
+                for item in ordered
+                if not item.get("is_outside_text")
+            }
         outcomes = page.get("outcomes") or {}
         links: dict[str, list[str]] = defaultdict(list)
         for item in ordered:
@@ -931,6 +943,7 @@ class StudioProject:
                 "kind": "outside" if item.get("is_outside_text") else "bubble",
                 "bbox": [int(v) for v in item["bbox"]],
                 "ocr": read,
+                "ocr_alt": item.get("ocr_alt"),
                 "translation": text,
                 "outcome": "dismissed" if item.get("dismissed") else o.get("outcome", "empty"),
                 "font_size": o.get("font_size"),
@@ -940,6 +953,8 @@ class StudioProject:
                 region["panel"] = int(item["panel_id"])
             if item.get("class"):
                 region["detected_as"] = item["class"]
+            if shapes.get(rid):
+                region["shape"] = shapes[rid]
             source_size = _source_size(glyphs, item["bbox"])
             if source_size:
                 region["source_size"] = source_size
@@ -997,6 +1012,13 @@ class StudioProject:
         if only is not None:
             info["note"] = "only the regions just changed are listed; get_page shows all"
         return info
+
+    def _shape(self, page_id: str, item: dict, mask) -> str | None:
+        """A bubble's outline when it says something about the lettering (cached per box)."""
+        key = (page_id, item["region_id"], tuple(item["bbox"]))
+        if key not in self._shapes:
+            self._shapes[key] = bubble_shape(mask)
+        return self._shapes[key]
 
     def status(self) -> dict:
         pages = []
@@ -1061,15 +1083,16 @@ class StudioProject:
                     panel = r["panel"]
                     lines.append(f"(panel {panel})")
                 who = f"[{r['speaker']}] " if r.get("speaker") else ""
-                kind = " (art)" if r["kind"] == "outside" else ""
+                kind = " (art)" if r["kind"] == "outside" else f" ({r['shape']})" if r.get("shape") else ""
                 link = f" (+{','.join(r['linked_with'])})" if r.get("linked_with") else ""
                 if r.get("dismissed"):
                     lines.append(f"{r['order']}. {r['id']}{kind}: dismissed ({r['dismissed']})")
                     continue
                 fits = f" ~{r['fits']}" if budgets and r.get("fits") else ""
                 tail = f"   !! {r['problem']}" if r.get("problem") else ""
+                alt = f" (or {r['ocr_alt']}?)" if r.get("ocr_alt") else ""
                 lines.append(
-                    f"{r['order']}. {r['id']}{kind}{fits}{link} {who}{r['ocr']} → {r['translation'] or '—'}{tail}"
+                    f"{r['order']}. {r['id']}{kind}{fits}{link} {who}{r['ocr']}{alt} → {r['translation'] or '—'}{tail}"
                 )
         return "\n".join(lines)
 
@@ -1195,6 +1218,39 @@ class StudioProject:
     def regions_for_overlay(self, page_id: str) -> tuple[tuple[int, int], list[dict]]:
         info = self.page_info(page_id)
         return tuple(info["size"]), info["regions"]  # type: ignore[return-value]
+
+
+# A bubble's outline (its cleaning mask): spiky when its area fills less of its convex hull than
+# this (run 3's letterers: 6 of 15 shouts below it, 1 of 93 other bubbles); a rectangle (a
+# caption box) when it fills this much of its bounding box
+SPIKY_SOLIDITY = 0.88
+RECTANGLE_FILL = 0.95
+
+
+def bubble_shape(mask) -> str | None:
+    """ "spiky", "rectangle" or None (a round or unremarkable outline, or no mask)."""
+    import cv2
+    import numpy as np
+
+    if mask is None:
+        return None
+    m = (np.asarray(mask) > 0).astype(np.uint8)
+    if m.ndim == 3:
+        m = m[..., 0]
+    contours, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    if not contours:
+        return None
+    c = max(contours, key=cv2.contourArea)
+    area = cv2.contourArea(c)
+    hull = cv2.contourArea(cv2.convexHull(c))
+    _, _, w, h = cv2.boundingRect(c)
+    if area <= 0 or hull <= 0:
+        return None
+    if area / (w * h) >= RECTANGLE_FILL:
+        return "rectangle"
+    if area / hull < SPIKY_SOLIDITY:
+        return "spiky"
+    return None
 
 
 def sentences(regions: list[tuple[str, dict]]) -> list[tuple[str, str, str, str]]:
@@ -1331,7 +1387,7 @@ def font_samples(max_width: int = 900) -> Image.Image:
 
 
 # What an edit doesn't change (the agent has it from start_pages / get_page, or just sent it)
-STATIC = ("kind", "bbox", "ocr", "panel", "detected_as", "source_size", "fits")
+STATIC = ("kind", "bbox", "ocr", "ocr_alt", "shape", "panel", "detected_as", "source_size", "fits")
 SENT = ("translation", "speaker")
 
 

@@ -463,7 +463,7 @@ def prepare(w: WorkPage, refine_masks: bool = False) -> WorkPage:
 
 # Region fields set by reading (the read and the other-language skip) and what a person or agent
 # decided about the region
-TEXT_STAGE_KEYS = ("ocr_text", "mt_skip", "style", "speaker", "dismissed", "link")
+TEXT_STAGE_KEYS = ("ocr_text", "ocr_alt", "mt_skip", "style", "speaker", "dismissed", "link")
 
 
 def in_scope(w: WorkPage, region_ids: Iterable[str] | None) -> set[str]:

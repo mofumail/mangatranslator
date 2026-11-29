@@ -118,6 +118,28 @@ def pick_read(other: str, preferred: str) -> str:
     return preferred if (preferred or "").strip() else other
 
 
+def other_read(a: str, b: str, picked: str) -> str | None:
+    """The read not picked, when two reads of a region disagree (neither holds the other's
+    letters, small kana as large, katakana as hiragana, long-vowel marks dropped: ぇ / ェ and
+    〜 / 〰 aren't doubts): the OCR's doubt, shown to the translator beside the picked one."""
+    la, lb = _folded(a), _folded(b)
+    if not la or not lb or la in lb or lb in la:
+        return None
+    return (b if picked == a else a).strip() or None
+
+
+_SMALL_KANA = str.maketrans("ぁぃぅぇぉっゃゅょゎゕゖ", "あいうえおつやゆよわかけ")
+
+
+def _folded(text: str) -> str:
+    import unicodedata
+
+    t = unicodedata.normalize("NFKC", text or "")
+    t = "".join(chr(ord(c) - 0x60) if "ァ" <= c <= "ヶ" else c for c in t)  # katakana as hiragana
+    t = t.translate(_SMALL_KANA)
+    return "".join(c for c in t if unicodedata.category(c)[0] in "LN" and c not in "ー〜〰～")
+
+
 def pick_sfx_read(tight: str, padded: str) -> str:
     """Hayai on the tight crop misreads hand-drawn sound effects (むに -> むり); the padded crop
     fixes most of those but sometimes stops early (ドクッ -> ド)."""
@@ -147,7 +169,11 @@ def read_region(meta: dict, models, rtl: bool = True) -> str | None:
         with models.use(Model.HAYAI) as hayai:
             reads = hayai.read([crop, _pad_mean(crop)], max_patches=512, max_new_tokens=64)
         tight, padded = (t.strip() for t in reads)
-        return pick_sfx_read(tight, padded) or None
+        picked = pick_sfx_read(tight, padded)
+        alt = other_read(tight, padded, picked)
+        if alt:
+            meta["ocr_alt"] = alt
+        return picked or None
     pieces = []
     for line in lines:
         pad = max(2, int(0.1 * line.thickness))

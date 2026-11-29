@@ -233,6 +233,7 @@ def _region(
         seg_mask=blobs.put_mask(project, seg) if seg is not None else None,
         neighbors=[_ints(b) for b in neighbors] if neighbors else None,  # type: ignore[misc]
         ocr=item.get("ocr_text"),
+        ocr_alt=item.get("ocr_alt"),
         translation=translation,
         skip=bool(item.get("mt_skip", False)),
         outside=outside,
@@ -441,6 +442,8 @@ def _item(project: Project, region: Region, page_cv: np.ndarray) -> dict:
     item: dict[str, Any] = {"bbox": region.bbox}
     if region.ocr is not None:
         item["ocr_text"] = region.ocr
+    if region.ocr_alt is not None:
+        item["ocr_alt"] = region.ocr_alt
     if region.skip:
         item["mt_skip"] = True
     if region.style is not None:

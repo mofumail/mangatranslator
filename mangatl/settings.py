@@ -51,7 +51,7 @@ class OutsideTextDetection(_Section):
     # detector confirms them on crops
     recover_missed_text: bool = True
     cover_with_bubbles: bool = True  # grow bubble boxes to fully cover detected text
-    filter_page_numbers: bool = False
+    filter_page_numbers: bool = True  # small text in a page margin that reads as a number is left as drawn
     page_filter_margin: float = Field(default=0.1, ge=0.0, le=0.3)
     page_filter_min_area: float = Field(default=0.05, ge=0.0, le=0.2)
     min_area_ignore_ratio: float = Field(default=0.0, ge=0.0, le=0.05)
