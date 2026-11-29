@@ -495,6 +495,10 @@ def build(studio: Studio) -> MCPServer:
     @mcp.prompt()
     def translate_folder(folder: str) -> str:
         """Translate a folder of manga pages with the studio."""
-        return f"Translate the manga pages in {folder} with the studio's tools, following this playbook.\n\n{PLAYBOOK}"
+        return (
+            f"Translate the manga pages in {folder} with the studio's tools. You are the coordinator; "
+            "this is the playbook (the coordinator's get_playbook: you have it, don't fetch it again).\n\n"
+            f"{PLAYBOOK}"
+        )
 
     return mcp
