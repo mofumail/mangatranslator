@@ -58,12 +58,14 @@ al., AAAI 2021; CC BY-NC 4.0): *Tojime no Siora*, `eval/in/tojime_no_siora/`.
                                       size the lettering per page
    get_script, set_glossary,
    update_notes, set_style_sheet
- worker (one per page)
-   claim_page, get_page    ◄──        regions: OCR text, panel, size cap
+ worker (a batch of pages)
+   start_pages             ◄──        notes, glossary, regions: OCR text, panel,
+                                      size cap; the script around the batch
    annotate_regions,
    set_translations,       ──►        re-render; per region: fit / too small /
-   set_style, preview_region          doesn't fit, size, fill, margin, lines
-   view_page, view_region  ◄──        the rendered page or a region, as an image
+   preview_region                     doesn't fit, size, fill, margin, lines
+   view_page, view_regions ◄──        the page (or original beside rendered),
+                                      or several regions, as one image
    release_page (report)
  coordinator
    review_page, check_consistency
@@ -80,7 +82,8 @@ The server gives it to the agent (`get_playbook`, and the `translate_folder` pro
 1. The **coordinator** drafts the chapter and reads all of it as a script.
 2. It writes the glossary, character notes (speaker names, how each character talks, honorific and
    SFX policy) and lettering conventions.
-3. It hands out pages to **workers**, one sub-agent per page.
+3. It hands out pages to **workers**, one sub-agent per scene or 3-4 pages (simple batches can
+   go to a cheaper model); pages with a line or two it does itself.
 4. It reviews each page and requests changes where needed.
 5. It runs a consistency pass and exports.
 
@@ -88,12 +91,12 @@ The server gives it to the agent (`get_playbook`, and the `translate_folder` pro
 
 | Area | Tools |
 |---|---|
-| Project | `get_playbook`, `open_project`, `list_projects`, `draft`, `project_status` |
-| Reading | `get_page` (regions with outcomes, problems, hints, reviews), `view_page`, `view_region` (layers, zoom), `get_script` (whole chapter or one speaker), `get_context` (neighbouring pages), `region_history` |
+| Project | `get_playbook` (coordinator or worker), `open_project`, `list_projects`, `draft`, `project_status` |
+| Reading | `start_pages` (claim a batch: notes, glossary, regions, reviews, neighbouring script), `get_page`, `view_page` (a layer, or original beside rendered for review), `view_regions` (several close up in one image), `view_pages` (12 thumbnails per image), `get_script` (whole chapter or one speaker), `region_history` |
 | Translating | `set_translations` (with speakers and styles), `annotate_regions` (speaker, corrected source, dismiss a false detection, link the bubbles of one sentence), `set_order` |
-| Lettering | `set_style`, `preview_region` (up to four variants side by side, nothing saved), `get_style_sheet`, `set_style_sheet`, `list_fonts` |
-| Chapter | `get_glossary`, `set_glossary`, `check_consistency` (glossary misses, name variants, honorifics, lines without a speaker), `get_notes`, `update_notes` |
-| Workflow | `claim_page`, `release_page` (worker report), `review_page` (approve / request changes), `export_project` (script, CBZ) |
+| Lettering | `preview_region` (up to four variants side by side, nothing saved), `get_style_sheet`, `set_style_sheet`, `list_fonts` |
+| Chapter | `get_notes`, `update_notes` (chapter or page notes), `set_glossary`, `check_consistency` (glossary misses, name variants, honorifics, lines without a speaker) |
+| Workflow | `release_page` (worker report), `review_page` (approve / request changes), `export_project` (script, CBZ) |
 
 **Lettering.** Each project has a style sheet of presets. By default:
 
@@ -110,7 +113,9 @@ defines an `outside` preset (the example run's coordinator added one: Bangers, b
 outline). Any region can override its preset with font, size or scale, capitals, bold or italic,
 alignment, line spacing, rotation, colour, outline, a text box or offset, and padding.
 Inline `*italic*` and `**bold**` work for single words, and `--` is drawn as an em dash. Styles are
-saved in the page document and survive re-rendering.
+saved in the page document and survive re-rendering. The routine part the studio does by itself:
+bubbles lettered loud in the source get the `shout` lettering, and short text that would sit small
+in a big bubble is lettered bigger.
 
 ## Inspector UI
 

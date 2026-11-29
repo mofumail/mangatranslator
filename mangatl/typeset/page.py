@@ -227,6 +227,30 @@ def _style_of(bubble: dict[str, Any], config: Settings, kind: str) -> LetterStyl
     return resolve(bubble.get("style"), config.typesetting.presets, kind)
 
 
+def source_ratio(bubble: dict[str, Any], page_glyphs: dict | None) -> float | None:
+    """The bubble's source lettering size relative to the page's typical size (None: unmeasured;
+    a lone "..." or "!!" is a few strokes, so only measurements from enough ink count)."""
+    page = (page_glyphs or {}).get("page")
+    est = _lookup_bubble_glyph(page_glyphs["own"], bubble.get("bbox", ())) if page_glyphs and page else None
+    return est[0] / page if est and est[1] >= 3 else None
+
+
+def region_style(
+    bubble: dict[str, Any], config: Settings, kind: str, page_glyphs: dict | None = None
+) -> LetterStyle | None:
+    """The style a region renders with (style.resolve). With auto_lettering, a bubble lettered
+    loud in the source (AUTO_SHOUT_RATIO) that names no preset takes the sheet's "shout"
+    lettering, without the preset's size: _emphasis_sizes sizes it from the source, as before."""
+    ts = config.typesetting
+    own = bubble.get("style") or {}
+    if ts.auto_lettering and kind == "bubble" and "shout" in ts.presets and not own.get("preset"):
+        ratio = source_ratio(bubble, page_glyphs)
+        if ratio is not None and ratio >= AUTO_SHOUT_RATIO:
+            shout = ts.presets["shout"].model_copy(update={"size": None, "scale": None})
+            return resolve({**own, "preset": "shout"}, {**ts.presets, "shout": shout}, kind)
+    return resolve(bubble.get("style"), ts.presets, kind)
+
+
 def _styled_sizes(sizes: _RenderSizes, style: LetterStyle | None, outside: bool) -> _RenderSizes:
     """The size range with the style's size (or scale of the page's size) as its top."""
     if style is None or not (style.size or style.scale):
@@ -413,6 +437,65 @@ def _render_outside_text(
 
 
 EMPHASIS_MIN_RATIO = 1.4  # source lettering this much above the page's typical size is emphasis
+# Bigger source lettering than this is a shout (auto_lettering). Above EMPHASIS_MIN_RATIO: big
+# lettering alone is often a calm line in a big bubble (run 3: 1.40-1.49 went either way)
+AUTO_SHOUT_RATIO = 1.5
+GROW_UNDERFILLED = 0.2  # text at its size cap covering less of the bubble than this grows...
+GROW_TARGET_FILL = 0.3  # ...towards covering this much...
+GROW_MAX = 1.5  # ...by at most this much (auto_lettering)
+# Only short text grows ("NO!", "Ho...", "Am I wrong?"): a sentence keeps the page's dialogue
+# size, so ordinary dialogue stays one size across the page
+GROW_MAX_LETTERS = 12
+
+
+def _grow_short_text(
+    image: Image.Image,
+    bubble: dict[str, Any],
+    text: str,
+    bubble_id: str,
+    render_info: dict[str, Any] | None,
+    page_cv: np.ndarray,
+    config: Settings,
+    sizes: _RenderSizes,
+    processing_scale: float,
+    outlined: bool,
+    style: LetterStyle | None,
+) -> Image.Image | None:
+    """Short text that fitted at its size cap and covers little of a big bubble ("NO!" in a
+    balloon) is lettered bigger, as a letterer would; the fit search then breaks it into
+    stacked lines where the bubble is narrow. None: it stays as it was."""
+    fill = (bubble.get("mt_layout") or {}).get("fill")
+    size, cap = bubble.get("mt_font_size"), sizes.main_max_font
+    if not fill or not size or size < cap or fill >= GROW_UNDERFILLED:
+        return None
+    if sum(ch.isalnum() for ch in text) > GROW_MAX_LETTERS:
+        return None
+    bigger = round(cap * min(GROW_MAX, (GROW_TARGET_FILL / fill) ** 0.5))
+    if bigger <= cap:
+        return None
+    before = (bubble["mt_font_size"], bubble["mt_layout"], dict(render_info) if render_info else None)
+    grown = _render_bubble_once(
+        image,
+        bubble,
+        text,
+        bubble_id,
+        render_info,
+        page_cv,
+        config,
+        sizes._replace(main_max_font=bigger),
+        processing_scale,
+        outlined,
+        style,
+    )
+    if grown is None:
+        bubble["mt_font_size"], bubble["mt_layout"] = before[0], before[1]
+        if render_info is not None and before[2] is not None:
+            render_info.clear()
+            render_info.update(before[2])
+        return None
+    log_message(f"Bubble {bubble_id}: short text grown, max font {cap} -> {bigger}", verbose=config.verbose)
+    bubble["mt_max_font"] = bigger
+    return grown
 
 
 EMPHASIS_MAX_SCALE = 3.0  # at most this much bigger than the page's dialogue size
@@ -429,15 +512,13 @@ def _emphasis_sizes(
     shout lettered three times bigger would get the same small English as a whisper, lost in
     its big bubble. Professional letterers follow the source: bubbles with clearly bigger
     lettering (page_glyphs, measured by resolve_main_max_font) grow by the same ratio."""
-    page = (page_glyphs or {}).get("page")
-    est = _lookup_bubble_glyph(page_glyphs["own"], bubble.get("bbox", ())) if page else None
-    # A lone "..." or "!!" is a few strokes; trust only measurements from enough ink
-    if est and est[1] >= 3 and est[0] >= EMPHASIS_MIN_RATIO * page:
+    ratio = source_ratio(bubble, page_glyphs)
+    if ratio is not None and ratio >= EMPHASIS_MIN_RATIO:
         # a letterer exaggerates a little: shouts read bigger than their glyph ratio
-        scale = min((est[0] / page) ** 1.5, EMPHASIS_MAX_SCALE)
+        scale = min(ratio**1.5, EMPHASIS_MAX_SCALE)
         bigger = round(sizes.main_max_font * scale)
         log_message(
-            f"Bubble {bubble_id}: source lettering {est[0] / page:.1f}x the page's, "
+            f"Bubble {bubble_id}: source lettering {ratio:.1f}x the page's, "
             f"max font {sizes.main_max_font} -> {bigger}",
             verbose=config.verbose,
         )
@@ -477,8 +558,9 @@ def _render_bubble(
     (outline-only bubbles over the art, common in doujin CG) are inpainted, not filled, so
     their text gets an outline like text on the art.
     """
-    style = _style_of(bubble, config, "bubble")
-    if style is not None and (style.size or style.scale):
+    style = region_style(bubble, config, "bubble", page_glyphs)
+    sized = style is not None and bool(style.size or style.scale)
+    if sized:
         sizes = _styled_sizes(sizes, style, outside=False)
     else:
         sizes = _emphasis_sizes(bubble, bubble_id, sizes, page_glyphs, config)
@@ -490,6 +572,21 @@ def _render_bubble(
     )
     if rendered is not None:
         bubble["mt_outcome"] = "fit"
+        if config.typesetting.auto_lettering and not sized:
+            grown = _grow_short_text(
+                image,
+                bubble,
+                text,
+                bubble_id,
+                render_info,
+                page_cv,
+                config,
+                sizes,
+                processing_scale,
+                outlined,
+                style,
+            )
+            return grown or rendered
         return rendered
     smaller = sizes._replace(main_min_font=max(4, sizes.main_min_font // 2))
     rendered = _render_bubble_once(

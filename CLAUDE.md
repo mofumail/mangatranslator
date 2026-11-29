@@ -29,12 +29,17 @@ uv run python eval/rebuild_check.py eval/runs/X                                 
 - The harness must report zero differences unless a change is meant to alter output (then take a
   new `ref` and say so). Variants are runs with `--set` overrides checked against their own
   references: `ref-redraw` (`typesetting.sfx=redraw`), `ref-keep` (`ocr.keep_other_language=true`,
-  `--fixtures eval/fixtures/keep`), `ref-budget` (`runtime.vram_budget_mb=1200`, must equal `ref`);
+  `--fixtures eval/fixtures/keep`), `ref-budget` (`runtime.vram_budget_mb=1200`, must equal `ref`), `ref-auto`
+  (`typesetting.auto_lettering=true` with a `shout` preset: the studio's routine lettering);
   `check --against ref-keep` reuses its overrides and fixtures. See `eval/README.md`.
 - CI runs ruff, pyright and the light tests with a minimal package set (see
   `.github/workflows/ci.yml`): light tests must not import torch or cv2.
 
 ## Gotchas
+- Token cost is a design constraint (#34): every agent re-reads the tool list and all earlier
+  results on each call. Tool results go through `agent_page` / `agent_region` (no empty fields,
+  no defaults, each problem once, edits return only what changed); keep tool descriptions short
+  and don't add a tool where a parameter of an existing one does.
 - `mangatl/project/capture.py` `READ_KEYS`: every region key typesetting reads must be listed there
   (and carried by capture `_region` / `_item`); `tests/test_project.py` enforces it. Keys the
   renderer writes (`mt_outcome`, `mt_font_size`, `mt_max_font`, `mt_layout`) are listed in the test.
@@ -42,8 +47,9 @@ uv run python eval/rebuild_check.py eval/runs/X                                 
   (`mangatl/project/model.py` Region) and in `stages.TEXT_STAGE_KEYS`, so they survive re-preparation.
 - Fonts `fonts/CC Wild Words` and `fonts/Anime Ace` are licensed, user-supplied and gitignored; the
   studio's default style sheet uses them. Comic Neue and Bangers are bundled (OFL).
-- The studio GPU test turns the studio's lettering defaults off (`typesetting.presets={}`, em dash
-  and synthetic styles off) so a page can be compared pixel for pixel with the harness output.
+- The studio's lettering defaults (presets, em dash, synthetic styles, `auto_lettering`) are off in
+  the harness (`PLAIN`) and the studio GPU test, so a page can be compared pixel for pixel with
+  the harness output; `ref-auto` covers `auto_lettering`.
 - skia's bundled fontconfig prints "Fontconfig error" lines at start; entry points call
   `mangatl.typeset.fontconfig.start_fontconfig_quietly()` first. Never pipe fd 2 through a Python
   thread (it deadlocks on the GIL).
@@ -53,8 +59,9 @@ uv run python eval/rebuild_check.py eval/runs/X                                 
 - The MCP SDK is v2 (`mcp.server.mcpserver.MCPServer`, not FastMCP); sync tools run in worker threads.
 
 ## Layout
-- `mangatl/studio/`: workspace.py (projects, drafts, renders with outcomes, claims, reviews, glossary,
-  script, export), tools.py (MCP tools), web.py + static/ (inspector UI), playbook.md
+- `mangatl/studio/`: workspace.py (projects, drafts, renders with outcomes, batch claims, reviews,
+  glossary, chapter and page notes, script, export, the agent's images), tools.py (MCP tools),
+  web.py + static/ (inspector UI), playbook.md (split by role: `get_playbook(role="worker")`)
 - `mangatl/pipeline/stages.py` (the stage API), `draft.py` (drafting a file, long strips cut into
   sections), `stored.py` (stages on a stored page)
 - `mangatl/engine/`: models, VRAM budget, priority GPU slot, jobs

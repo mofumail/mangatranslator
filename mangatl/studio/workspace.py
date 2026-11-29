@@ -1,5 +1,5 @@
 """The studio's state: one engine, the open projects, and per project its pages, claims, notes,
-reports and activity. The MCP tools (mangatl.studio.mcp) and the inspector UI
+reports and activity. The MCP tools (mangatl.studio.tools) and the inspector UI
 (mangatl.studio.web) are two views of this.
 
 A project is a folder of page images. Its work lives in the studio's workspace, one directory
@@ -7,8 +7,9 @@ per project:
 
     project.mtl     the page documents (mangatl.project.store), with their history
     out/            the rendered pages (<name>_translated.png)
-    studio.json     per page: draft status, last render's outcomes, the worker's report
-    notes.md        the chapter notes the agents share (characters, terms, style decisions)
+    studio.json     per page: draft status, last render's outcomes, reports, reviews; the
+                    glossary, the style sheet, the page notes
+    notes.md        the chapter notes every worker gets (characters, terms, style decisions)
     activity.jsonl  every tool call: who, what, on which page, how it went
 
 Drafting runs the pipeline up to the translation (detect, clean, OCR, font sizes) and leaves
@@ -33,7 +34,7 @@ from mangatl.common.log import log_message
 from mangatl.engine import Engine, Priority
 from mangatl.engine.models import Model
 from mangatl.settings import FONTS_DIR, Settings
-from mangatl.typeset.style import LetterStyle, font_packs, resolve
+from mangatl.typeset.style import LetterStyle, font_packs
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
 WORK_CACHE = 8  # stored pages kept loaded (a page's working data: masks, crops, canvas)
@@ -109,6 +110,7 @@ class Studio:
                 "typesetting.presets": {k: LetterStyle.model_validate(v) for k, v in DEFAULT_PRESETS.items()},
                 "typesetting.synthetic_styles": True,
                 "typesetting.em_dash": True,
+                "typesetting.auto_lettering": True,
             }
         )
         return settings.overridden(self.overrides)
@@ -260,7 +262,7 @@ class StudioProject:
                 left = CLAIM_TTL_S - (time.time() - self.claims[page_id][1])
                 raise StudioError(
                     f"page {page_id} is claimed by {holder} (lapses in {left:.0f} s unless renewed; "
-                    "claim_page with take_over=true once that worker has finished)"
+                    "start_pages with take_over=true once that worker has finished)"
                 )
             self.claims[page_id] = (worker, time.time())
             page = self.page(page_id)
@@ -277,11 +279,56 @@ class StudioProject:
         holder = self.claimed_by(page_id)
         if holder and holder != worker:
             raise StudioError(
-                f"page {page_id} is claimed by {holder}; claim_page with take_over=true once that worker has finished"
+                f"page {page_id} is claimed by {holder}; start_pages with take_over=true once that worker has finished"
             )
-        if holder == worker:
-            with self.lock:
-                self.claims[page_id] = (worker, time.time())  # renewed by use
+        self.renew(worker)
+
+    def renew(self, worker: str) -> None:
+        """Any call by a worker renews every claim it holds (a batch's later pages wait while it
+        works on the first)."""
+        if not worker:
+            return
+        now = time.time()
+        with self.lock:
+            for page_id, (holder, t) in list(self.claims.items()):
+                if holder == worker and now - t < CLAIM_TTL_S:
+                    self.claims[page_id] = (worker, now)
+
+    def start(self, pages: list[str], worker: str, take_over: bool = False) -> dict:
+        """Claim a batch of pages for `worker` (all or none) and return what it needs to work on
+        them: the chapter notes and these pages' notes, the glossary entries that concern them,
+        each page (regions, reviews, reports) and the script either side of the batch."""
+        if not pages:
+            raise StudioError("give the pages to work on")
+        for page_id in pages:
+            self._drafted(page_id)
+        with self.lock:
+            if not take_over:
+                for page_id in pages:
+                    holder = self.claimed_by(page_id)
+                    if holder and holder != worker:
+                        raise StudioError(
+                            f"page {page_id} is claimed by {holder}; take_over=true once that worker has finished"
+                        )
+            taken = [h for p in pages if (h := self.claim(p, worker, take_over))]
+        infos = {p: self.page_info(p) for p in pages}
+        index = sorted(self.pages.index(p) for p in pages)
+        before = self.pages[index[0] - 1] if index[0] > 0 else None
+        after = self.pages[index[-1] + 1] if index[-1] + 1 < len(self.pages) else None
+        out: dict[str, Any] = {"worker": worker, "notes": self.notes() or "(no notes yet)"}
+        page_notes = {p: n for p, n in self.page_notes().items() if p in pages}
+        if page_notes:
+            out["page_notes"] = page_notes
+        glossary = self.glossary_for(list(infos.values()))
+        if glossary:
+            out["glossary"] = glossary
+        for key, neighbour in (("before", before), ("after", after)):
+            if neighbour and neighbour not in pages and self.page(neighbour).get("draft") == "drafted":
+                out[key] = self.script([neighbour])
+        out["pages"] = {p: agent_page(info, full=True) for p, info in infos.items()}
+        if taken:
+            out["taken_over_from"] = sorted(set(taken))
+        return out
 
     def release(self, page_id: str, worker: str, report: str) -> None:
         self.claim(page_id, worker)  # only the holder releases
@@ -314,10 +361,27 @@ class StudioProject:
         path = self.dir / "notes.md"
         return path.read_text() if path.exists() else ""
 
-    def update_notes(self, text: str, mode: str) -> str:
+    def page_notes(self) -> dict[str, str]:
+        """Notes for single pages (OCR fixes, links, which effects to dismiss), in page order."""
+        notes = self.meta.get("page_notes") or {}
+        return {p: notes[p] for p in self.pages if p in notes}
+
+    def update_notes(self, text: str, mode: str, page: str | None = None) -> str:
+        """The chapter notes (notes.md), or with `page` that page's notes; "" clears a page's."""
         if mode not in ("replace", "append"):
             raise StudioError("mode is 'replace' or 'append'")
         with self.lock:
+            if page is not None:
+                self.page(page)
+                notes = self.meta.setdefault("page_notes", {})
+                old = notes.get(page, "")
+                new = (text if mode == "replace" else (old.rstrip() + "\n" + text)).strip()
+                if new:
+                    notes[page] = new
+                else:
+                    notes.pop(page, None)
+                self._save_meta()
+                return new
             new = text if mode == "replace" else (self.notes().rstrip() + "\n\n" + text).strip()
             (self.dir / "notes.md").write_text(new + "\n")
             return new
@@ -468,6 +532,7 @@ class StudioProject:
                 "typesetting.base_size": ts.base_size,
                 "typesetting.synthetic_styles": ts.synthetic_styles,
                 "typesetting.em_dash": ts.em_dash,
+                "typesetting.auto_lettering": ts.auto_lettering,
             }
         )
         if w.typeset_done and drafted_base != ts.base_size:
@@ -488,7 +553,7 @@ class StudioProject:
         styles: dict | None = None,
         speakers: dict[str, str] | None = None,
     ) -> dict:
-        """Set translations (and styles, as set_style; speakers, as annotate) and re-render."""
+        """Set translations, styles (merged into each region's) and speakers, and re-render."""
         self._drafted(page_id)
         self._may_edit(page_id, worker)
         with self._page_locks[page_id]:
@@ -519,9 +584,6 @@ class StudioProject:
                 changed,
             )
         return self.page_info(page_id, only=changed)
-
-    def set_style(self, page_id: str, styles: dict, worker: str) -> dict:
-        return self.set_translations(page_id, {}, worker, styles)
 
     def _merged_style(self, item: dict, change: dict | None) -> dict | None:
         """A region's own style with `change` merged in (a field set to None is cleared; None for
@@ -666,6 +728,7 @@ class StudioProject:
             try:
                 for v in variants:
                     w.translations[idx] = str(v.get("text", text0)).strip()
+                    _set_style(item, style0)  # each variant starts from the region's own style
                     _set_style(
                         item, self._merged_style(item, v.get("style") or {}) if "style" in v else style0
                     )
@@ -762,6 +825,8 @@ class StudioProject:
     def page_info(self, page_id: str, only: list[str] | None = None) -> dict:
         """The page as an agent reads it: regions in reading order with their source text,
         translation and how the translation came out."""
+        from mangatl.typeset.page import region_style
+
         page = self._drafted(page_id)
         with self._page_locks[page_id]:
             w = self.work(page_id)
@@ -772,7 +837,7 @@ class StudioProject:
             ocr = list(w.ocr_texts) if len(w.ocr_texts) == len(ordered) else [""] * len(ordered)
             size = w.image.size
             dialogue = getattr(w.sizes, "main_max_font", None)
-            presets = w.config.typesetting.presets
+            config = w.config
             glyphs = dict(w.glyphs or {})
         outcomes = page.get("outcomes") or {}
         links: dict[str, list[str]] = defaultdict(list)
@@ -810,7 +875,7 @@ class StudioProject:
                 if o.get(key) is not None:
                     region[key] = o[key]
             own = item.get("style")
-            style = resolve(own, presets, region["kind"])
+            style = region_style(item, config, region["kind"], glyphs)
             if style is not None:
                 region["preset"] = style.preset or ("outside" if region["kind"] == "outside" else "dialogue")
             if own:
@@ -934,6 +999,17 @@ class StudioProject:
     # ------------------------------------------------------------------ glossary
     def glossary(self) -> list[dict]:
         return list(self.meta.get("glossary") or [])
+
+    def glossary_for(self, infos: list[dict]) -> list[dict]:
+        """The entries that concern these pages: every name (a misread can hide one), and the
+        terms whose source or English appears on them."""
+        source = "\n".join(r["ocr"] or "" for info in infos for r in info["regions"])
+        english = "\n".join(r["translation"] or "" for info in infos for r in info["regions"]).lower()
+        return [
+            e
+            for e in self.glossary()
+            if e.get("kind") == "name" or e["source"] in source or e["english"].lower() in english
+        ]
 
     def set_glossary(self, entries: list[dict], replace: bool) -> list[dict]:
         """Entries {source, english, kind?, note?} by source term; english None removes one."""
@@ -1091,7 +1167,7 @@ def _hint(region: dict) -> str | None:
         and fill < UNDERFILLED
         and size >= cap - 0.5
     ):
-        return f"the text covers {fill:.0%} of the bubble at its size cap; a bigger scale may suit it"
+        return f"text covers {fill:.0%} of the bubble at its size cap: a bigger scale may suit it"
     return None
 
 
@@ -1147,6 +1223,71 @@ def font_samples(max_width: int = 900) -> Image.Image:
     out = Image.new("RGB", (max_width, sum(r.height for r in rows)), "white")
     for k, r in enumerate(rows):
         out.paste(r, (0, k * 76))
+    return out
+
+
+# What an edit doesn't change (the agent has it from start_pages / get_page, or just sent it)
+STATIC = ("kind", "bbox", "ocr", "panel", "detected_as", "source_size")
+SENT = ("translation", "speaker")
+
+
+def agent_region(region: dict, drop: tuple[str, ...] = ()) -> dict:
+    """A region as tool results show it: no empty fields, no defaults (the preset a kind takes
+    anyway or its own style names, an untranslated region's "not translated"), nothing in
+    `drop`; the list order is the reading order."""
+    out = {}
+    for key, value in region.items():
+        if value in (None, "", []) or key == "order" or key in drop:
+            continue
+        if key == "preset" and (
+            value == ("outside" if region["kind"] == "outside" else "dialogue")
+            or (region.get("style") or {}).get("preset") == value
+        ):
+            continue
+        if key == "problem" and not region.get("translation"):
+            continue
+        if key in ("font_size", "max_font") and isinstance(value, float):
+            value = round(value, 1)
+        out[key] = value
+    return out
+
+
+def agent_page(info: dict, full: bool = False, drop: tuple[str, ...] = ()) -> dict:
+    """A page as tool results show it (page_info stays whole for the studio's own use).
+    full: every region, the page's size and dialogue size, reviews and reports. Otherwise only
+    the regions in `info` (the ones just changed) and, for the rest, which are untranslated
+    and which have problems: each problem appears once."""
+    shown = {r["id"] for r in info["regions"]}
+    out: dict[str, Any] = {
+        "page": info["page"],
+        "translated": f"{info['translated']}/{info['regions_total']}",
+    }
+    if full:
+        out.update(state=info["state"], size=info["size"], dialogue_font_size=info["dialogue_font_size"])
+        if info.get("claimed_by"):
+            out["claimed_by"] = info["claimed_by"]
+    out["regions"] = [agent_region(r, drop) for r in info["regions"]]
+    untranslated, problems = [], {}
+    for entry in info["problems"]:
+        rid, text = entry.split(": ", 1)
+        if rid in shown:
+            continue
+        if text == "not translated":
+            untranslated.append(rid)
+        else:
+            problems[rid] = text
+    if untranslated:
+        out["untranslated_elsewhere"] = untranslated
+    if problems:
+        out["problems_elsewhere"] = problems
+    if full:
+        if info.get("reviews"):
+            out["reviews"] = [
+                {"by": r["worker"], "verdict": r["verdict"], **({"notes": r["notes"]} if r["notes"] else {})}
+                for r in info["reviews"]
+            ]
+        if info.get("reports"):
+            out["reports"] = [{"by": r["worker"], "text": r["text"]} for r in info["reports"]]
     return out
 
 
@@ -1213,53 +1354,169 @@ def encode(image: Image.Image, fmt: str = "JPEG", quality: int = 88) -> bytes:
     return buf.getvalue()
 
 
-def region_view(
+MAX_VIEW_REGIONS = 8
+FLAG_COLORS = {"problem": (220, 40, 40), "hint": (230, 140, 20), "untranslated": (90, 140, 230)}
+
+
+def regions_view(
     project: StudioProject,
     page_id: str,
-    region_id: str,
+    region_ids: list[str],
     layers: tuple[str, ...] = ("original", "rendered"),
     zoom: float = 1.0,
     boxes: bool = False,
-) -> tuple[Image.Image, dict]:
-    """The region in each layer side by side, with some context around it; `boxes` draws the
-    region's box (blue) and where its text landed (green)."""
+) -> tuple[Image.Image, list[dict]]:
+    """Each region close up, with some context, in each layer side by side, one row per region;
+    `boxes` draws the region's box (blue) and where its text landed (green)."""
     info = project.page_info(page_id)
-    region = next((r for r in info["regions"] if r["id"] == region_id), None)
-    if region is None:
-        raise StudioError(
-            f"no region {region_id} on {page_id}; regions: {[r['id'] for r in info['regions']]}"
-        )
+    by_id = {r["id"]: r for r in info["regions"]}
+    missing = [r for r in region_ids if r not in by_id]
+    if missing or not region_ids:
+        raise StudioError(f"no region {missing} on {page_id}; regions: {list(by_id)}")
+    if len(region_ids) > MAX_VIEW_REGIONS:
+        raise StudioError(f"at most {MAX_VIEW_REGIONS} regions per view")
     bad = [layer for layer in layers if layer not in ("original", "cleaned", "rendered")]
     if bad or not layers:
         raise StudioError("layers are 'original', 'cleaned', 'rendered'")
     work_w, work_h = info["size"]
-    x1, y1, x2, y2 = region["bbox"]
-    pad = max(16, round(0.15 * max(x2 - x1, y2 - y1)))
-    text_box = (project.page(page_id).get("outcomes") or {}).get(region_id, {}).get("text_box")
-    crops = []
-    for layer in layers:
-        im = project.image(page_id, layer)
-        sx, sy = im.width / work_w, im.height / work_h
-        box = (
-            max(0, round((x1 - pad) * sx)),
-            max(0, round((y1 - pad) * sy)),
-            min(im.width, round((x2 + pad) * sx)),
-            min(im.height, round((y2 + pad) * sy)),
-        )
-        crop = im.crop(box)
-        if boxes:
-            d = ImageDraw.Draw(crop)
+    images = {layer: project.image(page_id, layer) for layer in layers}
+    outcomes = project.page(page_id).get("outcomes") or {}
+    rows = []
+    for rid in region_ids:
+        region = by_id[rid]
+        x1, y1, x2, y2 = region["bbox"]
+        pad = max(16, round(0.15 * max(x2 - x1, y2 - y1)))
+        text_box = outcomes.get(rid, {}).get("text_box")
+        crops = []
+        for layer, im in images.items():
+            sx, sy = im.width / work_w, im.height / work_h
+            box = (
+                max(0, round((x1 - pad) * sx)),
+                max(0, round((y1 - pad) * sy)),
+                min(im.width, round((x2 + pad) * sx)),
+                min(im.height, round((y2 + pad) * sy)),
+            )
+            crop = im.crop(box)
+            if boxes:
+                d = ImageDraw.Draw(crop)
+                for b, color in ((region["bbox"], (60, 120, 255)), (text_box, (40, 180, 70))):
+                    if b and (color[0] == 60 or layer == "rendered"):
+                        d.rectangle(
+                            (b[0] * sx - box[0], b[1] * sy - box[1], b[2] * sx - box[0], b[3] * sy - box[1]),
+                            outline=color,
+                            width=1,
+                        )
+            crops.append(crop)
+        labels = [f"{rid} {layer}" if k == 0 else layer for k, layer in enumerate(layers)]
+        rows.append(_side_by_side(crops, labels, max_side=round(640 * max(0.5, min(zoom, 3.0)))))
+    image = _stack(rows)
+    return image, [by_id[r] for r in region_ids]
 
-            def rect(b, color):
-                d.rectangle(
-                    (b[0] * sx - box[0], b[1] * sy - box[1], b[2] * sx - box[0], b[3] * sy - box[1]),
-                    outline=color,
-                    width=1,
-                )
 
-            rect(region["bbox"], (60, 120, 255))
-            if text_box and layer == "rendered":
-                rect(text_box, (40, 180, 70))
-        crops.append(crop)
-    image = _side_by_side(crops, list(layers), max_side=round(640 * max(0.5, min(zoom, 3.0))))
-    return image, region
+def _stack(rows: list[Image.Image], gap: int = 10, max_side: int = 1568) -> Image.Image:
+    """The rows one under another, in two columns when one would be much taller than wide."""
+    cols = 2 if len(rows) > 1 and sum(r.height for r in rows) > 1.5 * max(r.width for r in rows) else 1
+    columns = [rows]
+    if cols == 2:  # the split that makes the taller column shortest
+        hs = [r.height for r in rows]
+        k = min(range(1, len(rows)), key=lambda k: max(sum(hs[:k]), sum(hs[k:])))
+        columns = [rows[:k], rows[k:]]
+    widths = [max(r.width for r in c) for c in columns]
+    height = max(sum(r.height for r in c) + gap * (len(c) - 1) for c in columns)
+    out = Image.new("RGB", (sum(widths) + gap * (len(columns) - 1), height), (128, 128, 128))
+    x = 0
+    for c, w in zip(columns, widths, strict=True):
+        y = 0
+        for r in c:
+            out.paste(r, (x, y))
+            y += r.height + gap
+        x += w + gap
+    return fit(out, max_side)
+
+
+def _flag(region: dict) -> str | None:
+    if region.get("dismissed"):
+        return None
+    if not region["translation"]:
+        return "untranslated"
+    return "problem" if region.get("problem") else "hint" if region.get("hint") else None
+
+
+REVIEW_AREA = 450_000  # px per side: a 1125x1600 page at 562x800; a strip section stays readable
+
+
+def review_image(project: StudioProject, page_id: str) -> tuple[Image.Image, dict]:
+    """The original beside the rendered page at a reviewing size, with the regions that need a
+    look boxed on the rendered side (red problem, orange hint, blue untranslated)."""
+    info = project.page_info(page_id)
+    original = project.image(page_id, "original")
+    rendered = project.image(page_id, "rendered")
+    scale = min(1.0, (REVIEW_AREA / (rendered.width * rendered.height)) ** 0.5, 1568 / rendered.height)
+    size = (round(rendered.width * scale), round(rendered.height * scale))
+    height = size[1]
+    original = original.resize(size, Image.Resampling.LANCZOS)
+    rendered = rendered.resize(size, Image.Resampling.LANCZOS)
+    flagged = {r["id"]: (f, r) for r in info["regions"] if (f := _flag(r))}
+    sx, sy = size[0] / info["size"][0], size[1] / info["size"][1]
+    draw = ImageDraw.Draw(rendered)
+    font = _font(14)
+    for rid, (flag, r) in flagged.items():
+        x1, y1, x2, y2 = r["bbox"]
+        color = FLAG_COLORS[flag]
+        draw.rectangle((x1 * sx, y1 * sy, x2 * sx, y2 * sy), outline=color, width=2)
+        tb = draw.textbbox((x1 * sx, y1 * sy), rid, font=font)
+        draw.rectangle((tb[0] - 2, tb[1] - 2, tb[2] + 2, tb[3] + 2), fill=color)
+        draw.text((x1 * sx, y1 * sy), rid, fill=(255, 255, 255), font=font)
+    out = Image.new("RGB", (size[0] * 2 + 10, height), (128, 128, 128))
+    out.paste(original, (0, 0))
+    out.paste(rendered, (size[0] + 10, 0))
+    flags: dict[str, list[str]] = defaultdict(list)
+    for rid, (flag, _) in flagged.items():
+        flags[flag].append(rid)
+    return out, dict(flags)
+
+
+SHEET_WIDTH, SHEET_COLS, SHEET_PAGES = 1568, 6, 12
+
+
+def contact_sheet(project: StudioProject, pages: list[str], layer: str = "original") -> list[Image.Image]:
+    """Thumbnails of the pages, 12 per image, with each drafted page's regions boxed and labelled
+    by id: the chapter's layout at a glance (the text itself is in get_script)."""
+    thumb_w = (SHEET_WIDTH - 8 * (SHEET_COLS - 1)) // SHEET_COLS
+    font = _font(13)
+    sheets = []
+    for start in range(0, len(pages), SHEET_PAGES):
+        thumbs = []
+        for page_id in pages[start : start + SHEET_PAGES]:
+            im = project.image(page_id, layer)
+            scale = thumb_w / im.width
+            th = im.resize((thumb_w, max(1, round(im.height * scale))), Image.Resampling.LANCZOS)
+            d = ImageDraw.Draw(th)
+            if project.page(page_id).get("draft") == "drafted":
+                info = project.page_info(page_id)
+                sx, sy = th.width / info["size"][0], th.height / info["size"][1]
+                for r in info["regions"]:
+                    x1, y1, x2, y2 = r["bbox"]
+                    color = (140, 140, 140) if r.get("dismissed") else OUTCOME_COLORS["empty"]
+                    d.rectangle((x1 * sx, y1 * sy, x2 * sx, y2 * sy), outline=color, width=1)
+                    d.text(
+                        (x1 * sx + 1, y1 * sy),
+                        r["id"],
+                        fill=color,
+                        font=font,
+                        stroke_width=2,
+                        stroke_fill=(255, 255, 255),
+                    )
+            d.rectangle((0, 0, thumb_w, 20), fill=(0, 0, 0))
+            d.text((4, 2), page_id, fill=(255, 255, 255), font=_font(15))
+            thumbs.append(th)
+        rows = [thumbs[k : k + SHEET_COLS] for k in range(0, len(thumbs), SHEET_COLS)]
+        row_h = [max(t.height for t in row) for row in rows]
+        sheet = Image.new("RGB", (SHEET_WIDTH, sum(row_h) + 8 * (len(rows) - 1)), (128, 128, 128))
+        y = 0
+        for row, h in zip(rows, row_h, strict=True):
+            for k, t in enumerate(row):
+                sheet.paste(t, (k * (thumb_w + 8), y))
+            y += h + 8
+        sheets.append(sheet)
+    return sheets

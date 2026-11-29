@@ -42,7 +42,12 @@ def test_an_agent_translates_a_page_over_mcp(tmp_path):
     translations = {r.id: r.translation or "" for r in stored.regions if r.order is not None}
     engine = Engine()
     # the pipeline's lettering, so the page can match the harness run
-    plain = ["typesetting.presets={}", "typesetting.em_dash=false", "typesetting.synthetic_styles=false"]
+    plain = [
+        "typesetting.presets={}",
+        "typesetting.em_dash=false",
+        "typesetting.synthetic_styles=false",
+        "typesetting.auto_lettering=false",
+    ]
     studio = Studio(engine, tmp_path / "ws", plain)
     server = tools.build(studio)
 
@@ -62,7 +67,9 @@ def test_an_agent_translates_a_page_over_mcp(tmp_path):
             _, text = await call("project_status", project=pid, wait_seconds=600)
             assert next(p for p in json.loads(text)["pages"] if p["page"] == PAGE)["draft"] == "drafted"
 
-            await call("claim_page", project=pid, page=PAGE, worker="page-002")
+            _, text = await call("start_pages", project=pid, pages=[PAGE], worker="page-002")
+            start = json.loads(text)
+            assert [r["id"] for r in start["pages"][PAGE]["regions"]] == list(translations)
             result, _ = await call(
                 "set_translations", project=pid, page=PAGE, translations={}, worker="intruder"
             )
@@ -73,8 +80,12 @@ def test_an_agent_translates_a_page_over_mcp(tmp_path):
             info = json.loads(text)
             result, _ = await call("view_page", project=pid, page=PAGE)
             assert [x.type for x in result.content] == ["text", "image"]
-            result, _ = await call("view_region", project=pid, page=PAGE, region=next(iter(translations)))
+            result, _ = await call("view_regions", project=pid, page=PAGE, regions=list(translations)[:3])
             assert [x.type for x in result.content] == ["text", "image"]
+            result, text = await call("view_page", project=pid, page=PAGE, layer="review")
+            assert [x.type for x in result.content] == ["text", "image"], text
+            result, _ = await call("view_pages", project=pid)
+            assert [x.type for x in result.content] == ["image"]
             out = Path(json.loads((await call("project_status", project=pid))[1])["output"])
             same = np.array_equal(np.asarray(Image.open(out / "002_translated.png")), expected)
 
@@ -85,7 +96,7 @@ def test_an_agent_translates_a_page_over_mcp(tmp_path):
             assert "shout" in json.loads(text)["presets"]
             rid = next(iter(translations))
             result, text = await call(
-                "set_style",
+                "set_translations",
                 project=pid,
                 page=PAGE,
                 styles={rid: {"preset": "shout", "align": "left"}},
@@ -93,10 +104,10 @@ def test_an_agent_translates_a_page_over_mcp(tmp_path):
             )
             assert not result.is_error, text
             styled = json.loads(text)["regions"][0]
-            assert styled["preset"] == "shout" and styled["style"]["align"] == "left"
-            assert {"fill", "margin", "lines"} <= set(styled)
+            assert styled["style"] == {"preset": "shout", "align": "left"}
+            assert {"fill", "margin", "lines"} <= set(styled) and "ocr" not in styled
             result, _ = await call(
-                "set_style", project=pid, page=PAGE, styles={rid: {"font": "Nope"}}, worker="page-002"
+                "set_translations", project=pid, page=PAGE, styles={rid: {"font": "Nope"}}, worker="page-002"
             )
             assert result.is_error  # no such font
             result, text = await call(
@@ -120,17 +131,19 @@ def test_an_agent_translates_a_page_over_mcp(tmp_path):
         """The coordinator's and workers' bookkeeping (#31)."""
         a, b, c = ids[1], ids[2], ids[3]
         # a touch-up doesn't claim; reports accumulate; reviews set the page's state
-        _, text = await call(
+        result, _ = await call(
             "set_translations", project=pid, page=PAGE, translations={a: "Fixed."}, worker="coordinator"
         )
-        assert json.loads(text)["claimed_by"] is None
+        assert not result.is_error
         await call(
             "review_page", project=pid, page=PAGE, verdict="changes_requested", notes="Make it rougher."
         )
-        await call("claim_page", project=pid, page=PAGE, worker="page-002b")
-        _, text = await call("get_page", project=pid, page=PAGE)
-        page = json.loads(text)
+        await call("update_notes", project=pid, text="r1 is a pun", page=PAGE)
+        _, text = await call("start_pages", project=pid, pages=[PAGE], worker="page-002b")
+        start = json.loads(text)
+        page = start["pages"][PAGE]
         assert page["state"] == "in_progress" and page["reviews"][-1]["notes"] == "Make it rougher."
+        assert start["page_notes"] == {PAGE: "r1 is a pun"}
         await call("release_page", project=pid, page=PAGE, worker="page-002b", report="rougher now")
         _, text = await call("get_page", project=pid, page=PAGE)
         assert [r["text"] for r in json.loads(text)["reports"]] == ["done", "rougher now"]
@@ -149,18 +162,20 @@ def test_an_agent_translates_a_page_over_mcp(tmp_path):
             worker="coordinator",
         )
         got = {r["id"]: r for r in json.loads(text)["regions"]}
-        assert got[a]["speaker"] == "Thug" and got[a]["linked_with"] == [b] and got[b]["ocr"] == "直した"
+        assert got[a]["speaker"] == "Thug" and got[a]["linked_with"] == [b]
         assert got[c]["outcome"] == "dismissed" and "problem" not in got[c]
         _, text = await call("get_page", project=pid, page=PAGE)
         page = json.loads(text)
+        assert next(r for r in page["regions"] if r["id"] == b)["ocr"] == "直した"
         _, text = await call("project_status", project=pid)
         entry = next(e for e in json.loads(text)["pages"] if e["page"] == PAGE)
-        assert entry["problems"] == len(page["problems"]) and entry["dismissed"] == 1
+        open_work = [r for r in page["regions"] if r.get("problem") or r["outcome"] == "empty"]
+        assert entry["problems"] == len(open_work) and entry["dismissed"] == 1
 
         # reading order, script, glossary, history, export
         order = [r["id"] for r in page["regions"]]
         _, text = await call("set_order", project=pid, page=PAGE, order=order[::-1], worker="coordinator")
-        assert [r["id"] for r in json.loads(text)["regions"]] == order[::-1]
+        assert json.loads(text)["order"] == order[::-1]
         _, text = await call("get_script", project=pid, speaker="thug")
         assert "[Thug]" in text and text.count("\n") == 1  # the page heading and one line
         await call(
@@ -191,7 +206,7 @@ def test_an_agent_translates_a_page_over_mcp(tmp_path):
         info = asyncio.run(run())
     finally:
         engine.close()
-    assert info["translated"] == info["regions_total"] == len(translations)
+    assert info["translated"] == f"{len(translations)}/{len(translations)}"
     assert all(r["outcome"] in ("fit", "kept_original") for r in info["regions"]), info["regions"]
     project = next(iter(studio.projects.values()))
     assert [r["text"] for r in project.meta["pages"][PAGE]["reports"]] == ["done", "rougher now"]
@@ -263,7 +278,7 @@ def test_a_long_strip_is_worked_section_by_section(tmp_path):
             parts = [np.asarray(Image.open(out / "sections" / f"strip_{n}.png")) for n in (1, 2)]
             assert np.array_equal(np.concatenate(parts, axis=0), after)
             result, _ = await call(
-                "view_region", project=pid, page="strip.png#2", region=region, layers=["original"]
+                "view_regions", project=pid, page="strip.png#2", regions=[region], layers=["original"]
             )
             assert [x.type for x in result.content] == ["text", "image"]
             _, text = await call("get_script", project=pid)

@@ -1,6 +1,10 @@
 """The studio's pieces that need no models: what counts as a problem, overlays, project ids, page
-order, where strips' sections go."""
+order, where strips' sections go, what tool results show, claims and page notes."""
 
+import asyncio
+import json
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -9,7 +13,16 @@ pytest.importorskip("PIL")
 
 from PIL import Image  # noqa: E402
 
-from mangatl.studio.workspace import StudioProject, _natural_key, _problem, _slug, overlay  # noqa: E402
+from mangatl.studio.workspace import (  # noqa: E402
+    STATIC,
+    StudioProject,
+    _natural_key,
+    _problem,
+    _slug,
+    agent_page,
+    agent_region,
+    overlay,
+)
 
 
 def region(**kw):
@@ -58,3 +71,110 @@ def test_a_strips_sections_render_beside_its_page(tmp_path):
     p.out = tmp_path / "out"
     assert p.output_path("ch1/strip.png") == tmp_path / "out/ch1/strip_translated.png"
     assert p.output_path("ch1/strip.png#2") == tmp_path / "out/sections/ch1/strip_2.png"
+
+
+def test_tool_results_leave_out_what_says_nothing():
+    untranslated = region(
+        id="r2",
+        kind="bubble",
+        translation="",
+        outcome="empty",
+        font_size=None,
+        problem="not translated",
+        preset="dialogue",
+        speaker=None,
+    )
+    assert agent_region(untranslated) == {
+        "id": "r2",
+        "kind": "bubble",
+        "bbox": [10, 10, 60, 90],
+        "outcome": "empty",
+        "max_font": 20,
+    }
+    shout = region(kind="bubble", preset="shout", style={"preset": "shout"}, panel=0)
+    assert "preset" not in agent_region(shout) and agent_region(shout)["panel"] == 0
+    assert set(agent_region(region(kind="bubble", ocr="あ"), drop=STATIC)) == {
+        "id",
+        "translation",
+        "outcome",
+        "font_size",
+        "max_font",
+    }
+
+
+def test_an_edit_result_names_the_rest_of_the_pages_work_once():
+    info = {
+        "page": "001.jpg",
+        "translated": 2,
+        "regions_total": 4,
+        "regions": [region(kind="bubble", problem="text only fits below the minimum font size")],
+        "problems": [
+            "r1: text only fits below the minimum font size",
+            "r3: not translated",
+            "r4: small text: 9px",
+        ],
+    }
+    out = agent_page(info)
+    assert out["translated"] == "2/4"
+    assert out["regions"][0]["problem"].startswith("text only fits")
+    assert out["untranslated_elsewhere"] == ["r3"] and out["problems_elsewhere"] == {"r4": "small text: 9px"}
+    assert "reviews" not in out and "size" not in out
+
+
+def test_the_worker_playbook_leaves_out_the_coordinators_part():
+    from mangatl.studio.tools import playbook
+
+    worker = playbook("worker")
+    assert "## Worker" in worker and "## Lettering" in worker and "## Reading the outcomes" in worker
+    assert "## Coordinator" not in worker and len(worker) < 0.8 * len(playbook("coordinator"))
+
+
+def test_the_tool_list_is_lean():
+    from mcp import Client
+
+    from mangatl.studio import tools
+
+    class NoStudio:
+        projects: dict = {}
+
+    async def listed():
+        async with Client(tools.build(NoStudio())) as c:  # type: ignore[arg-type]
+            return (await c.list_tools()).tools
+
+    names = {t.name: t for t in asyncio.run(listed())}
+    assert {"start_pages", "view_regions", "view_pages"} <= set(names)
+    assert not {"claim_page", "get_context", "get_glossary", "set_style", "view_region"} & set(names)
+    assert '"title"' not in json.dumps([t.input_schema for t in names.values()])
+
+
+def bare_project(tmp_path, pages):
+    p = object.__new__(StudioProject)  # claims and notes need only the metadata
+    p.dir, p.id, p.lock, p.claims, p.pages = tmp_path, "test", threading.RLock(), {}, pages
+    p.meta = {"pages": {pid: {"draft": "drafted"} for pid in pages}}
+    return p
+
+
+def test_a_workers_calls_keep_all_its_claims(tmp_path):
+    p = bare_project(tmp_path, ["1", "2", "3"])
+    p.claim("1", "w")
+    p.claim("2", "w")
+    p.claim("3", "other")
+    old = time.time() - 600
+    p.claims = {pid: (who, old) for pid, (who, _) in p.claims.items()}
+    p.renew("w")
+    assert p.claims["1"][1] > old and p.claims["2"][1] > old and p.claims["3"][1] == old
+    with pytest.raises(ValueError, match="claimed by other"):
+        p._may_edit("3", "w")
+
+
+def test_page_notes_go_to_their_page(tmp_path):
+    p = bare_project(tmp_path, ["1", "2"])
+    p.update_notes("Characters: ...", "replace")
+    p.update_notes("r3 reads あと, not おと", "replace", page="2")
+    p.update_notes("link r1+r2", "append", page="2")
+    assert p.notes().strip() == "Characters: ..."
+    assert p.page_notes() == {"2": "r3 reads あと, not おと\nlink r1+r2"}
+    p.update_notes("", "replace", page="2")
+    assert p.page_notes() == {}
+    with pytest.raises(ValueError, match="no page"):
+        p.update_notes("x", "replace", page="9")

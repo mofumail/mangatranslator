@@ -46,7 +46,12 @@ FIXTURES = ROOT / "eval" / "fixtures"
 HARNESS = 2  # meta.json "harness": runs of this harness (older runs are never replaced)
 
 # The pipeline's own lettering: the studio's defaults off, so fixtures decide all styling
-PLAIN = ["typesetting.presets={}", "typesetting.em_dash=false", "typesetting.synthetic_styles=false"]
+PLAIN = [
+    "typesetting.presets={}",
+    "typesetting.em_dash=false",
+    "typesetting.synthetic_styles=false",
+    "typesetting.auto_lettering=false",
+]
 
 
 @dataclass

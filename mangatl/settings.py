@@ -157,6 +157,9 @@ class TypesettingSettings(_Section):
     base_size: float | None = Field(default=None, gt=0)  # the chapter's dialogue size (px); None: per page
     synthetic_styles: bool = False  # bold / italic drawn from the regular font when a pack lacks them
     em_dash: bool = False  # "--" becomes an em dash and dashes are drawn as such (else as hyphens)
+    # What a letterer does unasked (typeset.page): a loud bubble takes the "shout" preset's
+    # lettering at its emphasis size; short text left small in a big bubble grows
+    auto_lettering: bool = False
 
 
 class OutputSettings(_Section):

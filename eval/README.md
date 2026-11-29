@@ -37,9 +37,10 @@ uv run python eval/rebuild_check.py eval/runs/x             # every page rebuilt
   `run --name ref-redraw --sets ch6,djn --set typesetting.sfx=redraw`,
   `run --name ref-keep --sets djn --set ocr.keep_other_language=true --fixtures eval/fixtures/keep`
   (keeping the other-language block changes the translations, so this variant has its own fixtures),
-  `run --name ref-budget --sets om10,ch6 --set runtime.vram_budget_mb=1200`.
-- The studio's lettering defaults (presets, em dash, synthetic styles) are off in harness runs, so
-  the fixtures decide all styling.
+  `run --name ref-budget --sets om10,ch6 --set runtime.vram_budget_mb=1200`,
+  `run --name ref-auto --sets om10,ch6 --set typesetting.auto_lettering=true --set 'typesetting.presets={"shout":{"bold":true,"scale":1.3}}'`.
+- The studio's lettering defaults (presets, em dash, synthetic styles, auto lettering) are off in
+  harness runs, so the fixtures decide all styling; `ref-auto` turns the routine lettering on.
 - `fixtures --from RUN` writes the fixtures from a run's projects (one region per line). The
   fixtures of `om10` and `strip` are in git; those of the local-only sets (`ch6`, `djn`, and
   `keep/djn`) are not.
