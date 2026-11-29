@@ -31,3 +31,16 @@ def test_nothing_is_stacked_unless_asked():
     # a short word in a tall column stays one line at the page's cap: stacking is the agent's call
     line = layout("DETOX", stacked=False)
     assert line["font_size"] <= 80 and line["lines"] == 1
+
+
+def test_a_bubbles_budget_before_its_first_render_uses_the_renderers_size_cap():
+    """The translator writes to `~N` before anything is rendered: a loud bubble's cap grows with
+    its source lettering, as the renderer letters it (run 3: 2-3x too generous otherwise)."""
+    from mangatl.studio.workspace import _size_cap
+    from mangatl.typeset.style import LetterStyle
+
+    assert _size_cap(None, 20, None) == 20
+    assert _size_cap(None, 20, 1.2) == 20  # ordinary lettering
+    assert _size_cap(None, 20, 2.0) == pytest.approx(20 * 2.0**1.5)  # a shout
+    assert _size_cap(LetterStyle(scale=1.3), 20, 2.0) == pytest.approx(26)  # a style decides
+    assert _size_cap(LetterStyle(size=40), 20, None) == 40

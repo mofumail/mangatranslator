@@ -917,10 +917,6 @@ class StudioProject:
             source_size = _source_size(glyphs, item["bbox"])
             if source_size:
                 region["source_size"] = source_size
-            cap = o.get("max_font") or dialogue
-            if region["kind"] == "bubble" and cap:
-                x1, y1, x2, y2 = region["bbox"]
-                region["fits"] = round(FITS_PER_AREA * (x2 - x1) * (y2 - y1) / cap**2)
             for key in ("speaker", "dismissed"):
                 if item.get(key):
                     region[key] = item[key]
@@ -933,6 +929,10 @@ class StudioProject:
             style = resolve(own, config.typesetting.presets, region["kind"])
             if style is not None:
                 region["preset"] = style.preset or ("outside" if region["kind"] == "outside" else "dialogue")
+            cap = o.get("max_font") or _size_cap(style, dialogue, source_size)
+            if region["kind"] == "bubble" and cap:
+                x1, y1, x2, y2 = region["bbox"]
+                region["fits"] = round(FITS_PER_AREA * (x2 - x1) * (y2 - y1) / cap**2)
             if own:
                 region["style"] = own
             problem = None if item.get("dismissed") else _problem(region)
@@ -1194,6 +1194,23 @@ def _source_size(glyphs: dict, bbox) -> float | None:
         return None
     est = _lookup_bubble_glyph(own, bbox)
     return round(est[0] / page, 2) if est and est[1] >= 3 else None
+
+
+def _size_cap(style, dialogue: float | None, source_size: float | None) -> float | None:
+    """A bubble's size cap before it is first rendered, by the renderer's rule (typeset.page
+    _render_bubble): the style's size or scale of the dialogue size, else the dialogue size grown
+    with loud source lettering (_emphasis_sizes)."""
+    from mangatl.typeset.page import EMPHASIS_MAX_SCALE, EMPHASIS_MIN_RATIO
+
+    if not dialogue:
+        return None
+    if style is not None and style.size:
+        return style.size
+    if style is not None and style.scale:
+        return dialogue * style.scale
+    if source_size and source_size >= EMPHASIS_MIN_RATIO:
+        return dialogue * min(source_size**1.5, EMPHASIS_MAX_SCALE)
+    return dialogue
 
 
 def _hint(region: dict) -> str | None:
