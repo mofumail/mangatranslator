@@ -18,7 +18,7 @@ from mangatl.typeset.drawing import (
 )
 from mangatl.typeset.fonts import find_font_variants, get_font_features, sanitize_text_for_font
 from mangatl.typeset.layout import find_optimal_layout
-from mangatl.typeset.text import is_rtl_script, parse_styled_segments
+from mangatl.typeset.text import parse_styled_segments
 
 
 @dataclass
@@ -40,9 +40,9 @@ class RenderingConfig:
     outline_ratio: float = 0.0
     supersampling_factor: int = 4
     detach_trailing_punctuation: bool = True
-    auto_vertical_text: bool = True
     vertical_line_spacing_mult: float = 1.0
     vertical_font_size_mult: float = 1.0
+    vertical_max_font_size: int | None = None  # a stacked layout's own size cap (None: max_font_size)
     # lettering beyond the automatic fit (a region's style, mangatl.typeset.style)
     align: str = "center"  # lines within the block: center, left, right
     outline_px: float | None = None  # outline width; None: outline_ratio of the font size
@@ -53,65 +53,7 @@ class RenderingConfig:
 
 GRAYSCALE_MIDPOINT = 128  # Threshold for determining text color
 FALLBACK_PADDING_RATIO = 0.08  # 8% padding ratio when safe area calculation fails
-AUTO_VERTICAL_MIN_ASPECT_RATIO = 1.6
-AUTO_VERTICAL_MAX_CHARS = 12
-AUTO_VERTICAL_MAX_WORDS = 1
-AUTO_VERTICAL_MAX_HORIZONTAL_FILL = 0.45
-AUTO_VERTICAL_MIN_FILL_GAIN = 0.20
 OSB_TILT_SUPERSAMPLE_MARGIN = 8
-
-
-def _plain_text_for_layout_policy(text: str) -> str:
-    return "".join(segment_text for segment_text, _ in parse_styled_segments(text))
-
-
-def _should_try_auto_vertical_text(
-    text: str,
-    max_render_width: float,
-    max_render_height: float,
-) -> bool:
-    if max_render_width <= 0 or max_render_height <= 0:
-        return False
-    if max_render_height / max_render_width < AUTO_VERTICAL_MIN_ASPECT_RATIO:
-        return False
-
-    plain_text = _plain_text_for_layout_policy(text).strip()
-    if not plain_text or is_rtl_script(plain_text):
-        return False
-
-    non_space_chars = sum(1 for ch in plain_text if not ch.isspace())
-    word_count = len(plain_text.split())
-    return non_space_chars <= AUTO_VERTICAL_MAX_CHARS and word_count <= AUTO_VERTICAL_MAX_WORDS
-
-
-VERTICAL_MIN_GAIN = 1.8  # stack letters vertically only if that allows text this much bigger
-
-
-def _auto_vertical_layout_is_better(
-    horizontal_layout: dict,
-    vertical_layout: dict,
-    max_render_height: float,
-) -> bool:
-    if max_render_height <= 0:
-        return False
-
-    horizontal_block_height = horizontal_layout.get("block_height") or 0.0
-    vertical_block_height = vertical_layout.get("block_height") or 0.0
-    if horizontal_block_height <= 0 or vertical_block_height <= 0:
-        return False
-
-    horizontal_fill = horizontal_block_height / max_render_height
-    vertical_fill = vertical_block_height / max_render_height
-    if not (
-        vertical_layout["font_size"] >= horizontal_layout["font_size"]
-        and horizontal_fill <= AUTO_VERTICAL_MAX_HORIZONTAL_FILL
-        and vertical_fill >= horizontal_fill + AUTO_VERTICAL_MIN_FILL_GAIN
-    ):
-        return False
-    # Letterers set English horizontally and only stack letters ("W/H/A/T") when a horizontal
-    # line would be tiny (a long moan along a narrow strip)
-    h, v = horizontal_layout.get("font_size", 0), vertical_layout.get("font_size", 0)
-    return v >= VERTICAL_MIN_GAIN * h
 
 
 class _ScaledMetrics:
@@ -553,6 +495,8 @@ def render_text_skia(
         if use_vertical_stack and config.vertical_font_size_mult != 1.0:
             min_font = max(1, round(min_font * config.vertical_font_size_mult))
             max_font = max(1, round(max_font * config.vertical_font_size_mult))
+        if use_vertical_stack and config.vertical_max_font_size:
+            max_font = max(max_font, config.vertical_max_font_size)
 
         return find_optimal_layout(
             layout_text,
@@ -580,34 +524,7 @@ def render_text_skia(
     try:
         layout_data = _find_layout(vertical_stack)
     except RenderingError as e:
-        if not (
-            config.auto_vertical_text
-            and not vertical_stack
-            and _should_try_auto_vertical_text(layout_text, max_render_width, max_render_height)
-        ):
-            raise RenderingError(f"Layout optimization failed: {e}") from e
-
-        try:
-            layout_data = _find_layout(True)
-            log_message(
-                "Using auto vertical text layout after horizontal layout failed",
-                verbose=verbose,
-            )
-        except RenderingError:
-            raise RenderingError(f"Layout optimization failed: {e}") from e
-    else:
-        if (
-            config.auto_vertical_text
-            and not vertical_stack
-            and _should_try_auto_vertical_text(layout_text, max_render_width, max_render_height)
-        ):
-            try:
-                vertical_layout_data = _find_layout(True)
-                if _auto_vertical_layout_is_better(layout_data, vertical_layout_data, max_render_height):
-                    layout_data = vertical_layout_data
-                    log_message("Using auto vertical text layout", verbose=verbose)
-            except RenderingError:
-                pass
+        raise RenderingError(f"Layout optimization failed: {e}") from e
 
     if layout_only:
         log_message(f"Rendered at size {layout_data['font_size']}", verbose=verbose)

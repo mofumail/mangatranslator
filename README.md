@@ -111,11 +111,13 @@ The server gives it to the agent (`get_playbook`, and the `translate_folder` pro
 Text on the art gets the automatic lettering (Bangers for sound effects), unless the sheet
 defines an `outside` preset (the example run's coordinator added one: Bangers, black with a white
 outline). Any region can override its preset with font, size or scale, capitals, bold or italic,
-alignment, line spacing, rotation, colour, outline, a text box or offset, and padding.
+alignment, line spacing, rotation, a stacked layout, colour, outline, a text box or offset, and
+padding.
 Inline `*italic*` and `**bold**` work for single words, and `--` is drawn as an em dash. Styles are
-saved in the page document and survive re-rendering. The routine part the studio does by itself:
-bubbles lettered loud in the source get the `shout` lettering, and short text that would sit small
-in a big bubble is lettered bigger.
+saved in the page document and survive re-rendering. Lettering decisions are the agent's, made by
+looking at the source as a letterer would (which preset a bubble calls for, whether a word drawn
+in a tall column is stacked with `layout: "stacked"`); the studio only fits the size, and letters
+short text that would sit small in a big bubble bigger.
 
 ## Inspector UI
 

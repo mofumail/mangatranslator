@@ -98,14 +98,14 @@ You take a batch of pages; work through them in order.
 ## Lettering
 
 Each region is lettered with its preset from the style sheet (capitals in CC Wild Words by default),
-sized automatically up to the page's dialogue size. The studio does the routine part itself: a
-bubble lettered loud in the source (`source_size` 1.5 and up) gets the `shout` lettering at a size
-that follows the source, and short text (an exclamation, a few words) that would sit small in a
-big bubble is lettered bigger (stacked where the bubble is narrow). A region's own `preset`,
-`size` or `scale` overrides both.
-Change the rest per region with `styles` in `set_translations`, the way a letterer would:
-- **Preset by bubble type.** Spiky bubble or big shaky lettering: `shout`. Cloud bubble: `thought`.
-  Small lettering or a dotted bubble: `whisper`. Rectangular caption box: `narration`.
+sized automatically up to the page's dialogue size; short text (an exclamation, a few words) that
+would sit small in a big bubble is lettered bigger. Every other lettering decision is yours, made
+the way a professional letterer makes it, by looking at the source: set it per region with
+`styles` in `set_translations` (a region's own `size` or `scale` also replaces the automatic size).
+- **Preset by bubble type.** Spiky bubble or big shaky lettering: `shout` (`source_size` 1.5 and
+  up usually means a shout, but big lettering can also be a calm line in a big bubble: look).
+  Cloud bubble: `thought`. Small lettering or a dotted bubble: `whisper`. Rectangular caption box:
+  `narration`.
 - **Size.** `scale` relative to the page's dialogue size (or `size` in px). Keep one size for
   ordinary dialogue across the page; go bigger for emphasis (a hint flags short text still small
   in a big bubble), smaller for asides. The size is a ceiling: the text is fitted at or below it.
@@ -113,6 +113,13 @@ Change the rest per region with `styles` in `set_translations`, the way a letter
   to loosen or tighten; `padding` for more room to the edge; `rotation` for tilted bubbles and
   text on the art; `box` / `offset` to put text where the bubble's centre is wrong (a tail, an
   overlap with art).
+- **Vertical source lettering.** Japanese is written in columns; English is lettered in
+  horizontal lines, in bubbles always. On the art, look at how the source is drawn: a word drawn
+  big down a tall column (a brush sound effect, a technique name, "DEMON!?") is usually lettered
+  stacked, one letter per line, with `layout: "stacked"`: it is then as big as the column allows
+  (a `size` caps it). A phrase, or lettering that runs along the art at an angle, stays horizontal
+  (`rotation` to follow it). Nothing is stacked unless you ask; never hyphenate a single word to
+  fit, stack it or say it shorter.
 - **Colour.** `color`, `outline`, `outline_color` for text over art or in dark bubbles.
 
 ## Reading the outcomes

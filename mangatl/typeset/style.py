@@ -33,6 +33,9 @@ class LetterStyle(BaseModel):
     align: Literal["center", "left", "right"] | None = None
     line_spacing: float | None = Field(default=None, gt=0)  # multiple of the font's line height
     rotation: float | None = Field(default=None, ge=-90, le=90)  # degrees, clockwise
+    # "stacked": one letter per line, as big as the area allows (unless size / scale), the way a
+    # word drawn in a tall column is lettered; "horizontal" (the default) undoes a preset's
+    layout: Literal["horizontal", "stacked"] | None = None
     color: str | None = Field(default=None, pattern=HEX)  # text colour, "#rrggbb"
     outline: float | None = Field(default=None, ge=0)  # outline width in px (0: none)
     outline_color: str | None = Field(default=None, pattern=HEX)

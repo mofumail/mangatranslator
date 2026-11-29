@@ -106,8 +106,7 @@ class TextStyle(_Section):
     line_spacing: float = 1.0
     ligatures: bool = False
     padding: float = 4.0
-    auto_vertical: bool = False  # allow stacking short text vertically
-    vertical_line_spacing: float = 1.0
+    vertical_line_spacing: float = 1.0  # a stacked layout's (LetterStyle.layout) line spacing
     vertical_font_size: float = 1.0
 
     @property
@@ -128,7 +127,6 @@ class OutsideText(TextStyle):
     max_font_size: int = 64
     min_font_size: int = 10
     outline_ratio: float = 0.15  # outline around text on the art (and in colored bubbles)
-    auto_vertical: bool = True
     # Narrow/tall or tiny regions (vertical Japanese asides) may grow so English fits
     expansion_narrow: float = Field(default=2.0, ge=1.0, le=3.0)
     expansion_tiny: float = Field(default=1.0, ge=1.0, le=3.0)
@@ -157,9 +155,8 @@ class TypesettingSettings(_Section):
     base_size: float | None = Field(default=None, gt=0)  # the chapter's dialogue size (px); None: per page
     synthetic_styles: bool = False  # bold / italic drawn from the regular font when a pack lacks them
     em_dash: bool = False  # "--" becomes an em dash and dashes are drawn as such (else as hyphens)
-    # What a letterer does unasked (typeset.page): a loud bubble takes the "shout" preset's
-    # lettering at its emphasis size; short text left small in a big bubble grows
-    auto_lettering: bool = False
+    # Short text left small in a big bubble is lettered bigger (typeset.page._grow_short_text)
+    grow_short_text: bool = False
 
 
 class OutputSettings(_Section):

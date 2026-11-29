@@ -46,7 +46,7 @@ def test_an_agent_translates_a_page_over_mcp(tmp_path):
         "typesetting.presets={}",
         "typesetting.em_dash=false",
         "typesetting.synthetic_styles=false",
-        "typesetting.auto_lettering=false",
+        "typesetting.grow_short_text=false",
     ]
     studio = Studio(engine, tmp_path / "ws", plain)
     server = tools.build(studio)

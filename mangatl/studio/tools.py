@@ -269,7 +269,8 @@ def build(studio: Studio) -> MCPServer:
           size: the largest size in px the text is fitted at, or scale: that size relative to the
             page's dialogue size (1.2 = 20% bigger)
           align: center | left | right; line_spacing: multiple of normal (1.0)
-          rotation: degrees clockwise (-90..90)
+          rotation: degrees clockwise (-90..90); layout: "stacked" (one letter per line, as
+            big as the area allows: a word drawn down a tall column) | "horizontal"
           color / outline_color: "#rrggbb"; outline: width in px (0 none)
           box: [x1, y1, x2, y2] the text area on the page instead of the bubble's
           offset: [dx, dy] move the text block in px; padding: margin to the bubble's edge in px

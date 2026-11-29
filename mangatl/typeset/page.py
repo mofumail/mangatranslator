@@ -214,7 +214,6 @@ def _text_render_config(config: Settings, sizes: _RenderSizes, is_outside_text: 
         outline_ratio=sizes.osb_outline_ratio if is_outside_text else 0.0,
         supersampling_factor=ts.supersampling,
         detach_trailing_punctuation=ts.detach_trailing_punctuation,
-        auto_vertical_text=style.auto_vertical,
         vertical_line_spacing_mult=style.vertical_line_spacing,
         vertical_font_size_mult=style.vertical_font_size,
         synthetic_styles=ts.synthetic_styles,
@@ -227,28 +226,12 @@ def _style_of(bubble: dict[str, Any], config: Settings, kind: str) -> LetterStyl
     return resolve(bubble.get("style"), config.typesetting.presets, kind)
 
 
-def source_ratio(bubble: dict[str, Any], page_glyphs: dict | None) -> float | None:
+def _source_ratio(bubble: dict[str, Any], page_glyphs: dict | None) -> float | None:
     """The bubble's source lettering size relative to the page's typical size (None: unmeasured;
     a lone "..." or "!!" is a few strokes, so only measurements from enough ink count)."""
     page = (page_glyphs or {}).get("page")
     est = _lookup_bubble_glyph(page_glyphs["own"], bubble.get("bbox", ())) if page_glyphs and page else None
     return est[0] / page if est and est[1] >= 3 else None
-
-
-def region_style(
-    bubble: dict[str, Any], config: Settings, kind: str, page_glyphs: dict | None = None
-) -> LetterStyle | None:
-    """The style a region renders with (style.resolve). With auto_lettering, a bubble lettered
-    loud in the source (AUTO_SHOUT_RATIO) that names no preset takes the sheet's "shout"
-    lettering, without the preset's size: _emphasis_sizes sizes it from the source, as before."""
-    ts = config.typesetting
-    own = bubble.get("style") or {}
-    if ts.auto_lettering and kind == "bubble" and "shout" in ts.presets and not own.get("preset"):
-        ratio = source_ratio(bubble, page_glyphs)
-        if ratio is not None and ratio >= AUTO_SHOUT_RATIO:
-            shout = ts.presets["shout"].model_copy(update={"size": None, "scale": None})
-            return resolve({**own, "preset": "shout"}, {**ts.presets, "shout": shout}, kind)
-    return resolve(bubble.get("style"), ts.presets, kind)
 
 
 def _styled_sizes(sizes: _RenderSizes, style: LetterStyle | None, outside: bool) -> _RenderSizes:
@@ -311,12 +294,11 @@ def _osb_render_attempts(bubble: dict[str, Any], config: Settings, sizes: _Rende
         avail_h = max(1.0, (bbox[3] - bbox[1]) - 2 * sizes.osb_padding_pixels)
         tilted_layout_dims = (avail_w * shrink, avail_h * shrink)
 
-    # OSB renders default to horizontal; vertical stacking is fallback-only. Try the
-    # detected tilt first, then vertical, then upright in each orientation.
+    # The detected tilt first, then upright. Letters are stacked only when the agent asks for it
+    # (LetterStyle.layout): whether a word drawn in a column is stacked is a letterer's call
     attempts = [(rotation_deg, False, tilted_layout_dims)]
     if abs(rotation_deg) > 0.01:
-        attempts += [(rotation_deg, True, tilted_layout_dims), (0.0, False, None)]
-    attempts.append((0.0, True, None))
+        attempts.append((0.0, False, None))
     return attempts
 
 
@@ -349,21 +331,24 @@ def _render_osb_attempt(
         else:
             text_bg_rgb = (0, 0, 0) if is_dark_text else (255, 255, 255)
 
+    area = style.box if style is not None and style.box else bubble["bbox"]
+    render_config = _styled_config(_text_render_config(config, sizes, is_outside_text=True), style)
+    render_config = _stacked_config(render_config, style, area)
     return render_text_skia(
         pil_image=image,
         text=text,
-        bbox=style.box if style is not None and style.box else bubble["bbox"],
+        bbox=area,
         font_dir=_styled_font(
             style, config.typesetting.outside.font_dir or config.typesetting.bubbles.font_dir
         ),
         # Outside text was inpainted, no mask needed
         cleaned_mask=None,
         bubble_color_bgr=(50, 50, 50) if is_dark_text else (255, 255, 255),
-        config=_styled_config(_text_render_config(config, sizes, is_outside_text=True), style),
+        config=render_config,
         verbose=config.verbose,
         bubble_id=bubble_id,
         rotation_deg=rotation_deg,
-        vertical_stack=vertical_stack,
+        vertical_stack=vertical_stack or _stacked(style),
         text_color_rgb=text_color_rgb,
         raise_on_safe_error=False,
         text_background_color=text_bg_rgb,
@@ -372,6 +357,17 @@ def _render_osb_attempt(
         layout_only=layout_only,
         offset=style.offset if style is not None else None,
     )
+
+
+def _stacked(style: LetterStyle | None) -> bool:
+    return style is not None and style.layout == "stacked"
+
+
+def _stacked_config(rc: RenderingConfig, style: LetterStyle | None, area) -> RenderingConfig:
+    """A stacked layout is lettered as big as its area allows unless the style sets the size."""
+    if _stacked(style) and not (style is not None and (style.size or style.scale)):
+        return dataclasses.replace(rc, vertical_max_font_size=int(area[3] - area[1]))
+    return rc
 
 
 def _fitting_osb_attempts(
@@ -410,12 +406,15 @@ def _render_outside_text(
     verbose = config.verbose
     bbox = bubble["bbox"]
     log_message(f"Rendering outside text {bbox}: '{text[:30]}...'", verbose=verbose)
-    bubble["mt_max_font"] = _styled_sizes(sizes, _style_of(bubble, config, "outside"), True).osb_max_font
+    style = _style_of(bubble, config, "outside")
+    bubble["mt_max_font"] = _styled_sizes(sizes, style, True).osb_max_font
     for attempt in attempts:
         try:
             rendered = _render_osb_attempt(image, bubble, text, bubble_id, config, sizes, attempt)
             bubble["mt_outcome"], bubble["mt_font_size"] = "fit", rendered.info.get("font_size")
             bubble["mt_layout"] = rendered.info.get("layout")
+            if _stacked(style):  # a stack is lettered as big as its area allows
+                bubble["mt_max_font"] = max(bubble["mt_max_font"], bubble["mt_font_size"] or 0)
             return rendered
         except Exception as e:
             log_message(
@@ -437,12 +436,9 @@ def _render_outside_text(
 
 
 EMPHASIS_MIN_RATIO = 1.4  # source lettering this much above the page's typical size is emphasis
-# Bigger source lettering than this is a shout (auto_lettering). Above EMPHASIS_MIN_RATIO: big
-# lettering alone is often a calm line in a big bubble (run 3: 1.40-1.49 went either way)
-AUTO_SHOUT_RATIO = 1.5
 GROW_UNDERFILLED = 0.2  # text at its size cap covering less of the bubble than this grows...
 GROW_TARGET_FILL = 0.3  # ...towards covering this much...
-GROW_MAX = 1.5  # ...by at most this much (auto_lettering)
+GROW_MAX = 1.5  # ...by at most this much (typesetting.grow_short_text)
 # Only short text grows ("NO!", "Ho...", "Am I wrong?"): a sentence keeps the page's dialogue
 # size, so ordinary dialogue stays one size across the page
 GROW_MAX_LETTERS = 12
@@ -512,7 +508,7 @@ def _emphasis_sizes(
     shout lettered three times bigger would get the same small English as a whisper, lost in
     its big bubble. Professional letterers follow the source: bubbles with clearly bigger
     lettering (page_glyphs, measured by resolve_main_max_font) grow by the same ratio."""
-    ratio = source_ratio(bubble, page_glyphs)
+    ratio = _source_ratio(bubble, page_glyphs)
     if ratio is not None and ratio >= EMPHASIS_MIN_RATIO:
         # a letterer exaggerates a little: shouts read bigger than their glyph ratio
         scale = min(ratio**1.5, EMPHASIS_MAX_SCALE)
@@ -558,7 +554,7 @@ def _render_bubble(
     (outline-only bubbles over the art, common in doujin CG) are inpainted, not filled, so
     their text gets an outline like text on the art.
     """
-    style = region_style(bubble, config, "bubble", page_glyphs)
+    style = _style_of(bubble, config, "bubble")
     sized = style is not None and bool(style.size or style.scale)
     if sized:
         sizes = _styled_sizes(sizes, style, outside=False)
@@ -572,7 +568,9 @@ def _render_bubble(
     )
     if rendered is not None:
         bubble["mt_outcome"] = "fit"
-        if config.typesetting.auto_lettering and not sized:
+        if _stacked(style):  # a stack is lettered as big as its area allows
+            bubble["mt_max_font"] = max(bubble["mt_max_font"], bubble.get("mt_font_size") or 0)
+        if config.typesetting.grow_short_text and not sized and not _stacked(style):
             grown = _grow_short_text(
                 image,
                 bubble,
@@ -658,6 +656,7 @@ def _render_bubble_once(
         render_config = dataclasses.replace(render_config, outline_ratio=sizes.osb_outline_ratio)
     render_config = _styled_config(render_config, style)
     box = style.box if style is not None and style.box else None  # the text area, instead of the bubble
+    render_config = _stacked_config(render_config, style, box or bbox)
     if style is not None and style.color:
         text_color_rgb = rgb(style.color)
 
@@ -673,7 +672,7 @@ def _render_bubble_once(
             verbose=verbose,
             bubble_id=bubble_id,
             rotation_deg=style.rotation or 0.0 if style is not None else 0.0,
-            vertical_stack=False,
+            vertical_stack=_stacked(style),
             text_color_rgb=text_color_rgb,
             raise_on_safe_error=raise_on_safe_error and not box,
             fallback_padding_pixels=render_config.padding_pixels if box else None,

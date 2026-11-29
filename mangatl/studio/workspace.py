@@ -34,7 +34,7 @@ from mangatl.common.log import log_message
 from mangatl.engine import Engine, Priority
 from mangatl.engine.models import Model
 from mangatl.settings import FONTS_DIR, Settings
-from mangatl.typeset.style import LetterStyle, font_packs
+from mangatl.typeset.style import LetterStyle, font_packs, resolve
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
 WORK_CACHE = 8  # stored pages kept loaded (a page's working data: masks, crops, canvas)
@@ -110,7 +110,7 @@ class Studio:
                 "typesetting.presets": {k: LetterStyle.model_validate(v) for k, v in DEFAULT_PRESETS.items()},
                 "typesetting.synthetic_styles": True,
                 "typesetting.em_dash": True,
-                "typesetting.auto_lettering": True,
+                "typesetting.grow_short_text": True,
             }
         )
         return settings.overridden(self.overrides)
@@ -532,7 +532,7 @@ class StudioProject:
                 "typesetting.base_size": ts.base_size,
                 "typesetting.synthetic_styles": ts.synthetic_styles,
                 "typesetting.em_dash": ts.em_dash,
-                "typesetting.auto_lettering": ts.auto_lettering,
+                "typesetting.grow_short_text": ts.grow_short_text,
             }
         )
         if w.typeset_done and drafted_base != ts.base_size:
@@ -825,8 +825,6 @@ class StudioProject:
     def page_info(self, page_id: str, only: list[str] | None = None) -> dict:
         """The page as an agent reads it: regions in reading order with their source text,
         translation and how the translation came out."""
-        from mangatl.typeset.page import region_style
-
         page = self._drafted(page_id)
         with self._page_locks[page_id]:
             w = self.work(page_id)
@@ -875,7 +873,7 @@ class StudioProject:
                 if o.get(key) is not None:
                     region[key] = o[key]
             own = item.get("style")
-            style = region_style(item, config, region["kind"], glyphs)
+            style = resolve(own, config.typesetting.presets, region["kind"])
             if style is not None:
                 region["preset"] = style.preset or ("outside" if region["kind"] == "outside" else "dialogue")
             if own:
