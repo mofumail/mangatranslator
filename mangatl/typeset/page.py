@@ -18,8 +18,7 @@ from mangatl.common.log import log_message
 from mangatl.common.scaling import scale_font_size, scale_scalar
 from mangatl.detect.tilt import compute_effective_tilt_angle
 from mangatl.ocr.line_ocr import script_ratios
-from mangatl.settings import FONTS_DIR, PROVIDER, Settings
-from mangatl.translate.page import INVALID_TRANSLATION_VALUES
+from mangatl.settings import FONTS_DIR, Settings
 from mangatl.typeset import sfx_labels
 from mangatl.typeset.fonts import find_font_variants, get_cap_height_ratio
 from mangatl.typeset.renderer import RenderingConfig, render_text_skia
@@ -112,7 +111,7 @@ def resolve_main_max_font(
     if not config.typesetting.bubbles.auto_font_size:
         return max_font
 
-    cjk_source = config.translation.source_language.lower().startswith(AUTO_FONT_CJK_LANGUAGE_PREFIXES)
+    cjk_source = config.ocr.source_language.lower().startswith(AUTO_FONT_CJK_LANGUAGE_PREFIXES)
     if strip_glyph_size:
         glyph_size = strip_glyph_size[0]
     else:
@@ -200,7 +199,7 @@ def _text_render_config(config: Settings, sizes: _RenderSizes, is_outside_text: 
     # Hyphenating languages insert hyphens; Korean/Thai use
     # no-hyphen emergency breaks under the same user setting.
     should_hyphenate = ts.hyphenate_before_scaling and supports_long_word_breaking(
-        config.translation.target_language
+        config.typesetting.target_language
     )
     return RenderingConfig(
         min_font_size=sizes.osb_min_font if is_outside_text else sizes.main_min_font,
@@ -209,7 +208,7 @@ def _text_render_config(config: Settings, sizes: _RenderSizes, is_outside_text: 
         use_ligatures=style.ligatures,
         hyphenate_before_scaling=should_hyphenate,
         hyphenation_min_word_length=ts.hyphenation_min_word_length,
-        hyphenation_language=config.translation.target_language,
+        hyphenation_language=config.typesetting.target_language,
         badness_exponent=ts.badness_exponent,
         padding_pixels=(sizes.osb_padding_pixels if is_outside_text else sizes.padding_pixels),
         outline_ratio=sizes.osb_outline_ratio if is_outside_text else 0.0,
@@ -261,8 +260,6 @@ _OsbAttempt = tuple[float, bool, tuple[float, float] | None]
 
 def _osb_render_attempts(bubble: dict[str, Any], config: Settings, sizes: _RenderSizes) -> list[_OsbAttempt]:
     """(rotation, vertical stack, layout dimensions) to try for an outside text, in order."""
-    if bubble.get("mt_narration"):  # narration / dialogue on the art: upright (typeset.narration)
-        return [(0.0, False, None), (0.0, True, None)]
     verbose = config.verbose
     osb = config.typesetting.outside
     bbox = bubble["bbox"]
@@ -310,11 +307,6 @@ def _render_osb_attempt(
     layout_only: bool = False,
 ) -> Image.Image:
     """Render outside text with one attempt's settings; raises if it doesn't fit."""
-    if bubble.get("mt_narration"):
-        # narration / dialogue on the art: normal case, one utterance per line, dialogue font
-        # (typeset.narration); the caller passes text.upper()
-        text = bubble.get("mt_text", text)
-        config = config.updated(**{"typesetting.outside.font": config.typesetting.bubbles.font})
     rotation_deg, vertical_stack, layout_dims = attempt
     style = _style_of(bubble, config, "outside")
     sizes = _styled_sizes(sizes, style, outside=True)
@@ -657,21 +649,27 @@ def _render_bubble_once(
         return None
 
 
-def _render_action(bubble: dict[str, Any], text: str, provider_tag: str) -> str:
-    """_basic_render_action, plus "keep_original" for outside text whose OCR read is junk
-    (speed lines or artwork the detector mistook for lettering) and for sound effects that get
-    a label beside the artist's lettering (typeset.sfx_labels)."""
-    action = _basic_render_action(bubble, text, provider_tag)
+def _render_action(bubble: dict[str, Any], text: str) -> str:
+    """How to handle one region's translation:
+    - "ocr_failed": nothing to draw and the text couldn't be read: its lettering goes back;
+    - "invalid": nothing to draw (the region stays cleaned);
+    - "keep_original": outside text left as drawn: its translation repeats the source, or its
+      read is junk (speed lines or art the detector took for lettering); and sound effects that
+      get a label beside the artist's lettering (typeset.sfx_labels);
+    - "render"."""
+    ocr_text = (bubble.get("ocr_text") or "").strip()
+    trimmed = (text or "").strip()
+    if not trimmed:
+        return "ocr_failed" if ocr_text.upper() == "[OCR FAILED]" else "invalid"
     if (
-        action == "render"
-        and bubble.get("is_outside_text")
+        bubble.get("is_outside_text")
         and "original_crop_pil" in bubble
-        and _junk_read(bubble.get("ocr_text", ""))
+        and (ocr_text == trimmed or _junk_read(ocr_text))
     ):
-        action = "keep_original"
-    if bubble.get("_sfx_label") and action not in ("ocr_failed", "invalid"):  # label mode only
-        action = "keep_original"
-    return action
+        return "keep_original"
+    if bubble.get("_sfx_label"):  # label mode only
+        return "keep_original"
+    return "render"
 
 
 def _junk_read(ocr: str) -> bool:
@@ -684,39 +682,10 @@ def _junk_read(ocr: str) -> bool:
     return kana + han == 0 and sum(c.isalnum() for c in t) <= 3 and not set(t) <= set("!?.…")
 
 
-def _basic_render_action(bubble: dict[str, Any], text: str, provider_tag: str) -> str:
-    """How to handle one translation: "ocr_failed", "invalid", "keep_original"
-    (outside text the translation left unchanged) or "render"."""
-    ocr_text = (bubble.get("ocr_text") or "").strip()
-    trimmed_text = (text or "").strip()
-    if (
-        trimmed_text.upper() == "[OCR FAILED]"
-        or ocr_text.upper() == "[OCR FAILED]"
-        or ": OCR FAILED]" in trimmed_text.upper()
-    ):
-        return "ocr_failed"
-    if (
-        not text
-        or text.startswith(("API Error", "[Translation Error]", "[Translation Error:", provider_tag))
-        or trimmed_text in INVALID_TRANSLATION_VALUES
-    ):
-        return "invalid"
-    if (
-        bubble.get("is_outside_text", False)
-        and ocr_text
-        and ocr_text not in INVALID_TRANSLATION_VALUES
-        and ocr_text == trimmed_text
-        and "original_crop_pil" in bubble
-    ):
-        return "keep_original"
-    return "render"
-
-
 def _paint_osb_fills(
     image: Image.Image,
     sorted_bubble_data: list[dict[str, Any]],
     translated_texts: list[str],
-    provider_tag: str,
     config: Settings,
     sizes: _RenderSizes,
 ) -> tuple[Image.Image, dict[int, list[_OsbAttempt]]]:
@@ -732,7 +701,7 @@ def _paint_osb_fills(
         if bubble.get("dismissed"):  # its art goes back as it was: nothing to fill
             bubble.pop("pending_fill", None)
             continue
-        action = _render_action(bubble, text, provider_tag)
+        action = _render_action(bubble, text)
         attempts = []
         if action == "render":
             attempts = _fitting_osb_attempts(image, bubble, text.upper(), str(i + 1), config, sizes)
@@ -821,10 +790,7 @@ def _render_page_texts(
         empty_bubbles.extend(b["bbox"] for b in sorted_bubble_data if not b.get("mt_skip"))
         return paint_pending_osb_fills(image, sorted_bubble_data)
 
-    provider_tag = f"[{PROVIDER}:"
-    image, osb_attempts = _paint_osb_fills(
-        image, sorted_bubble_data, translated_texts, provider_tag, config, sizes
-    )
+    image, osb_attempts = _paint_osb_fills(image, sorted_bubble_data, translated_texts, config, sizes)
     for i, (bubble, text) in enumerate(zip(sorted_bubble_data, translated_texts, strict=True)):
         raise_if_manager_cancelled(cancellation_manager)
         bubble["translation"] = text
@@ -836,7 +802,7 @@ def _render_page_texts(
                 image = _paste_original_crop(image, bubble)
             bubble["mt_outcome"] = "dismissed"
             continue
-        action = _render_action(bubble, text, provider_tag)
+        action = _render_action(bubble, text)
 
         if action == "ocr_failed":
             if "original_crop_pil" in bubble:

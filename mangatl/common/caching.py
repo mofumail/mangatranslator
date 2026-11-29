@@ -7,8 +7,6 @@ import numpy as np
 from PIL import Image
 
 from mangatl.common.log import log_message
-from mangatl.settings import PROVIDER
-from mangatl.translate.glossary import load_terms
 
 
 class UnifiedCache:
@@ -20,7 +18,6 @@ class UnifiedCache:
 
         self._lock = threading.Lock()
         self._yolo_cache = LRUCache(max_size=1)  # results hold GPU masks (~100 MB on a big page)
-        self._translation_cache = LRUCache(max_size=1)
         self._manga_ocr_cache = LRUCache(max_size=20)
         self._upscale_cache = LRUCache(max_size=20)
         self._inpaint_cache = LRUCache(max_size=20)
@@ -116,153 +113,6 @@ class UnifiedCache:
             self._yolo_cache.put(cache_key, results)
         log_message(
             f"  - Cached YOLO detection (cache size: {len(self._yolo_cache.cache)})",
-            verbose=verbose,
-        )
-
-    def _is_deterministic(self, config) -> bool:
-        """Check if translation config is deterministic.
-
-        Args:
-            config: Settings object
-
-        Returns:
-            bool: True if translation is deterministic
-        """
-        return (
-            config.translation.temperature == 0.0
-            or config.translation.top_k == 1
-            or config.translation.top_p == 0.0
-        )
-
-    def get_translation_cache_key(
-        self,
-        images_b64: list,
-        full_image_b64: str,
-        config,
-        previous_context_texts: list[list[str]] | None = None,
-        ocr_texts: list[str] | None = None,
-    ) -> str | None:
-        """Compute cache key for LLM translation.
-
-        Returns a key if force_cache_translations is enabled or the config is deterministic.
-
-        Args:
-            images_b64: List of base64 encoded bubble images
-            full_image_b64: Base64 encoded full page image
-            config: Settings object
-            previous_context_texts: Previous page OCR transcripts (oldest-to-newest)
-
-        Returns:
-            str: Cache key, or None if caching is not enabled/deterministic
-        """
-        if not (config.translation.force_cache or self._is_deterministic(config)):
-            return None
-
-        images_hash = hashlib.sha256("".join(images_b64).encode()).hexdigest()[:16]
-        full_hash = hashlib.sha256(full_image_b64.encode()).hexdigest()[:16]
-        previous_context_texts = previous_context_texts or []
-
-        cache_params = {
-            "provider": PROVIDER,
-            "model_name": config.translation.model,
-            "input_language": config.translation.source_language,
-            "output_language": config.translation.target_language,
-            "reading_direction": config.translation.reading_direction,
-            "send_full_page_context": config.translation.full_page_context,
-            "temperature": config.translation.temperature,
-            "top_k": config.translation.top_k,
-            "top_p": config.translation.top_p,
-            "ocr_method": config.ocr.method,
-            "special_instructions": (
-                config.translation.special_instructions.strip()
-                if config.translation.special_instructions
-                else None
-            ),
-            "ero_doujinshi_mode": config.translation.adult,
-            "ocr_correction": config.translation.ocr_correction,
-            "max_tokens": config.translation.max_tokens,
-            "reasoning_effort": config.translation.reasoning_effort,
-            "effort": config.translation.effort,
-            "image_detail": config.translation.image_detail,
-            "upscale_method": config.ocr.upscale,
-            "bubble_min_side_pixels": config.ocr.bubble_min_side,
-            "context_image_max_side_pixels": getattr(config, "context_image_max_side_pixels", None),
-        }
-        if previous_context_texts:
-            previous_texts_hash = hashlib.sha256(
-                "\u241e".join("\u241f".join(page or []) for page in previous_context_texts).encode()
-            ).hexdigest()[:16]
-            cache_params["previous_context_text_count"] = len(previous_context_texts)
-            cache_params["previous_context_text_hash"] = previous_texts_hash
-        if ocr_texts is not None:  # what is translated: a corrected read is a new request
-            cache_params["ocr_texts_hash"] = hashlib.sha256("\u241f".join(ocr_texts).encode()).hexdigest()[
-                :16
-            ]
-        glossary_path = config.translation.glossary_path
-        if config.translation.glossary and glossary_path:
-            cache_params["glossary"] = sorted(load_terms(glossary_path).items())
-        config_hash = self._hash_dict(cache_params)
-
-        key_string = f"trans_{images_hash}_{full_hash}_{config_hash}"
-        return hashlib.sha256(key_string.encode()).hexdigest()
-
-    def get_translation(self, cache_key: str | None) -> "tuple[list | None, list | None]":
-        """Get cached translation results.
-
-        Args:
-            cache_key: Cache key (can be None if not deterministic)
-
-        Returns:
-            (translations, ocr_texts) tuple. ocr_texts may be None for legacy
-            cache entries that predate OCR-text caching.
-        """
-        if cache_key is None:
-            return None, None
-        with self._lock:
-            entry = self._translation_cache.get(cache_key)
-        if entry is None:
-            return None, None
-        # Back-compat: pre-existing entries are bare translation lists
-        if isinstance(entry, dict):
-            return entry.get("translations"), entry.get("ocr_texts")
-        return entry, None
-
-    def get_translation_terms(self, cache_key: str | None) -> list:
-        """Terminology-memory pairs stored with a cached translation."""
-        if cache_key is None:
-            return []
-        with self._lock:
-            entry = self._translation_cache.get(cache_key)
-        return entry.get("new_terms", []) if isinstance(entry, dict) else []
-
-    def set_translation(
-        self,
-        cache_key: str | None,
-        translations: list,
-        ocr_texts: list | None = None,
-        verbose: bool = False,
-        new_terms: list | None = None,
-    ) -> None:
-        """Cache translation results.
-
-        Args:
-            cache_key: Cache key (can be None if not deterministic)
-            translations: Translation results to cache
-            ocr_texts: Optional source-language OCR transcripts captured alongside the translations
-            verbose: Whether to print verbose logging
-            new_terms: Terminology-memory pairs the response proposed, replayed on a hit
-        """
-        if cache_key is None:
-            return
-        entry = {
-            "translations": translations,
-            "ocr_texts": ocr_texts,
-            "new_terms": new_terms or [],
-        }
-        with self._lock:
-            self._translation_cache.put(cache_key, entry)
-        log_message(
-            f"  - Cached translation (cache size: {len(self._translation_cache.cache)})",
             verbose=verbose,
         )
 
@@ -466,12 +316,6 @@ class UnifiedCache:
             self._yolo_cache.cache.clear()
         log_message("YOLO cache cleared", verbose=verbose)
 
-    def clear_translation_cache(self, verbose: bool = False) -> None:
-        """Clear translation cache."""
-        with self._lock:
-            self._translation_cache.cache.clear()
-        log_message("Translation cache cleared", verbose=verbose)
-
     def clear_manga_ocr_cache(self, verbose: bool = False) -> None:
         """Clear manga-ocr cache."""
         with self._lock:
@@ -494,7 +338,6 @@ class UnifiedCache:
         """Clear all caches."""
         with self._lock:
             self._yolo_cache.cache.clear()
-            self._translation_cache.cache.clear()
             self._manga_ocr_cache.cache.clear()
             self._upscale_cache.cache.clear()
             self._inpaint_cache.cache.clear()
@@ -509,7 +352,6 @@ class UnifiedCache:
         with self._lock:
             return {
                 "yolo": len(self._yolo_cache.cache),
-                "translation": len(self._translation_cache.cache),
                 "manga_ocr": len(self._manga_ocr_cache.cache),
                 "upscale": len(self._upscale_cache.cache),
                 "inpaint": len(self._inpaint_cache.cache),

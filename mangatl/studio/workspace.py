@@ -64,6 +64,14 @@ class StudioError(ValueError):
     """A request the studio refuses, with a message for the agent."""
 
 
+def _natural_key(path: Path) -> tuple:
+    """Paths in reading order: numbers by value (page 2 before page 10)."""
+    return tuple(
+        tuple((0, int(t), t) if t.isdigit() else (1, t.lower(), t) for t in re.split(r"(\d+)", part) if t)
+        for part in path.parts
+    )
+
+
 def _slug(folder: Path) -> str:
     name = re.sub(r"[^A-Za-z0-9_-]+", "-", folder.name).strip("-") or "project"
     return f"{name}-{hashlib.sha1(str(folder).encode()).hexdigest()[:6]}"
@@ -90,26 +98,20 @@ class Studio:
             except Exception as e:  # a broken project shouldn't keep the studio from starting
                 log_message(f"Studio: skipped {meta.parent.name}: {e!r}", always_print=True)
 
-    def settings(self, project_dir: Path) -> Settings:
-        """The settings drafts are made with: translate.py's defaults, without the parts that
-        only serve the LLM translation, and the pipeline's stages in plain order."""
-        from mangatl import presets
-
+    def settings(self) -> Settings:
+        """The settings drafts are made with: the defaults, the studio's style sheet, the
+        overrides it was started with. Text on the art is drafted when its detector is here."""
         outside = self.engine.path(Model.OUTSIDE_TEXT).exists()
-        settings = presets.build(batch=True, output=project_dir, outside_text=outside, log=lambda *_: None)
-        settings = settings.updated(
+        settings = Settings().updated(
             **{
-                "output.project": project_dir / "project.mtl",
-                "runtime.overlap_llm_with_inpaint": False,
-                "runtime.verbose": False,
-                "preprocessing.split_long_strips": False,
-                "translation.full_page_context": False,
+                "detection.outside_text.enabled": outside,
+                "detection.outside_text.cover_with_bubbles": outside,
                 "typesetting.presets": {k: LetterStyle.model_validate(v) for k, v in DEFAULT_PRESETS.items()},
                 "typesetting.synthetic_styles": True,
                 "typesetting.em_dash": True,
             }
         )
-        return presets.apply_overrides(settings, self.overrides) if self.overrides else settings
+        return settings.overridden(self.overrides)
 
     def open(self, folder: str | Path) -> StudioProject:
         path = Path(folder).expanduser().resolve()
@@ -170,23 +172,33 @@ class StudioProject:
             self.activity = [
                 json.loads(line) for line in log.read_text().splitlines()[-ACTIVITY_KEPT:] if line
             ]
-        self.config = self._with_sheet(studio.settings(directory))
+        self.config = self._with_sheet(studio.settings())
         self.store = capture.open_project(directory / "project.mtl")
         self.refresh_pages()
 
     # ------------------------------------------------------------------ pages
     def refresh_pages(self) -> None:
-        from mangatl.pipeline.batch import natural_path_sort_key
-
         files = sorted(
             (p for p in self.folder.rglob("*") if p.is_file() and p.suffix.lower() in IMAGE_EXTS),
-            key=natural_path_sort_key,
+            key=_natural_key,
         )
         with self.lock:
-            self.pages = [p.relative_to(self.folder).as_posix() for p in files]
-            for pid in self.pages:
+            self.files = [p.relative_to(self.folder).as_posix() for p in files]
+            for pid in self.files:
                 self.meta["pages"].setdefault(pid, {"draft": "pending"})
+            self._list_pages()
             self._save_meta()
+
+    def _list_pages(self) -> None:
+        """The pages to work on: each image file, or a long strip's sections in its place."""
+        self.pages = [s for f in self.files for s in (self.meta["pages"][f].get("sections") or [f])]
+
+    def _file_of(self, page_id: str) -> str:
+        """The image file a page comes from (a strip's section: the strip)."""
+        meta = self.meta["pages"].get(page_id)
+        if meta is None or (page_id not in self.files and "strip" not in meta):
+            raise StudioError(f"no page {page_id!r} in {self.id}; pages: {self.pages}")
+        return meta.get("strip", page_id)
 
     def page(self, page_id: str) -> dict:
         if page_id not in self.meta["pages"] or page_id not in self.pages:
@@ -200,6 +212,12 @@ class StudioProject:
         return page
 
     def output_path(self, page_id: str) -> Path:
+        """The rendered page (a strip's section: out/sections/, the strip's own output stitched
+        from them)."""
+        if "#" in page_id:
+            file, n = page_id.rsplit("#", 1)
+            p = Path(file)
+            return self.out / "sections" / p.parent / f"{p.stem}_{n}.png"
         p = Path(page_id)
         return self.out / p.parent / f"{p.stem}_translated.png"
 
@@ -309,9 +327,11 @@ class StudioProject:
         with self.lock:
             if self.job is not None and self.job.status in ("queued", "running"):
                 return
-            todo = [p for p in (pages or self.pages) if redo or self.page(p).get("draft") != "drafted"]
-            for p in todo:
-                self.meta["pages"][p].update(draft="queued", error=None)
+            files = list(dict.fromkeys(self._file_of(p) for p in (pages or self.files)))
+            todo = [f for f in files if redo or self.meta["pages"][f].get("draft") != "drafted"]
+            for f in todo:
+                for p in [f, *(self.meta["pages"][f].get("sections") or [])]:
+                    self.meta["pages"][p].update(draft="queued", error=None)
             self._save_meta()
             if todo:
                 self.job = self.engine.jobs.submit(
@@ -328,7 +348,8 @@ class StudioProject:
                     self._save_meta()
                 return
             with self.lock:
-                self.meta["pages"][page_id]["draft"] = "drafting"
+                for p in [page_id, *(self.meta["pages"][page_id].get("sections") or [])]:
+                    self.meta["pages"][p]["draft"] = "drafting"
                 self._save_meta()
             t0 = time.time()
             try:
@@ -337,65 +358,71 @@ class StudioProject:
                 self.log("studio", "draft", page_id, True, f"{regions} regions", (time.time() - t0) * 1000)
             except Exception as e:
                 with self.lock:
-                    self.meta["pages"][page_id].update(draft="error", error=f"{type(e).__name__}: {e}")
+                    for p in [page_id, *(self.meta["pages"][page_id].get("sections") or [])]:
+                        self.meta["pages"][p].update(draft="error", error=f"{type(e).__name__}: {e}")
                     self._save_meta()
                 self.log(
                     "studio", "draft", page_id, False, f"{type(e).__name__}: {e}", (time.time() - t0) * 1000
                 )
 
-    def _draft(self, page_id: str, cancel) -> int:
-        """Detect, clean, read and size one page; record it; render it (no text yet)."""
-        from mangatl.common.image_utils import convert_image_to_target_mode
-        from mangatl.pipeline import page as page_pipeline
-        from mangatl.pipeline import stages
-        from mangatl.project import capture
+    def _draft(self, file: str, cancel) -> int:
+        """Detect, clean, read and size one image file (a long strip: its sections); record it;
+        render it (no text yet). Returns the number of regions."""
+        from mangatl.pipeline import draft
 
         config = self.config.with_models(self.engine.models(Priority.BATCH))
-        path = self.folder / page_id
-        out = self.output_path(page_id)
-        with Image.open(path) as opened:
-            image_format = opened.format
-            mime_type, cv2_ext = stages.get_image_encoding_params(image_format)
-            target_mode = page_pipeline._resolve_target_mode(config, path, out)
-            image = convert_image_to_target_mode(opened, target_mode, False)
-        image, _ = page_pipeline._apply_pre_upscale_if_needed(image, config)
-        w = stages.WorkPage(
-            config=config,
-            image=image,
-            processing_scale=page_pipeline._resolve_processing_scale(image, config),
-            target_mode=target_mode,
-            mime_type=mime_type,
-            cv2_ext=cv2_ext,
-            image_format=image_format,
-            source_path=path,
-            context_image=image.copy(),
+        drafted = draft.draft_file(
+            self.store,
+            file,
+            self.folder / file,
+            config,
+            self.output_path(file),
+            section_output=self.output_path,
             cancel=cancel,
         )
-        stages.detect(w)
-        if w.bubbles or w.outside:
-            stages.clean(w)
-            stages.prepare(w, refine_masks=True)
-            if w.ordered:
-                stages.ocr(w)
-                w.translations = [""] * len(w.ordered)
-                stages.typeset(w)
-        capture.capture(self.store, page_id, work=w, source_path=path, output_path=out)
-        outcomes: dict = {}
-        rendered = stages.render(w, outcomes=outcomes) if w.typeset_done else stages.result(w)
-        self._write(out, rendered, w.target_mode)
+        for d in drafted:
+            self._write(self.output_path(d.page_id), d.image, d.work.target_mode)
+        sections = [d.page_id for d in drafted] if drafted[0].page_id != file else []
+        if sections:
+            self._stitch(sections, file, drafted[0].work.target_mode)
         with self._work_lock:
-            self._work.pop(page_id, None)
+            for d in drafted:
+                self._work.pop(d.page_id, None)
         with self.lock:
-            self.meta["pages"][page_id].update(
-                draft="drafted",
-                error=None,
-                outcomes=outcomes,
-                version=self.page(page_id).get("version", 0) + 1,
-                state="drafted",
-            )
+            pages = self.meta["pages"]
+            for gone in set(pages[file].get("sections") or []) - set(sections):
+                pages.pop(gone, None)
+            for d in drafted:
+                page = pages.setdefault(d.page_id, {})
+                page.update(
+                    draft="drafted",
+                    error=None,
+                    outcomes=d.outcomes,
+                    version=page.get("version", 0) + 1,
+                    state="drafted",
+                )
+                if sections:
+                    page["strip"] = file
+            pages[file].update(draft="drafted", error=None)
+            if sections:
+                pages[file]["sections"] = sections
+            else:
+                pages[file].pop("sections", None)
+            self._list_pages()
             self._save_meta()
-        self._summarize(page_id)
-        return len(w.ordered)
+        for d in drafted:
+            self._summarize(d.page_id)
+        return sum(len(d.work.ordered) for d in drafted)
+
+    def _stitch(self, sections: list[str], file: str, mode: str) -> None:
+        """A strip's output: its sections' renders, top to bottom."""
+        from mangatl.pipeline import draft
+
+        images = []
+        for sid in sections:
+            with Image.open(self.output_path(sid)) as im:
+                images.append(im.convert(mode))
+        self._write(self.output_path(file), draft.stitch(images, mode), mode)
 
     def _write(self, out: Path, image: Image.Image, mode: str) -> None:
         from mangatl.common.image_utils import save_image_with_compression
@@ -428,7 +455,7 @@ class StudioProject:
             if w is not None:
                 self._work.move_to_end(page_id)
                 return w
-        # the studio only edits text and lettering after drafting: no OCR / LLM crops needed
+        # the studio only edits text and lettering after drafting: no OCR crops needed
         w = stored.load(self.store, page_id, self.engine.models(Priority.INTERACTIVE), crops=False)
         # the project's style sheet is the one every page follows (pages keep the settings they
         # were drafted with otherwise)
@@ -533,6 +560,9 @@ class StudioProject:
             page = self.page(page_id)
             page.update(outcomes=outcomes, version=page.get("version", 0) + 1, rendered=time.time())
             self._save_meta()
+            strip = page.get("strip")
+        if strip:
+            self._stitch(self.meta["pages"][strip]["sections"], strip, w.target_mode)
         self._summarize(page_id)
 
     def _summarize(self, page_id: str) -> None:
@@ -979,7 +1009,7 @@ class StudioProject:
         if cbz:
             archive = self.dir / f"{self.folder.name}.cbz"
             with zipfile.ZipFile(archive, "w", zipfile.ZIP_STORED) as z:
-                for n, page_id in enumerate(self.pages, 1):
+                for n, page_id in enumerate(self.files, 1):  # a strip: its stitched page
                     path = self.output_path(page_id)
                     if path.exists():
                         z.write(path, f"{n:04d}_{Path(page_id).stem}.png")
@@ -1001,8 +1031,11 @@ class StudioProject:
     def image(self, page_id: str, layer: str) -> Image.Image:
         """original: the source; cleaned: text removed, nothing drawn; rendered: the latest render."""
         if layer == "original":
-            with Image.open(self.folder / page_id) as im:
-                return im.convert("RGB")
+            file = self._file_of(page_id)
+            with Image.open(self.folder / file) as im:
+                original = im.convert("RGB")
+            crop = self.store.load_page(page_id).source.crop if file != page_id else None
+            return original.crop((crop[0], crop[1], crop[2], crop[3])) if crop else original
         self._drafted(page_id)
         if layer == "rendered" and self.output_path(page_id).exists():
             with Image.open(self.output_path(page_id)) as im:

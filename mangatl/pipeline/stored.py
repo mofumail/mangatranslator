@@ -1,14 +1,14 @@
 """Stored pages in and out of the stages: what the editor and the agent work with.
 
-    w = load(project, "ch1/002.jpg", models)  # a WorkPage, as the pipeline left it
+    w = load(project, "ch1/002.jpg", models)  # a WorkPage, as drafting or the last edit left it
     stages.ocr(w, ["r7"])                     # re-read one region
-    stages.translate(w, ["r7"])               # same request (page context), only r7 changes
+    w.translations[i] = "Hey!"                # the agent's translation of it
     stages.typeset(w); image = stages.render(w)
     save(project, "ch1/002.jpg", w, ran={"ocr", "translate"}, region_ids=["r7"])
 
 `save` records the differences from the stored document as one group of operations (undoable,
 statuses following what changed). The images a stage needs and the document doesn't hold are
-rebuilt on load: the OCR/LLM crops (from the work image, masks and boxes, as prepare() cut them)
+rebuilt on load: the OCR crops (from the work image, masks and boxes, as prepare() cut them)
 and the outside-text line OCR's page.
 """
 
@@ -27,14 +27,8 @@ from mangatl.common.image_utils import pil_to_cv2
 from mangatl.detect.outside_text import outside_text_crop
 from mangatl.engine import Models
 from mangatl.ocr import line_ocr
-from mangatl.pipeline.batch import natural_path_sort_key
-from mangatl.pipeline.page import _resolve_processing_scale
-from mangatl.pipeline.stages import (
-    WorkPage,
-    _encode_full_page_context,
-    _prepare_bubble_crops,
-    get_image_encoding_params,
-)
+from mangatl.pipeline.draft import processing_scale
+from mangatl.pipeline.stages import WorkPage, _prepare_bubble_crops, get_image_encoding_params
 from mangatl.project import blobs
 from mangatl.project import ops as oplog
 from mangatl.project.capture import (
@@ -48,12 +42,11 @@ from mangatl.project.capture import (
 from mangatl.project.model import Page, Region
 from mangatl.project.store import Author, Project
 from mangatl.settings import Settings
-from mangatl.translate.page import pair_context_lines
 
 
 def _detect_image(project: Project, page: Page, work: Image.Image) -> Image.Image:
     """The page detection saw (before any inpainting): the work image, unless outside text was
-    inpainted into it at detection (no overlap), then the source as decoded for it."""
+    inpainted into it at detection, then the source as decoded for it."""
     if page.work_image is not None or not page.work_patches:
         return work
     src = page.source
@@ -81,8 +74,8 @@ def _region_dict(project: Project, region: Region, page_cv: np.ndarray) -> dict:
 def load(project: Project, page_id: str, models: Models, crops: bool = True) -> WorkPage:
     """A stored page as a WorkPage, ready for any stage after detection; its stages call
     `models` (an engine at a priority: Priority.INTERACTIVE for a person waiting). Without
-    `crops`, the regions' OCR / LLM crops aren't rebuilt (an upscale per bubble): enough to edit
-    text and lettering and render, not to read or translate again."""
+    `crops`, the regions' OCR crops aren't rebuilt (an upscale per bubble): enough to edit text
+    and lettering and render, not to read again."""
     page = project.load_page(page_id)
     settings = Settings.model_validate_json(project.get_settings(page.settings)).resolve_secrets()
     config = settings.with_models(models)
@@ -94,23 +87,19 @@ def load(project: Project, page_id: str, models: Models, crops: bool = True) -> 
     w = WorkPage(
         config=config,
         image=work,
-        processing_scale=page.render.processing_scale
-        if page.render
-        else _resolve_processing_scale(work, config),
+        processing_scale=page.render.processing_scale if page.render else processing_scale(work, config),
         target_mode=page.target_mode,
         mime_type=mime_type,
         cv2_ext=cv2_ext,
         image_format=source_format,
         source_path=Path(page.source.path),
-        context_image=detected.copy(),
+        original=detected.copy(),
         page_cv=page_cv,
         next_region=page.next_region,
         panels=[tuple(b) for b in page.panels] if page.panels is not None else None,
         locked={r.id for r in page.regions if r.locked},
         edited={r.id for r in page.regions if "user" in r.status.values()},
     )
-    if config.translation.full_page_context:  # the page image the translation request carries
-        w.full_image_b64 = _encode_full_page_context(w.context_image, config, cv2_ext)
     by_id = sorted(page.regions, key=lambda r: int(r.id[1:]) if r.id[1:].isdigit() else 0)  # detection order
     items = {r.id: _region_dict(project, r, page_cv) for r in page.regions}
 
@@ -156,32 +145,6 @@ def load(project: Project, page_id: str, models: Models, crops: bool = True) -> 
             w.glyphs = {"page": rs.glyphs.page, "own": {g.bbox: (g.size, g.parts) for g in rs.glyphs.bubbles}}
         w.typeset_done = True
     return w
-
-
-def _page_lines(project: Project, page: Page) -> list[str]:
-    """A page's text as later pages see it: each region in reading order as "source → translation"
-    (a strip: its sections' lines in order)."""
-    if page.sections:
-        return [line for sid in page.sections for line in _page_lines(project, project.load_page(sid))]
-    ordered = sorted((r for r in page.regions if r.order is not None), key=lambda r: r.order or 0)
-    if not ordered or page.render is None:
-        return []
-    return pair_context_lines([r.ocr or "" for r in ordered], [r.translation or "" for r in ordered])
-
-
-def previous_texts(project: Project, page_id: str, count: int) -> list[list[str]]:
-    """The previous `count` pages' text (in reading order of the pages, as the batch run sends
-    it): the story context of a page's translation request."""
-    if count <= 0:
-        return []
-    ids = sorted(
-        (pid for pid in project.page_ids() if "#" not in pid), key=lambda p: natural_path_sort_key(Path(p))
-    )
-    if page_id not in ids:
-        return []
-    before = ids[max(0, ids.index(page_id) - count) : ids.index(page_id)]
-    pages = [_page_lines(project, project.load_page(pid)) for pid in before]
-    return [lines for lines in pages if lines]
 
 
 def save(

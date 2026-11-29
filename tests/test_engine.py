@@ -67,7 +67,7 @@ class FakeDevice:
         self.device = SimpleNamespace(type="cuda")
         self.gpu = True
         self.total = total
-        self.other = other  # held by other processes (llama-server)
+        self.other = other  # held by other processes (a local LLM)
         self.allocated = 0.0
         self.peak = 0.0
 
@@ -152,7 +152,7 @@ def test_lower_keep_goes_first_and_a_model_in_use_never_goes():
 
 
 def test_memory_other_processes_take_counts():
-    device = FakeDevice(other=600)  # llama-server
+    device = FakeDevice(other=600)  # another process
     engine = _engine(device, {Model.HAYAI: (300, 0), Model.PANELS: (300, 0)})
     with engine.use(Model.HAYAI):
         pass

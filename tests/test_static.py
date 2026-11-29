@@ -12,8 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SOURCES = [
     *sorted((ROOT / "mangatl").rglob("*.py")),
-    ROOT / "translate.py",
-    ROOT / "webui.py",
+    ROOT / "studio.py",
     *sorted((ROOT / "eval").glob("*.py")),
     *sorted((ROOT / "tests").glob("*.py")),
 ]
@@ -139,13 +138,3 @@ def test_settings_attribute_chains_exist():
                         )
                     break  # property / method / runtime object: stop following
     assert not problems, "\n".join(sorted(set(problems)))
-
-
-def test_webui_uses_existing_translate_names():
-    """webui.py calls into translate.py as `tr.X`; every X must exist there (a rename in #7
-    once broke /api/config this way)."""
-    import re
-
-    used = set(re.findall(r"\btr\.(\w+)", (ROOT / "webui.py").read_text()))
-    defined = _top_level_names(ROOT / "translate.py")
-    assert used <= defined, f"translate.py lacks {sorted(used - defined)}"

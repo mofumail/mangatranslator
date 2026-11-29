@@ -78,23 +78,9 @@ def _format_ocr_results(
         )
 
 
-def _check_ocr_failure(texts: list[str], provider: str | None = None) -> bool:
-    """Check if all OCR results indicate failure.
-
-    Args:
-        texts: List of extracted text strings
-        provider: Optional provider name for LLM OCR failure detection
-
-    Returns:
-        True if all texts indicate failure, False otherwise
-    """
-    if not texts:
-        return True
-
-    if provider:
-        return all(f"[{provider}-OCR:" in text for text in texts)
-    else:
-        return all(text == "[OCR FAILED]" for text in texts)
+def _check_ocr_failure(texts: list[str]) -> bool:
+    """Every read failed (or there were none)."""
+    return all(text == "[OCR FAILED]" for text in texts)
 
 
 def _perform_manga_ocr(

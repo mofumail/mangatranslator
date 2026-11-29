@@ -1,5 +1,5 @@
 """The engine on the GPU (#11 acceptance): warm region calls are interactive-fast, and a batch job
-and interactive requests share one engine without changing the batch's pages.
+(drafting a chapter) and interactive requests share one engine without changing the drafts.
 
 Needs the models, a GPU and a local harness run of om10 (see test_stages_gpu); skipped otherwise.
 """
@@ -20,26 +20,16 @@ ROOT = Path(__file__).resolve().parent.parent
 
 @pytest.fixture(scope="module")
 def setup():
-    import json
-
-    from mangatl.common import eval_hooks
     from mangatl.engine import Engine
-    from mangatl.project.store import Project
-    from mangatl.settings import DebugSettings
+    from mangatl.settings import Settings
 
     if not torch.cuda.is_available():
         pytest.skip("no GPU")
     src = _source_project()
     if src is None:
-        pytest.skip("no stored om10 project (run eval/harness.py check --only om10)")
+        pytest.skip("no stored om10 project (run eval/harness.py run --sets om10)")
         raise AssertionError
-    stored = Project(src, create=False)
-    settings = json.loads(stored.get_settings(stored.load_page(PAGE).settings))
-    stored.close()
-    if not settings["debug"].get("llm_replay"):
-        pytest.skip("the stored project doesn't replay a baseline cache")
-    eval_hooks.configure(DebugSettings(**settings["debug"]))
-    engine = Engine(settings["runtime"]["models_dir"])
+    engine = Engine.from_settings(Settings())
     yield src, engine
     engine.close()
 
@@ -91,33 +81,40 @@ def test_warm_region_calls_take_under_300_ms(setup, tmp_path):
 
 
 def test_a_batch_and_interactive_requests_share_the_engine(setup, tmp_path):
-    """A chapter runs as a batch job while a person re-reads and re-typesets a page of another
-    project: the requests finish while the batch runs, and the batch's pages come out exactly as
-    they do alone (the harness run)."""
+    """A chapter is drafted as a batch job while a person re-reads and re-typesets a page of
+    another project: the requests finish while the batch runs, and the chapter's cleaned pages
+    come out exactly as the harness run drafted them alone."""
     import json
 
     import numpy as np
     from PIL import Image
 
-    from mangatl.cli import run
+    from mangatl.clean.outside_text import paint_pending_osb_fills
     from mangatl.common.caching import get_cache
     from mangatl.engine import Priority
-    from mangatl.pipeline import stages, stored
+    from mangatl.pipeline import draft, stages, stored
+    from mangatl.project.store import Project
     from mangatl.settings import Settings
 
     src, engine = setup
     project = _copy(src, tmp_path)
     page = project.load_page(PAGE)
-    out = tmp_path / "batch"
     config = Settings.model_validate_json(project.get_settings(page.settings)).resolve_secrets()
-    config = config.updated(
-        **{"output.project": out / "project.mtl", "translation.glossary_path": out / "glossary.txt"}
-    )
     chapter = ROOT / "eval" / "in" / "tojime_no_siora"
-    job = engine.jobs.submit(
-        lambda cancel: run(config.with_models(engine.models(Priority.BATCH)), chapter, out, True, "", cancel),
-        label="chapter",
-    )
+    drafts = Project(tmp_path / "drafts.mtl")
+    cleaned: dict[str, Image.Image] = {}
+
+    def draft_chapter(cancel) -> int:
+        models = config.with_models(engine.models(Priority.BATCH))
+        for path in sorted(chapter.glob("*.jpg")):
+            for d in draft.draft_file(drafts, path.name, path, models, tmp_path / path.name, cancel=cancel):
+                w = d.work
+                assert w.canvas is not None
+                fills = paint_pending_osb_fills(w.canvas.copy(), [dict(i) for i in w.outside])
+                cleaned[path.stem] = fills.convert("RGB")
+        return 0
+
+    job = engine.jobs.submit(draft_chapter, label="chapter")
 
     w = stored.load(project, PAGE, engine.models(Priority.INTERACTIVE))
     _quiet(w)
@@ -137,12 +134,10 @@ def test_a_batch_and_interactive_requests_share_the_engine(setup, tmp_path):
     # a request waits for at most one model call of the batch (the longest: a page's text map)
     assert sorted(waits)[len(waits) // 2] < 1.5, waits
 
-    expected = src.parent
-    written = sorted(p.name for p in out.glob("*_translated.png"))
-    assert written == sorted(p.name for p in expected.glob("*_translated.png"))
-    for name in written:
-        a = np.asarray(Image.open(out / name))
-        b = np.asarray(Image.open(expected / name))
-        assert a.shape == b.shape and np.array_equal(a, b), name
+    expected = src.parents[2] / "om10" / "tojime_no_siora" / "cleaned"
+    assert sorted(cleaned) == sorted(p.stem for p in expected.glob("*.png"))
+    for stem, image in cleaned.items():
+        b = np.asarray(Image.open(expected / f"{stem}.png").convert("RGB"))
+        assert np.array_equal(np.asarray(image), b), stem
     print(json.dumps(engine.status(), indent=1))
     project.close()

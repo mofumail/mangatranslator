@@ -1,5 +1,5 @@
-"""The engine: one per process. Owns the loaded models, the GPU slot, the translator's
-llama-server and the job queue; the pipeline reaches models only through it.
+"""The engine: one per process. Owns the loaded models, the GPU slot and the job queue; the
+pipeline reaches models only through it.
 
     engine = Engine(models_dir="models")
     models = engine.models(Priority.INTERACTIVE)      # what a job's pipeline calls carry
@@ -7,7 +7,7 @@ llama-server and the job queue; the pipeline reaches models only through it.
         texts = ocr.read(crops)
 
 Models load on first use and stay loaded. Before a load (and before each call) the engine
-checks the device's free memory, which counts what other processes hold (llama-server, a game),
+checks the device's free memory, which counts what other processes hold (a local LLM, a game),
 and unloads idle models until the call fits: the lowest `keep` first, then the least recently
 used. A model is reachable only inside `use`, so an unloaded model is really gone (no caller
 still holds it) and is never unloaded while it runs.
@@ -122,7 +122,6 @@ class Engine:
         self._warned: set[Model] = set()
         self.loads = 0  # counters for status / tests
         self.unloads = 0
-        self._llm = None
         self._jobs = None
         log_message(f"Engine on {self.device}", always_print=True)
 
@@ -270,21 +269,10 @@ class Engine:
                 total_mb=round(self.memory.total_mb()),
                 allocated_mb=round(self.memory.allocated_mb()),
             )
-        if self._llm is not None:
-            out["llm"] = self._llm.status()
         out["waiting"] = self.slot.waiting()
         return out
 
-    # ------------------------------------------------------------------ llama-server, jobs
-    @property
-    def llm(self):
-        from mangatl.engine.llm import LlamaServer
-
-        with self._lock:
-            if self._llm is None:
-                self._llm = LlamaServer()
-            return self._llm
-
+    # ------------------------------------------------------------------ jobs
     @property
     def jobs(self):
         from mangatl.engine.jobs import JobQueue
@@ -297,8 +285,6 @@ class Engine:
     def close(self) -> None:
         if self._jobs is not None:
             self._jobs.close()
-        if self._llm is not None:
-            self._llm.stop()
         self.unload()
 
 

@@ -50,6 +50,7 @@ def get_best_dtype(device: torch.device | None = None) -> torch.dtype:
     """
     if device is None:
         device = get_best_device()
+    assert device is not None  # (without torch installed, the type checker can't tell)
 
     device_type = device.type
 
@@ -124,6 +125,7 @@ def get_device_info(device: torch.device | None = None) -> dict:
     """
     if device is None:
         device = get_best_device()
+    assert device is not None  # (without torch installed, the type checker can't tell)
 
     device_type = device.type
 

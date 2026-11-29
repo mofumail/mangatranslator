@@ -1,5 +1,5 @@
-"""The page document: everything known about one page, shared by the batch pipeline, the editor and
-the agent.
+"""The page document: everything known about one page, shared by drafting, the studio and the
+agent.
 
 A page holds its images (by blob reference into the project file) and its regions. A region is
 one piece of text (a speech bubble or text on the art) with a stable, never reused id; its
@@ -74,8 +74,6 @@ class OutsideText(_Doc):
     tilt_axis: str
     oriented_size: tuple[float, float]
     detect_index: int  # position in detection order (pending fills are painted in this order)
-    narration: bool | None = None  # narration / dialogue on the art (typeset.narration)
-    narration_text: str | None = None
 
 
 class PendingFill(_Doc):

@@ -198,7 +198,7 @@ def test_capture_checks_every_region_key_typesetting_reads():
     )
     pattern = re.compile(r'\b(?:bubble|item|b)(?:\.get\(|\.pop\(|\[)"(\w+)"|"(\w+)" in (?:bubble|item|b)\b')
     used = set()
-    for f in ("typeset/page.py", "typeset/narration.py", "typeset/sfx_labels.py", "clean/outside_text.py"):
+    for f in ("typeset/page.py", "typeset/sfx_labels.py", "clean/outside_text.py"):
         text = (root / f).read_text()
         if f == "clean/outside_text.py":  # only the fills painted at render time
             text = text[text.index("def paint_pending_osb_fill(") : text.index("def _osb_fill_boxes(")]

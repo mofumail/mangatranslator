@@ -30,3 +30,7 @@ eval/djn/out/*/llm/
 eval/runs/
 .ci/
 studio_data/
+
+# eval fixtures of local-only sets (their pages are not in git either)
+eval/fixtures/**/ch6.json
+eval/fixtures/**/djn.json

@@ -92,7 +92,7 @@ def outside_text_crop(
     config: Settings,
     verbose: bool,
 ) -> np.ndarray:
-    """The image of one outside-text region read by OCR and sent to the LLM: the detection (raw
+    """The image of one outside-text region as OCR reads it: the detection (raw
     box, falling back to the expanded box) cut from the page before inpainting, upscaled per
     config.ocr.upscale."""
     x1, y1, x2, y2 = bbox

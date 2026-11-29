@@ -11,6 +11,9 @@ scanlation team: one coordinator for the chapter, one worker per page.
 2. `draft(project)`, then `project_status(project, wait_seconds=60)`, repeated until no page is
    `queued` or `drafting`. Don't start page work while the draft runs. Pages that end in `error`:
    tell the user and carry on without them (one `draft(project, pages=[...], redo=true)` retry at most).
+   A long strip (a webtoon chapter as one tall image) is drafted as sections, pages named
+   `<file>#1`, `<file>#2`, ...: each is worked like a page, and the strip's output is stitched
+   from them.
 3. Read the whole chapter before anyone translates: `get_script(project)` (every page's source in
    reading order, one call) and `view_page(layer="original", overlay_regions=false)` for the art.
    Then set down what every worker must follow:
@@ -71,7 +74,8 @@ scanlation team: one coordinator for the chapter, one worker per page.
 - **Punctuation.** "..." as the source does, "!?" for surprised shouts, "--" for cut-off speech (drawn
   as an em dash). Keep "♥" and "♪" when the source has them.
 - **Empty string** leaves a region blank (its Japanese has been removed): only for text that should
-  not be translated at all.
+  not be translated at all. A region whose source is `[OCR FAILED]` (unreadable) gets its original
+  lettering back when left empty; to translate it, set its `source` and write the translation.
 
 ## Lettering
 

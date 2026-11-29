@@ -1,4 +1,5 @@
-"""The studio's pieces that need no models: what counts as a problem, overlays, project ids."""
+"""The studio's pieces that need no models: what counts as a problem, overlays, project ids, page
+order, where strips' sections go."""
 
 from pathlib import Path
 
@@ -8,7 +9,7 @@ pytest.importorskip("PIL")
 
 from PIL import Image  # noqa: E402
 
-from mangatl.studio.workspace import _problem, _slug, overlay  # noqa: E402
+from mangatl.studio.workspace import StudioProject, _natural_key, _problem, _slug, overlay  # noqa: E402
 
 
 def region(**kw):
@@ -44,3 +45,16 @@ def test_project_ids_are_stable_and_distinct():
     assert _slug(Path("/a/My Manga ch.1")) == _slug(Path("/a/My Manga ch.1"))
     assert _slug(Path("/a/ch1")) != _slug(Path("/b/ch1"))
     assert _slug(Path("/a/My Manga ch.1")).startswith("My-Manga-ch-1-")
+
+
+def test_pages_in_reading_order():
+    names = ["ch2/10.png", "ch10/1.png", "ch2/2.png", "ch2/Cover.png", "ch2/1b.png"]
+    ordered = sorted(names, key=lambda n: _natural_key(Path(n)))
+    assert ordered == ["ch2/1b.png", "ch2/2.png", "ch2/10.png", "ch2/Cover.png", "ch10/1.png"]
+
+
+def test_a_strips_sections_render_beside_its_page(tmp_path):
+    p = object.__new__(StudioProject)  # output paths need only the out folder
+    p.out = tmp_path / "out"
+    assert p.output_path("ch1/strip.png") == tmp_path / "out/ch1/strip_translated.png"
+    assert p.output_path("ch1/strip.png#2") == tmp_path / "out/sections/ch1/strip_2.png"

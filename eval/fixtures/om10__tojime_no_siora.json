@@ -1,0 +1,69 @@
+{
+ "from": "e11def",
+ "pages": {
+  "002.jpg": [
+   {"id": "r13", "bbox": [596, 0, 751, 47], "text": "..."},
+   {"id": "r12", "bbox": [634, 30, 753, 214], "text": "I've got a promissory note right here."},
+   {"id": "r3", "bbox": [455, 186, 596, 414], "text": "I've gotta make sure the money we lent the Tortiyanos gets paid back in full."},
+   {"id": "r9", "bbox": [221, 213, 321, 407], "text": "As if I'd care!"},
+   {"id": "r1", "bbox": [73, 6, 197, 231], "text": "My father's gambling debts are..."},
+   {"id": "r7", "bbox": [454, 450, 536, 570], "text": "Um..."},
+   {"id": "r2", "bbox": [611, 617, 752, 780], "text": "Could you be with the Tortiyano family?"},
+   {"id": "r6", "bbox": [442, 629, 500, 735], "text": "Huh?"},
+   {"id": "r4", "bbox": [318, 448, 420, 639], "text": "**GET LOST!** We're busy!"},
+   {"id": "r11", "bbox": [31, 445, 113, 592], "text": "W-Wait, um..."},
+   {"id": "r10", "bbox": [624, 812, 753, 1021], "text": "Wait for meeee—"},
+   {"id": "r14", "bbox": [491, 809, 620, 990], "text": "**STOMP**"},
+   {"id": "r8", "bbox": [381, 812, 479, 967], "text": "Ah!"},
+   {"id": "r15", "bbox": [281, 815, 432, 1164], "text": "**THUD**"},
+   {"id": "r16", "bbox": [198, 939, 276, 1040], "text": "**POOF**"},
+   {"id": "r5", "bbox": [21, 827, 96, 934], "text": "**CRASH**"}
+  ],
+  "003.jpg": [
+   {"id": "r7", "bbox": [684, 1, 830, 260], "text": "You bastard...!"},
+   {"id": "r3", "bbox": [410, 0, 556, 245], "text": "I'm so sorry... Since I'm a blind \"Closed Eye,\" I tripped by mistake..."},
+   {"id": "r4", "bbox": [265, 1, 396, 221], "text": "What the hell does a blind Closed Eye want with the Mafia?!"},
+   {"id": "r6", "bbox": [90, 138, 168, 276], "text": "U-Um..."},
+   {"id": "r1", "bbox": [573, 299, 764, 633], "text": "My name is Siora, and I work as a freelance gunslinger."},
+   {"id": "r9", "bbox": [111, 287, 336, 503], "text": "I heard the name of the Tortiyano family, who runs this area..."},
+   {"id": "r10", "bbox": [196, 495, 327, 693], "text": "And I was wondering if you might have a need for a bodyguard..."},
+   {"id": "r11", "bbox": [179, 685, 263, 826], "text": "**CLICK**"},
+   {"id": "r2", "bbox": [624, 852, 727, 1036], "text": "A blind Closed Eye..."},
+   {"id": "r5", "bbox": [316, 989, 399, 1146], "text": "Is a gunslinger...?"},
+   {"id": "r8", "bbox": [91, 974, 153, 1081], "text": "Huh..."}
+  ],
+  "004.jpg": [
+   {"id": "r7", "bbox": [583, 7, 752, 302], "text": "Don't you dare mock the Mafia."},
+   {"id": "r18", "bbox": [268, 0, 401, 195], "text": "**GRUNT**"},
+   {"id": "r10", "bbox": [199, 114, 263, 235], "text": "Ah!"},
+   {"id": "r1", "bbox": [24, 23, 168, 276], "text": "A Closed Eye acting as a bodyguard?"},
+   {"id": "r16", "bbox": [622, 457, 758, 637], "text": "Want me to use this gun to paint the floor with your brains?"},
+   {"id": "r17", "bbox": [587, 527, 631, 605], "text": "Huh?"},
+   {"id": "r14", "bbox": [483, 500, 543, 599], "text": "U-Um..."},
+   {"id": "r19", "bbox": [443, 613, 615, 667], "text": "*swing*"},
+   {"id": "r5", "bbox": [323, 462, 443, 649], "text": "Hey, stop that! Not here!"},
+   {"id": "r9", "bbox": [251, 462, 308, 574], "text": "......"},
+   {"id": "r13", "bbox": [88, 577, 135, 662], "text": "Hm?"},
+   {"id": "r4", "bbox": [654, 721, 753, 887], "text": "You..."},
+   {"id": "r12", "bbox": [481, 747, 561, 888], "text": "A woman?"},
+   {"id": "r2", "bbox": [454, 944, 577, 1143], "text": "Eh? Y-yes... I am..."},
+   {"id": "r6", "bbox": [290, 962, 354, 1075], "text": "Ho..."},
+   {"id": "r8", "bbox": [191, 721, 270, 872], "text": "Let me see your face."},
+   {"id": "r15", "bbox": [141, 774, 178, 832], "text": "Eh?"},
+   {"id": "r3", "bbox": [8, 721, 132, 908], "text": "Even a Closed Eye might have a buyer if they're good-looking..."},
+   {"id": "r11", "bbox": [11, 925, 120, 1128], "text": "H-Hey, wait...!"}
+  ],
+  "005.jpg": [
+   {"id": "r2", "bbox": [326, 32, 434, 260], "text": "!?"},
+   {"id": "r1", "bbox": [198, 44, 274, 193], "text": "What the hell is this..."},
+   {"id": "r6", "bbox": [86, 61, 145, 187], "text": "You bastard..."},
+   {"id": "r5", "bbox": [94, 210, 139, 279], "text": "?"},
+   {"id": "r7", "bbox": [649, 351, 829, 652], "text": "How dare you show me that!!"},
+   {"id": "r10", "bbox": [511, 781, 805, 1145], "text": "**KREEE**"},
+   {"id": "r3", "bbox": [206, 352, 300, 483], "text": "*Hieee!* That's horrible!"},
+   {"id": "r4", "bbox": [214, 578, 300, 761], "text": "Are you alright?"},
+   {"id": "r9", "bbox": [142, 853, 191, 929], "text": "**TCH**"},
+   {"id": "r8", "bbox": [74, 895, 186, 1087], "text": "I'm going home for today."}
+  ]
+ }
+}

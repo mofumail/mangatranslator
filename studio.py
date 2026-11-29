@@ -50,7 +50,7 @@ def main() -> None:
 
     init_file_logging()
     start_fontconfig_quietly()
-    engine = Engine.from_settings(Settings().resolve_secrets(), offline=args.offline)
+    engine = Engine.from_settings(Settings().resolve_secrets().overridden(args.set), offline=args.offline)
     studio = Studio(engine, Path(args.workspace), args.set)
     print(f"[studio] UI  http://{args.host}:{args.port}/", flush=True)
     print(f"[studio] MCP http://{args.host}:{args.port}/mcp", flush=True)

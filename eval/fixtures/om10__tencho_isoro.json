@@ -1,0 +1,59 @@
+{
+ "from": "e11def",
+ "pages": {
+  "002.jpg": [
+   {"id": "r1", "bbox": [648, 126, 759, 338], "text": "The shop where I lived and worked burned down..."},
+   {"id": "r6", "bbox": [359, 92, 468, 305], "text": "And I ended up wandering the streets, scavenging for food..."},
+   {"id": "r2", "bbox": [81, 202, 175, 382], "text": "I'm so sorry for being a burden."},
+   {"id": "r4", "bbox": [674, 504, 759, 686], "text": "Don't worry about it. That was a real disaster."},
+   {"id": "r7", "bbox": [470, 441, 563, 581], "text": "Are things a little easier for you now?"},
+   {"id": "r10", "bbox": [379, 508, 468, 662], "text": "Yeah!"},
+   {"id": "r8", "bbox": [65, 471, 167, 670], "text": "Oh, that's right! Let me pay for your drink."},
+   {"id": "r3", "bbox": [647, 741, 759, 877], "text": "Ah, there's no need to pay—"},
+   {"id": "r9", "bbox": [546, 745, 604, 847], "text": "Huh?"},
+   {"id": "r12", "bbox": [464, 761, 531, 885], "text": "Wait, what!?"},
+   {"id": "r15", "bbox": [618, 965, 642, 1004], "text": "**RUMMAGE**"},
+   {"id": "r14", "bbox": [509, 960, 531, 1010], "text": "**RUMMAGE**"},
+   {"id": "r5", "bbox": [349, 750, 447, 910], "text": "My wallet is gone..."},
+   {"id": "r13", "bbox": [176, 735, 265, 950], "text": "*dejected*"},
+   {"id": "r11", "bbox": [79, 737, 158, 867], "text": "Ah..."},
+   {"id": "r16", "bbox": [210, 955, 228, 990], "text": "", "dismissed": "unreadable (the old pipeline's [OCR FAILED])"}
+  ],
+  "003.jpg": [
+   {"id": "r1", "bbox": [679, 28, 743, 138], "text": "..."},
+   {"id": "r2", "bbox": [471, 62, 582, 276], "text": "If you have nowhere else to go, would you like to work at my place?"},
+   {"id": "r4", "bbox": [390, 192, 477, 336], "text": "Really!?"},
+   {"id": "r3", "bbox": [65, 99, 174, 339], "text": "I can at least provide food and a place to sleep... if that's enough for you."},
+   {"id": "r10", "bbox": [660, 400, 765, 611], "text": "That's more than enough!"},
+   {"id": "r9", "bbox": [586, 468, 710, 672], "text": "You're a lifesaver, Manager!"},
+   {"id": "r14", "bbox": [459, 397, 632, 476], "text": "*beam*"},
+   {"id": "r17", "bbox": [436, 519, 474, 566], "text": "**THUMP**"},
+   {"id": "r18", "bbox": [422, 654, 469, 689], "text": "**THUMP**"},
+   {"id": "r11", "bbox": [212, 396, 313, 573], "text": "You're exaggerating, haha..."},
+   {"id": "r12", "bbox": [158, 446, 228, 577], "text": "What's your name?"},
+   {"id": "r6", "bbox": [66, 461, 170, 659], "text": "I'm Mel!"},
+   {"id": "r7", "bbox": [360, 709, 487, 896], "text": "What should I start helping with—"},
+   {"id": "r13", "bbox": [403, 966, 515, 1099], "text": "**GRAB**"},
+   {"id": "r8", "bbox": [272, 742, 364, 874], "text": "Ow!!"},
+   {"id": "r5", "bbox": [66, 719, 159, 865], "text": "Alright, I'll see you tomorrow."},
+   {"id": "r16", "bbox": [69, 802, 127, 1010], "text": "You should just rest for today..."},
+   {"id": "r15", "bbox": [207, 955, 290, 1084], "text": "*thump*"}
+  ],
+  "004.jpg": [
+   {"id": "r5", "bbox": [691, 71, 768, 179], "text": "Here."},
+   {"id": "r8", "bbox": [660, 238, 752, 322], "text": "**CLATTER**"},
+   {"id": "r3", "bbox": [385, 141, 499, 304], "text": "It's hot, so be careful not to burn yourself."},
+   {"id": "r9", "bbox": [120, 92, 175, 177], "text": "*Mmm*"},
+   {"id": "r1", "bbox": [598, 366, 731, 543], "text": "Mmm... it's so good... It's delicious..."},
+   {"id": "r10", "bbox": [618, 582, 656, 636], "text": "*Slurp*"},
+   {"id": "r6", "bbox": [390, 360, 507, 534], "text": "I'm glad I got a stomachache..."},
+   {"id": "r11", "bbox": [433, 555, 469, 611], "text": "*Slurp*"},
+   {"id": "r13", "bbox": [409, 614, 443, 662], "text": "*Slurp*"},
+   {"id": "r4", "bbox": [80, 396, 184, 580], "text": "Are you sure that's a good thing?"},
+   {"id": "r12", "bbox": [719, 949, 753, 998], "text": "*munch*"},
+   {"id": "r14", "bbox": [551, 973, 586, 1014], "text": "*munch*"},
+   {"id": "r7", "bbox": [444, 877, 533, 1059], "text": "...Well, I guess it's fine."},
+   {"id": "r2", "bbox": [180, 774, 284, 941], "text": "Thank you for the meal!"}
+  ]
+ }
+}

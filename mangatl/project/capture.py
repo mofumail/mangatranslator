@@ -201,8 +201,6 @@ def _region(
             tilt_axis=str(item["tilt_axis"]),
             oriented_size=tuple(_num(v) for v in item["oriented_dimensions"]),  # type: ignore[arg-type]
             detect_index=detect_index,
-            narration=item.get("mt_narration"),
-            narration_text=item.get("mt_text"),
         )
     fill = None
     if item.get("pending_fill") is not None:
@@ -469,10 +467,6 @@ def _item(project: Project, region: Region, page_cv: np.ndarray) -> dict:
             tilt_axis=o.tilt_axis,
             oriented_dimensions=o.oriented_size,
         )
-        if o.narration is not None:
-            item["mt_narration"] = o.narration
-        if o.narration_text is not None:
-            item["mt_text"] = o.narration_text
     if region.pending_fill is not None:
         f = region.pending_fill
         mask = blobs.get_mask(project, f.bubble_mask) if f.bubble_mask is not None else None
@@ -573,7 +567,7 @@ def _check_round_trip(project: Project, page: Page, w: WorkPage) -> None:
             raise RuntimeError(f"{page.id}: cleaning of {item['bbox']} doesn't round-trip")
 
 
-# The region keys typesetting reads (typeset.page, typeset.narration, typeset.sfx_labels,
+# The region keys typesetting reads (typeset.page, typeset.sfx_labels,
 # clean.outside_text's fills); test_project checks this list against the code.
 READ_KEYS = (
     "bbox",
@@ -589,8 +583,6 @@ READ_KEYS = (
     "needs_text_background",
     "tilt_deg",
     "tilt_conf",
-    "mt_narration",
-    "mt_text",
 )
 INFO_KEYS = ("color", "mask", "base_mask", "is_seg", "is_colored", "text_bbox", "text_color_bgr")
 

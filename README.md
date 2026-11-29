@@ -139,6 +139,9 @@ Projects live in `studio_data/<folder>-<hash>/`:
 | Cleaning | flat fill in bubbles, Koharu SAM-TS-L glyph masks, LaMa-manga inpainting |
 | Typesetting | Skia / HarfBuzz: fitting to the bubble, hyphenation, per-page size matching, real and synthetic bold and italic, ♥ ♪ ★ from a symbol font |
 
+Long strips (webtoons) are cut at text-free rows into sections, all lettered at one size. Each
+section is a page for the agent, and the strip's output is stitched from them.
+
 Models stay loaded in one long-lived engine, which unloads idle ones when VRAM runs short
 (`--set runtime.vram_budget_mb=N` caps it). Interactive requests (an agent re-rendering a page) go
 ahead of drafting.
@@ -175,9 +178,9 @@ Not yet possible:
 
 The agent reports these as it meets them.
 
-**Old pipeline.** `translate.py` and `webui.py` are the earlier fully local batch translator
-(Gemma 4 via llama.cpp, with a web reader). They still run but are being removed (#32), along with
-the code that only served them.
+The project started as a fully local batch translator (Gemma via llama.cpp behind a CLI and a web
+reader). That path is gone: the agent translates, and a local model can still drive the studio
+through any open-source MCP agent.
 
 ## Development
 
@@ -186,11 +189,13 @@ uv run ruff check . && uv run ruff format --check .
 uv run --group dev pyright
 uv run python -m pytest -q --ignore=tests/test_engine_gpu.py --ignore=tests/test_stages_gpu.py --ignore=tests/test_studio_gpu.py
 uv run python -m pytest -q tests/test_studio_gpu.py tests/test_stages_gpu.py   # GPU: a full MCP session end to end
+uv run python eval/harness.py check --against ref --name x --force               # GPU: drafts + lettering vs the reference
 ```
 
-CI runs ruff, pyright and the light tests on CPU. Changes to detection, cleaning or typesetting are
-checked against saved reference output (`eval/`, see `eval/README.md`), which must show zero
-differences unless a change is meant to alter output.
+CI runs ruff, pyright and the light tests on CPU. Changes to detection, cleaning, OCR or
+typesetting are checked with the harness (`eval/README.md`): it drafts the eval pages through the
+studio, letters them with fixed translations and must show zero differences unless a change is
+meant to alter output.
 
 ## Layout
 
@@ -199,14 +204,15 @@ studio.py             entry point: MCP server + inspector UI
 mangatl/studio/       workspace.py (projects, drafts, renders with outcomes, claims, reviews,
                       glossary, script, export), tools.py (MCP tools), web.py + static/ (UI),
                       playbook.md (the agent's workflow)
-mangatl/pipeline/     stages.py (detect, clean, prepare, ocr, typeset, render), stored.py (stages
-                      on a stored page)
+mangatl/pipeline/     stages.py (detect, clean, prepare, ocr, typeset, render), draft.py (a file
+                      drafted: the stages composed, long strips cut into sections), stored.py
+                      (stages on a stored page)
 mangatl/engine/       models (local-first download), VRAM budget, priority GPU slot, jobs
 mangatl/project/      page document, operation log with undo, the SQLite project file
 mangatl/typeset/      layout, fonts, renderer, style.py (per-region lettering)
 mangatl/detect/, ocr/, clean/, ml/
 fonts/                Comic Neue, Bangers (OFL); add licensed fonts as fonts/<Name>/
-eval/                 benchmark pages (OpenMantra) and the regression harness
+eval/                 benchmark pages (OpenMantra), the regression harness and its fixtures
 tests/
 ```
 

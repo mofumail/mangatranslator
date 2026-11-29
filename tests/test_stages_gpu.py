@@ -1,7 +1,7 @@
 """The stage API on a stored page (#10 acceptance): region-scoped calls change only their regions.
 
-Needs the models, a GPU-capable environment and a local harness run of om10 (a project.mtl
-whose settings replay the baseline's LLM answers); skipped otherwise (CI).
+Needs the models, a GPU-capable environment and a local harness run of om10 (its studio
+project); skipped otherwise (CI).
 """
 
 import shutil
@@ -13,24 +13,29 @@ ROOT = Path(__file__).resolve().parent.parent
 pytest.importorskip("cv2")
 pytest.importorskip("torch")
 
-PAGE = "002.jpg"  # the first page: its request carries no previous pages and an empty glossary
+PAGE = "002.jpg"
 
 
 def _source_project() -> Path | None:
-    """The newest default-settings harness run of om10 whose project stores panels (projects
-    from before the stage API don't, and their reading order can't be reproduced)."""
+    """The newest harness run's studio project of om10 (tojime_no_siora) that this code reads:
+    drafted, lettered with the fixtures, its rendered pages beside it."""
     from mangatl.project.store import Project
+    from mangatl.settings import Settings
 
     runs = sorted(
-        ROOT.glob("eval/runs/*def/om10/tojime_no_siora/out/project.mtl"),
+        ROOT.glob("eval/runs/*/_studio/tojime_no_siora-*/project.mtl"),
         key=lambda p: p.stat().st_mtime,
         reverse=True,
     )
     for run in runs:
         project = Project(run, create=False)
         try:
-            if project.load_page(PAGE).panels is not None:
+            page = project.load_page(PAGE)
+            Settings.model_validate_json(project.get_settings(page.settings))
+            if page.output and Path(page.output).exists():
                 return run
+        except Exception:  # a run from before a settings change
+            continue
         finally:
             project.close()
     return None
@@ -38,25 +43,14 @@ def _source_project() -> Path | None:
 
 @pytest.fixture(scope="module")
 def env():
-    import json
-
-    from mangatl.common import eval_hooks
     from mangatl.engine import Engine, Priority
-    from mangatl.project.store import Project
-    from mangatl.settings import DebugSettings
+    from mangatl.settings import Settings
 
     src = _source_project()
     if src is None:
-        pytest.skip("no stored om10 project (run eval/harness.py check --only om10)")
+        pytest.skip("no stored om10 project (run eval/harness.py run --sets om10)")
         raise AssertionError  # unreachable (for the type checker)
-    stored = Project(src, create=False)
-    settings = json.loads(stored.get_settings(stored.load_page(PAGE).settings))
-    stored.close()
-    debug = settings["debug"]
-    if not debug.get("llm_replay") or not Path(debug.get("llm_cache") or "").is_dir():
-        pytest.skip("the stored project doesn't replay a baseline cache")
-    eval_hooks.configure(DebugSettings(**debug))
-    engine = Engine(settings["runtime"]["models_dir"])
+    engine = Engine.from_settings(Settings())
     yield src, engine.models(Priority.INTERACTIVE)
     engine.close()
 
@@ -146,32 +140,6 @@ def test_edited_translation_changes_only_that_regions_pixels(project, models):
     assert project.load_page(PAGE).region(rid).status["typeset"] == "done"
 
 
-def test_region_scoped_translate_sends_the_page_and_writes_one_region(project, tmp_path, models):
-    from mangatl.pipeline import stages, stored
-    from mangatl.project import ops as oplog
-
-    page = project.load_page(PAGE)
-    keep, redo = _bubble_ids(page, 2)
-    doc = page.model_dump(mode="json")
-    ops = oplog.set_op(doc, ("regions", keep, "translation"), "KEEP ME", author="user")
-    oplog.apply(doc, ops)
-    ops2 = oplog.set_op(doc, ("regions", redo, "translation"), "REDO ME", author="user")
-    project.apply(PAGE, ops + ops2)
-
-    w = stored.load(project, PAGE, models)
-    empty = tmp_path / "glossary.txt"
-    empty.write_text("")  # as it was when the page was first translated
-    w.config = w.config.updated(**{"translation.glossary_path": empty})
-    stages.translate(
-        w, stored.previous_texts(project, PAGE, w.config.translation.context_pages), region_ids=[redo]
-    )
-    stored.save(project, PAGE, w, ran={"translate"}, region_ids=[redo])
-
-    after = project.load_page(PAGE)
-    assert after.region(redo).translation == page.region(redo).translation  # the same request, replayed
-    assert after.region(keep).translation == "KEEP ME"
-
-
 def test_locked_regions_are_left_alone(project, models):
     from mangatl.pipeline import stages, stored
     from mangatl.project import ops as oplog
@@ -191,22 +159,23 @@ def test_locked_regions_are_left_alone(project, models):
     assert region.ocr == "my reading" and region.locked and region.status["ocr"] == "user"
 
 
-def _rerun_after_redetect(w, found, project, glossary):
-    from mangatl.pipeline import stages, stored
+def _rerun_after_redetect(w, found, page):
+    """Read what changed and give it back its translation (the agent would write it again)."""
+    from mangatl.pipeline import stages
 
     redo = found.moved + found.added
     stages.prepare(w)
-    glossary.write_text("")  # as it was when the page was first translated
-    w.config = w.config.updated(**{"translation.glossary_path": glossary})
     if redo:
         stages.ocr(w, redo)
-        stages.translate(
-            w, stored.previous_texts(project, PAGE, w.config.translation.context_pages), region_ids=redo
-        )
+        ids = [item["region_id"] for item in w.ordered]
+        for rid in redo:
+            box = [int(v) for v in w.ordered[ids.index(rid)]["bbox"]]
+            old = next(r for r in page.regions if list(r.bbox) == box)
+            w.translations[ids.index(rid)] = old.translation or ""
     stages.typeset(w)
 
 
-def test_redetecting_an_unchanged_page_keeps_every_region(project, tmp_path, models):
+def test_redetecting_an_unchanged_page_keeps_every_region(project, models):
     import numpy as np
     from PIL import Image
 
@@ -218,7 +187,7 @@ def test_redetecting_an_unchanged_page_keeps_every_region(project, tmp_path, mod
     assert sorted(found.same) == sorted(r.id for r in page.regions)
     assert not (found.moved or found.added or found.removed or found.kept)
     stages.clean(w)
-    _rerun_after_redetect(w, found, project, tmp_path / "glossary.txt")
+    _rerun_after_redetect(w, found, page)
     written = Image.open(page.output)
     written.load()
     image = stages.render(w).convert(w.target_mode)
@@ -228,7 +197,7 @@ def test_redetecting_an_unchanged_page_keeps_every_region(project, tmp_path, mod
     assert [r.id for r in after.regions] == [r.id for r in page.regions]
 
 
-def test_a_region_found_again_gets_a_new_id_and_the_others_keep_theirs(project, tmp_path, models):
+def test_a_region_found_again_gets_a_new_id_and_the_others_keep_theirs(project, models):
     import numpy as np
     from PIL import Image
 
@@ -246,7 +215,7 @@ def test_a_region_found_again_gets_a_new_id_and_the_others_keep_theirs(project, 
     found = stages.redetect(w, area=(box[0] - margin, box[1] - margin, box[2] + margin, box[3] + margin))
     assert found.added == [f"r{page.next_region}"] and not found.removed
     stages.clean(w, found.added)
-    _rerun_after_redetect(w, found, project, tmp_path / "glossary.txt")
+    _rerun_after_redetect(w, found, page)
     written = Image.open(page.output)
     written.load()
     image = stages.render(w).convert(w.target_mode)

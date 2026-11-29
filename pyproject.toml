@@ -1,7 +1,7 @@
 [project]
-name = "local-manga-translator"
+name = "mangatl-studio"
 version = "0.1.0"
-description = "Fully local manga translation: detection, OCR, cleaning, LLM translation (llama.cpp), typesetting, web UI"
+description = "Agent-based manga translation: a local studio (detection, OCR, cleaning, typesetting) that agents drive over MCP"
 requires-python = ">=3.13,<3.14"
 dependencies = [
     # pipeline (mangatl/, from MangaTranslator's requirements.txt; gradio UI not vendored)
@@ -14,7 +14,6 @@ dependencies = [
     "pyoxipng>=9.1.1",
     "pyphen>=0.18.1",
     "pythainlp>=5.3.4",
-    "requests>=2.32.3",
     "safetensors>=0.4.0",
     "scikit-learn>=1.3.0",
     "scipy>=1.10.0",
@@ -49,7 +48,7 @@ dev = ["pytest>=8", "ruff>=0.8", "pyright>=1.1.390"]
 [tool.ruff]
 line-length = 110
 target-version = "py313"
-extend-exclude = ["vendor", "eval/runs", "bin", "models", "translated", "webui_data"]
+extend-exclude = ["vendor", "eval/runs", "models", "studio_data"]
 
 [tool.ruff.lint]
 select = ["F", "E9", "I", "W"]
@@ -61,17 +60,29 @@ known-first-party = ["mangatl"]
 testpaths = ["tests"]
 
 [tool.pyright]
-# Our own modules. The code derived from MangaTranslator still has ~180 basic-mode findings
-# (missing stubs for skia / cv2 / harfbuzz, unchecked Optionals); see #25.
-include = [
-    "mangatl/settings.py", "mangatl/presets.py", "mangatl/cli.py", "translate.py", "webui.py",
-    "mangatl/common/eval_hooks.py", "mangatl/ocr/line_ocr.py", "mangatl/typeset/narration.py",
-    "mangatl/typeset/sfx_labels.py", "mangatl/typeset/symbols.py", "mangatl/translate/vision_pass.py",
-    "mangatl/translate/page.py", "mangatl/project", "mangatl/engine",
-    "mangatl/studio",
-    "studio.py",
-    "mangatl/clean/page_glyph_map.py", "mangatl/ocr/readers.py",
-    "mangatl/pipeline/stages.py", "mangatl/pipeline/stored.py", "eval/harness.py", "eval/rebuild_check.py", "tests",
+include = ["mangatl", "studio.py", "eval/harness.py", "eval/rebuild_check.py", "tests"]
+# Code derived from MangaTranslator with basic-mode findings still open (missing stubs for skia /
+# cv2 / harfbuzz, unchecked Optionals): checked as the rest once fixed (#25)
+ignore = [
+    "mangatl/clean/bubbles.py",
+    "mangatl/clean/glyph_mask.py",
+    "mangatl/clean/inpainting.py",
+    "mangatl/clean/outside_text.py",
+    "mangatl/common/image_utils.py",
+    "mangatl/detect/bubbles.py",
+    "mangatl/detect/outside_text.py",
+    "mangatl/detect/outside_text_detector.py",
+    "mangatl/detect/text_lines.py",
+    "mangatl/detect/tilt.py",
+    "mangatl/ml/hi_sam/__init__.py",
+    "mangatl/ml/hi_sam/prompt_encoder.py",
+    "mangatl/ocr/hayai.py",
+    "mangatl/ocr/page.py",
+    "mangatl/typeset/drawing.py",
+    "mangatl/typeset/fonts.py",
+    "mangatl/typeset/layout.py",
+    "mangatl/typeset/page.py",
+    "mangatl/typeset/renderer.py",
 ]
 typeCheckingMode = "basic"
 pythonVersion = "3.13"

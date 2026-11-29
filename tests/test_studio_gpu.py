@@ -35,11 +35,10 @@ def test_an_agent_translates_a_page_over_mcp(tmp_path):
         pytest.skip("no GPU")
     src = _source_project()
     if src is None:
-        pytest.skip("no stored om10 project (run eval/harness.py check --only om10)")
+        pytest.skip("no stored om10 project (run eval/harness.py run --sets om10)")
         raise AssertionError
-    harness = src.parent
-    expected = np.asarray(Image.open(harness / f"{Path(PAGE).stem}_translated.png"))
-    stored = Project(harness / "project.mtl", create=False).load_page(PAGE)
+    stored = Project(src, create=False).load_page(PAGE)
+    expected = np.asarray(Image.open(stored.output or ""))
     translations = {r.id: r.translation or "" for r in stored.regions if r.order is not None}
     engine = Engine()
     # the pipeline's lettering, so the page can match the harness run
@@ -198,3 +197,87 @@ def test_an_agent_translates_a_page_over_mcp(tmp_path):
     assert [r["text"] for r in project.meta["pages"][PAGE]["reports"]] == ["done", "rougher now"]
     assert [a["tool"] for a in project.activity][:2] == ["open_project", "get_page"]
     assert info["same_as_harness"]
+
+
+def test_a_long_strip_is_worked_section_by_section(tmp_path):
+    """A webtoon-like strip (six om10 pages stacked) is drafted as sections; each is a page to
+    the agent, its edits re-stitch the strip's page, and the export has the strip once."""
+    import zipfile
+
+    import numpy as np
+    from mcp import Client
+    from PIL import Image
+
+    from mangatl.engine import Engine
+    from mangatl.studio import tools
+    from mangatl.studio.workspace import Studio
+
+    if not torch.cuda.is_available():
+        pytest.skip("no GPU")
+    pages = [ROOT / f"eval/in/balloon_dream/00{n}.jpg" for n in (3, 4, 5)]
+    pages += [ROOT / f"eval/in/tojime_no_siora/00{n}.jpg" for n in (2, 3, 4)]
+    images = [Image.open(p).convert("RGB") for p in pages]
+    strip = Image.new("RGB", (images[0].width, sum(im.height for im in images) + 60 * 5), "white")
+    y = 0
+    for im in images:
+        strip.paste(im, (0, y))
+        y += im.height + 60
+    folder = tmp_path / "webtoon"
+    folder.mkdir()
+    strip.save(folder / "strip.png")
+
+    engine = Engine()
+    studio = Studio(engine, tmp_path / "ws")
+    server = tools.build(studio)
+
+    async def run() -> None:
+        async with Client(server) as c:
+
+            async def call(name: str, **args):
+                result = await c.call_tool(name, args)
+                text = next((x.text for x in result.content if x.type == "text"), "")
+                assert not result.is_error, text
+                return result, text
+
+            _, text = await call("open_project", folder=str(folder))
+            pid = json.loads(text)["project"]
+            await call("draft", project=pid)
+            _, text = await call("project_status", project=pid, wait_seconds=600)
+            status = json.loads(text)
+            sections = [p["page"] for p in status["pages"]]
+            assert sections == ["strip.png#1", "strip.png#2"], status
+            assert all(p["draft"] == "drafted" for p in status["pages"])
+            out = Path(status["output"])
+            stitched = out / "strip_translated.png"
+            before = np.asarray(Image.open(stitched))
+            assert before.shape[:2] == (strip.height, strip.width)
+
+            # a section reads, renders and is viewed like a page
+            _, text = await call("get_page", project=pid, page="strip.png#2")
+            region = json.loads(text)["regions"][0]["id"]
+            await call(
+                "set_translations", project=pid, page="strip.png#2", translations={region: "Hey!"}, worker="w"
+            )
+            after = np.asarray(Image.open(stitched))
+            assert not np.array_equal(before, after)  # the strip's page follows its sections
+            parts = [np.asarray(Image.open(out / "sections" / f"strip_{n}.png")) for n in (1, 2)]
+            assert np.array_equal(np.concatenate(parts, axis=0), after)
+            result, _ = await call(
+                "view_region", project=pid, page="strip.png#2", region=region, layers=["original"]
+            )
+            assert [x.type for x in result.content] == ["text", "image"]
+            _, text = await call("get_script", project=pid)
+            assert "Hey!" in text and "strip.png#1" in text
+
+            # redrafting a section redrafts its strip; the export has the strip as one page
+            await call("draft", project=pid, pages=["strip.png#1"], redo=True)
+            _, text = await call("project_status", project=pid, wait_seconds=600)
+            assert [p["page"] for p in json.loads(text)["pages"]] == sections
+            _, text = await call("export_project", project=pid, cbz=True)
+            with zipfile.ZipFile(json.loads(text)["cbz"]) as z:
+                assert z.namelist() == ["0001_strip.png"]
+
+    try:
+        asyncio.run(run())
+    finally:
+        engine.close()

@@ -1,11 +1,11 @@
 """The engine's job queue.
 
-Batch jobs (whole chapters) run one at a time in submission order; interactive jobs (an editor
-or agent request on one page) start at once on their own thread. Both share the GPU through
+Batch jobs (drafting a chapter) run one at a time in submission order; interactive jobs (an
+agent's request on one page) start at once on their own thread. Both share the GPU through
 the engine's slot, where an interactive job's model calls go ahead of the batch's, so a
 request waits for at most one model call of the batch, never for its page. Every job carries a
-CancellationManager its function checks between steps; a cancelled batch job is resumed by
-submitting it again (pages already written are skipped, see translate.py --skip-existing).
+CancellationManager its function checks between steps; a cancelled draft is resumed by
+submitting it again (the studio drafts only pages not drafted yet).
 """
 
 from __future__ import annotations

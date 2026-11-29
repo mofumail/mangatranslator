@@ -1,4 +1,4 @@
-"""The long-lived engine: models, GPU scheduling, llama-server and jobs (see engine.py)."""
+"""The long-lived engine: models, GPU scheduling and jobs (see engine.py)."""
 
 from mangatl.engine.engine import Engine, Models
 from mangatl.engine.gpu import Priority

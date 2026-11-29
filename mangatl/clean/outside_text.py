@@ -14,7 +14,6 @@ from mangatl.clean.glyph_mask import THRESHOLD as GLYPH_THRESHOLD
 from mangatl.clean.inpainting import make_inpainter
 from mangatl.clean.page_glyph_map import PageGlyphMap
 from mangatl.common.cancellation import raise_if_cancelled
-from mangatl.common.coordinator import expanded_mask_bbox, partition_non_overlapping_waves, paste_image_region
 from mangatl.common.exceptions import CancellationError
 from mangatl.common.log import log_message
 from mangatl.detect.outside_text import (
@@ -784,94 +783,6 @@ def _try_model_inpaint(
     return inpainted_image, None
 
 
-def _run_inpaint_waves(
-    image: Image.Image,
-    candidates: list[dict[str, Any]],
-    inpainter,
-    request_coordinator,
-    fill_candidate,
-    composite_candidate,
-    verbose: bool,
-) -> tuple[Image.Image, int, int]:
-    """Run queued per-region inpainting jobs in non-overlapping waves via the coordinator.
-
-    Each result goes through `composite_candidate(before, after, candidate)`; regions
-    whose job fails get `fill_candidate(image, candidate, color)` instead.
-    Returns the image and the number of regions done by the model and by CV2.
-    """
-    model_count = 0
-    cv2_count = 0
-    waves = partition_non_overlapping_waves(
-        candidates,
-        lambda candidate: candidate["context_bbox"],
-    )
-    log_message(
-        f"Scheduling OSB inpainting in {len(waves)} wave(s)",
-        verbose=verbose,
-    )
-
-    for wave in waves:
-        base_image = image
-
-        def make_job(candidate, base_img=base_image):
-            def job():
-                image_for_job = base_img.copy()
-                try:
-                    result_image = inpainter.inpaint_mask(
-                        image_for_job,
-                        candidate["mask"],
-                        seed=candidate["seed"],
-                        verbose=verbose,
-                        strict_mask_clipping=True,
-                        composite_clip_bbox=candidate["composite_clip_bbox"],
-                    )
-                    if result_image is image_for_job:
-                        raise RuntimeError("inpainter returned the original image (no inpaint)")
-                    return {
-                        "candidate": candidate,
-                        "image": result_image,
-                        "error": None,
-                    }
-                except CancellationError:
-                    raise
-                except Exception as e:
-                    return {
-                        "candidate": candidate,
-                        "image": None,
-                        "error": e,
-                    }
-
-            return job
-
-        results = request_coordinator.map_ordered([make_job(candidate) for candidate in wave])
-        for result in results:
-            candidate = result["candidate"]
-            if result["error"] is not None:
-                fallback_color_to_use = candidate["fallback_color"]
-                log_message(
-                    f"Inpainting failed for OSB region {candidate['index']}"
-                    f" (inpainting error: {result['error']}); "
-                    f"falling back to CV2 fill ({fallback_color_to_use})",
-                    always_print=True,
-                )
-                image = fill_candidate(image, candidate, fallback_color_to_use)
-                cv2_count += 1
-                continue
-
-            result_image = composite_candidate(base_image, result["image"], candidate)
-            context_bbox = candidate["context_bbox"]
-            if context_bbox is None:
-                image = result_image
-            else:
-                image = paste_image_region(
-                    image,
-                    result_image,
-                    context_bbox,
-                )
-            model_count += 1
-    return image, model_count, cv2_count
-
-
 def finish_outside_text_work(
     work: OutsideTextWork,
 ) -> tuple[Image.Image, list[dict[str, Any]]]:
@@ -904,8 +815,6 @@ def finish_outside_text_work(
             model_inpaints = 0
             cv2_inpaints = 0
             none_skips = 0
-            request_coordinator = config.request_coordinator
-            pending_inpaints = []
 
             def simple_fill(image, color, group, combined_mask, original_bbox_dict, bounds):
                 """Fill the group's (tilt-aware) text boxes, else its whole mask.
@@ -936,35 +845,6 @@ def finish_outside_text_work(
                         )
                     return image
                 return paint_mask(image, combined_mask if rect_mask is None else rect_mask, color)
-
-            def apply_candidate_simple_fill(image, candidate, color_to_use):
-                return simple_fill(
-                    image,
-                    color_to_use,
-                    candidate["group"],
-                    candidate["fill_mask"],
-                    candidate["original_bbox_dict"],
-                    candidate["original_bounds"],
-                )
-
-            def flush_pending_inpaints():
-                nonlocal current_image, model_inpaints, cv2_inpaints
-                if not pending_inpaints:
-                    return
-
-                candidates = list(pending_inpaints)
-                pending_inpaints.clear()
-                current_image, model_done, cv2_done = _run_inpaint_waves(
-                    current_image,
-                    candidates,
-                    inpainter,
-                    request_coordinator,
-                    apply_candidate_simple_fill,
-                    lambda before, after, candidate: after,
-                    verbose,
-                )
-                model_inpaints += model_done
-                cv2_inpaints += cv2_done
 
             for i, group in enumerate(mask_groups):
                 raise_if_cancelled()
@@ -998,7 +878,6 @@ def finish_outside_text_work(
                 )
 
                 if fill_color is not None:
-                    flush_pending_inpaints()
                     current_image = simple_fill(current_image, fill_color, *region_fill_args)
                     cv2_inpaints += 1
                     continue
@@ -1015,32 +894,8 @@ def finish_outside_text_work(
 
                 # LaMa erases every masked pixel, so give it only the letters
                 inpaint_mask = combined_mask
-                box_mask = _clip_mask_to_bbox(combined_mask, composite_clip_bbox)
                 if inpainting_method == "lama_manga" and inpainter is not None:
                     inpaint_mask = _glyph_inpaint_mask(work, combined_mask, composite_clip_bbox)
-
-                if request_coordinator is not None and inpainter is not None:
-                    fallback_color_to_use = fallback_fill_color if fallback_fill_color else (255, 255, 255)
-                    pending_inpaints.append(
-                        {
-                            "index": i + 1,
-                            "mask": inpaint_mask.copy(),
-                            "fill_mask": combined_mask.copy(),
-                            "box_mask": box_mask,
-                            "seed": region_seed,
-                            "composite_clip_bbox": composite_clip_bbox,
-                            "fallback_color": fallback_color_to_use,
-                            "group": group,
-                            "original_bbox_dict": original_bbox_dict,
-                            "original_bounds": region.original_bounds,
-                            "context_bbox": expanded_mask_bbox(inpaint_mask, current_image.size),
-                        }
-                    )
-                    log_message(
-                        f"Queued OSB region {i + 1} for intra-page inpaint scheduling",
-                        verbose=verbose,
-                    )
-                    continue
 
                 inpainted_image, inpaint_fail_reason = _try_model_inpaint(
                     inpainter,
@@ -1064,8 +919,6 @@ def finish_outside_text_work(
 
                 model_inpaints += 1
                 current_image = inpainted_image
-
-            flush_pending_inpaints()
 
             log_message("Outside text inpainting completed", verbose=verbose)
             parts = [

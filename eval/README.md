@@ -1,42 +1,47 @@
-# Evaluation pages
+# Evaluation
 
 `in/` holds 10 pages from the [OpenMantra dataset](https://github.com/mantra-inc/open-mantra-dataset)
 (Hinami et al., "Towards Fully Automated Manga Translation", AAAI 2021), with `annotation.json`
 containing the professional English/Chinese reference translations.
-OpenMantra is licensed **CC BY-NC 4.0** — non-commercial use only, keep this attribution.
-
-Re-run the benchmark:
-
-```bash
-for s in tojime_no_siora balloon_dream tencho_isoro; do
-  uv run python translate.py --input eval/in/$s --output eval/out_26b/$s
-done
-```
+OpenMantra is licensed **CC BY-NC 4.0**: non-commercial use only, keep this attribution.
 
 ## Regression harness
 
-Every refactor is checked with `eval/harness.py`: it runs the eval sets and shows exactly what changed
-against a saved baseline.
+Every change to detection, cleaning, OCR or typesetting is checked with `eval/harness.py`: it drafts
+the eval pages through the studio, letters them with fixed translations and shows exactly what
+changed against a saved run.
 
 ```bash
-uv run python eval/harness.py baseline          # live LLM, ~45 pages; ends with a self-check replay
-uv run python eval/harness.py check             # after a change: replay, no LLM server needed
-uv run python eval/harness.py check --live      # same, but cache misses are asked to the LLM
-uv run python eval/harness.py compare A B       # report on two existing runs
-uv run python eval/rebuild_check.py eval/runs/NAME   # every page rebuilt from its project.mtl == its PNG
+uv run python eval/harness.py check --against ref --name x --force --only om10   # quick (~2 min)
+uv run python eval/harness.py check --against ref --name x --force               # every set
+uv run python eval/harness.py run --name ref --force        # a new reference, when a change is meant
+uv run python eval/harness.py compare A B                   # report on two existing runs
+uv run python eval/rebuild_check.py eval/runs/x             # every page rebuilt from its project == its PNG
 ```
 
-- Sets: `om10` (the pages in `in/`, always available), `ch6` and `djn` (local only, skipped when missing).
-  Each chapter is its own `translate.py` run with default settings plus
-  `--set translation.temperature=0 --format png --llm-fresh` (and `--llm-cache`, `--dump-text`, `--llm-replay`).
-- A baseline keeps the output pages, a per-page text dump (box, OCR, translation of every region) and every
-  LLM answer. `check` replays those answers: changes to detection, OCR, cleaning or typesetting show up as
-  image and text differences; a change to what the translator is asked (prompt, OCR text, context) shows up
-  as a **cache miss**, and that page's translation fails instead of calling an LLM. The first miss of a
-  chapter is the cause; later ones usually follow from it (context and glossary carry it forward).
-- The report (`eval/runs/<run>/report.md`) lists only what changed: per page, the changed-pixel share with a
-  side-by-side image (baseline | run | changes in red), which regions the changes fall in, and OCR/translation
-  differences per region. Exit code 0 means no differences.
-- `meta.json` in each run records the git commit, whether the tree was dirty, the exact command per chapter
-  and the model files with their sizes.
-- Runs live in `eval/runs/` (git-ignored). Take a new baseline whenever a change is intended.
+- Sets: `om10` (the pages in `in/`), `strip` (om10 pages stacked into one long strip, built on
+  demand into `runs/_inputs/`; drafting cuts it into sections), `ch6` and `djn` (local only, skipped
+  when missing).
+- A run drafts each page as the studio does, then sets every region's translation (and style) from
+  `fixtures/<unit>.json` through the studio's `set_translations`, so pages render the way an
+  agent's edit renders them. Fixture regions are matched to drafted regions by id and box; one that
+  no longer matches is reported, so a detection change shows up as such.
+- Each unit keeps `out/` (rendered pages), `cleaned/` (text removed, nothing drawn), `text/<page>.json`
+  (every region: id, kind, box, OCR, translation, outcome, font size) and the studio project. The
+  report (`runs/<run>/report.md`) lists only what changed: per page, the changed-pixel share of the
+  rendered and the cleaned page with side-by-side images (reference | run | changes in red), which
+  regions the changes fall in, and region differences (boxes, OCR, translation, outcome).
+  Exit code 0 means no differences.
+- `check` reruns with the reference's `--set` overrides and fixtures. Variants are runs with
+  overrides, each checked against its own reference, e.g.
+  `run --name ref-redraw --sets ch6,djn --set typesetting.sfx=redraw`,
+  `run --name ref-keep --sets djn --set ocr.keep_other_language=true --fixtures eval/fixtures/keep`
+  (keeping the other-language block changes the translations, so this variant has its own fixtures),
+  `run --name ref-budget --sets om10,ch6 --set runtime.vram_budget_mb=1200`.
+- The studio's lettering defaults (presets, em dash, synthetic styles) are off in harness runs, so
+  the fixtures decide all styling.
+- `fixtures --from RUN` writes the fixtures from a run's projects (one region per line). The
+  fixtures of `om10` and `strip` are in git; those of the local-only sets (`ch6`, `djn`, and
+  `keep/djn`) are not.
+- `meta.json` in each run records the git commit, whether the tree was dirty, the overrides, the
+  fixtures and the model files with their sizes. Runs live in `runs/` (git-ignored).

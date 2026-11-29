@@ -1,0 +1,47 @@
+{
+ "from": "e11def",
+ "pages": {
+  "003.jpg": [
+   {"id": "r6", "bbox": [665, 27, 778, 201], "text": "Ten years later—Summer"},
+   {"id": "r8", "bbox": [204, 19, 283, 162], "text": "Jin Aikawa"},
+   {"id": "r7", "bbox": [72, 17, 216, 246], "text": "You have the academic ability to aim for a top-tier university."},
+   {"id": "r1", "bbox": [661, 279, 830, 488], "text": "So why are you aiming for a recommendation to a third-rate school?"},
+   {"id": "r2", "bbox": [77, 278, 246, 479], "text": "You really have no ambition."},
+   {"id": "r3", "bbox": [697, 551, 819, 753], "text": "Ambition...? How trivial."},
+   {"id": "r12", "bbox": [413, 577, 557, 786], "text": "If there is an easy and safe path, one should take it."},
+   {"id": "r11", "bbox": [398, 775, 512, 972], "text": "Am I wrong?"},
+   {"id": "r4", "bbox": [315, 543, 393, 669], "text": "That's fine, Aikawa..."},
+   {"id": "r10", "bbox": [97, 538, 237, 686], "text": "With a student who isn't 'cute' like you,"},
+   {"id": "r9", "bbox": [73, 659, 181, 825], "text": "It's much easier to ask favors of."},
+   {"id": "r5", "bbox": [104, 985, 152, 1059], "text": "?"}
+  ],
+  "004.jpg": [
+   {"id": "r4", "bbox": [583, 184, 727, 441], "text": "During summer vacation,"},
+   {"id": "r1", "bbox": [45, 170, 188, 423], "text": "You'll be helping out the Astronomy Club."},
+   {"id": "r7", "bbox": [664, 508, 752, 646], "text": "!?"},
+   {"id": "r5", "bbox": [455, 508, 523, 640], "text": "Wait—"},
+   {"id": "r9", "bbox": [77, 509, 200, 657], "text": "Why do I have to help a club I'm not even in?!"},
+   {"id": "r8", "bbox": [77, 643, 165, 771], "text": "Just listen."},
+   {"id": "r11", "bbox": [636, 808, 758, 973], "text": "I know you like to play it safe and double-check everything,"},
+   {"id": "r10", "bbox": [590, 934, 712, 1096], "text": "But nothing worth having comes without taking a risk."},
+   {"id": "r3", "bbox": [402, 826, 500, 1017], "text": "That's what I want to teach you."},
+   {"id": "r2", "bbox": [268, 813, 387, 982], "text": "So, while I'm away at the hot springs, I'm leaving the club in your hands."},
+   {"id": "r6", "bbox": [18, 822, 148, 1069], "text": "You just want to go on a trip!!"}
+  ],
+  "005.jpg": [
+   {"id": "r4", "bbox": [498, 7, 572, 141], "text": "Dammit..."},
+   {"id": "r1", "bbox": [659, 197, 753, 350], "text": "Why am I doing this...?"},
+   {"id": "r9", "bbox": [315, 0, 450, 162], "text": "If you don't help out, you're not getting that recommendation."},
+   {"id": "r11", "bbox": [310, 173, 422, 407], "text": "**TAP TAP**"},
+   {"id": "r6", "bbox": [77, 170, 240, 412], "text": "That power-tripping teacher is practically blackmailing me!!"},
+   {"id": "r2", "bbox": [674, 454, 752, 572], "text": "...Astronomy Club"},
+   {"id": "r12", "bbox": [603, 494, 676, 557], "text": "Astronomy Club"},
+   {"id": "r5", "bbox": [528, 524, 590, 650], "text": "Is this it?"},
+   {"id": "r3", "bbox": [677, 699, 752, 855], "text": "Excuse me!"},
+   {"id": "r7", "bbox": [528, 823, 578, 902], "text": "Huh?"},
+   {"id": "r10", "bbox": [658, 872, 756, 1053], "text": "**CREAK**"},
+   {"id": "r13", "bbox": [291, 458, 504, 1089], "text": "**DASH**"},
+   {"id": "r8", "bbox": [76, 454, 286, 816], "text": "**WAAAAAAAGH!!**"}
+  ]
+ }
+}
