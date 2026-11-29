@@ -70,14 +70,18 @@ def test_an_agent_translates_a_page_over_mcp(tmp_path):
             # the translator's pass: the script for the page, then what still needs work
             _, text = await call("get_script", project=pid, pages=[PAGE])
             assert "(panel" in text and " ~" in text
-            _, text = await call(
-                "set_script", project=pid, pages={PAGE: {"translations": translations}}, worker="translator"
-            )
+            first, second = list(translations)[:2]
+            script = {"translations": translations, "links": [[first, second]]}
+            _, text = await call("set_script", project=pid, pages={PAGE: script}, worker="translator")
             done = json.loads(text)[PAGE]
-            assert (
-                done["translated"] == f"{len(translations)}/{len(translations)}"
-                and "untranslated" not in done
-            )
+            assert done["translated"] == f"{len(translations)}/{len(translations)}"
+            assert "untranslated" not in done and done["links"] == [[first, second]]
+            wrong = {PAGE: {"regions": {first: {"link": second}}}}
+            result, text = await call("set_script", project=pid, pages=wrong, worker="translator")
+            assert result.is_error and "links" in text  # sentences are linked with links, not a partner id
+            unlink = {PAGE: {"links": [[first], [second]]}}
+            _, text = await call("set_script", project=pid, pages=unlink, worker="translator")
+            assert json.loads(text)[PAGE]["links"] == []
 
             _, text = await call("start_pages", project=pid, pages=[PAGE], worker="page-002")
             start = json.loads(text)

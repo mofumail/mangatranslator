@@ -354,8 +354,8 @@ def build(studio: Studio) -> MCPServer:
           source: the Japanese as actually written, when the OCR misread it
           dismissed: why it isn't text to translate (a false detection: speed lines, art); drawn
             as the original art. "" restores it.
-          link: a name shared by the bubbles of one sentence split across bubbles ("" unlinks);
-            translate linked bubbles as one unit
+          link: a name shared by the bubbles of one sentence split across bubbles: the same
+            name (e.g. "s1") on each of them ("" unlinks); translate linked bubbles as one unit
         Re-renders the page and returns those regions."""
 
         def run(p: StudioProject) -> dict:
@@ -443,10 +443,12 @@ def build(studio: Studio) -> MCPServer:
     @tool
     def set_script(project: str, pages: dict[str, dict[str, Any]], worker: str) -> str:
         """The translator's pass over several pages: {page: {"order": [every region id, in reading
-        order], "regions": {region_id: fields as annotate_regions}, "translations": {region_id:
-        text}, "speakers": {region_id: name}}}, all optional. Each page is rendered once; returns
-        per page only what still needs work: untranslated regions, and lines that don't fit or
-        come out small."""
+        order], "regions": {region_id: {"source" | "dismissed" | "speaker": ...}}, "links":
+        [[region ids of one sentence split across bubbles, in reading order], ...] (a group of one
+        unlinks), "translations": {region_id: text}, "speakers": {region_id: name}}}, all
+        optional. Each page is rendered once; returns per page only what still needs work
+        (untranslated regions, lines that don't fit or come out small) and, when you set links,
+        the page's linked groups."""
 
         def run(p: StudioProject) -> dict:
             out = p.set_script(pages, worker)

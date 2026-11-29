@@ -44,7 +44,8 @@ SMALL_TEXT = 0.75  # font size under this share of the region's size cap reads a
 UNDERFILLED = 0.2  # text at its size cap covering less of the bubble than this: a hint to go bigger
 MAX_PREVIEWS = 4
 REGION_FIELDS = {"speaker", "source", "dismissed", "link"}  # what annotate / set_script regions set
-SCRIPT_FIELDS = {"order", "regions", "translations", "speakers", "styles"}
+SCRIPT_FIELDS = {"order", "regions", "links", "translations", "speakers", "styles"}
+SCRIPT_REGION_FIELDS = REGION_FIELDS - {"link"}  # set_script links sentences with `links`
 # About how many characters a bubble holds at its size cap: k * width * height / cap^2 (run 3:
 # text that fitted at its cap had a median of 0.43; bubble shape matters as much as length)
 FITS_PER_AREA = 0.45
@@ -561,12 +562,14 @@ class StudioProject:
         translations: dict[str, str] | None = None,
         styles: dict | None = None,
         speakers: dict[str, str] | None = None,
+        links: list[list[str]] | None = None,
     ) -> dict:
         """Every change to a page's text in one render: the reading order (every translatable
         region, once), region fields (speaker; source: the corrected Japanese; dismissed: why it
         isn't text, "" restores it; link: a name shared by the bubbles of one sentence, "" unlinks),
-        translations, styles (merged into each region's) and speakers. Everything is checked
-        before anything changes."""
+        links (the bubbles of each sentence split across bubbles, in reading order; a group of one
+        unlinks it), translations, styles (merged into each region's) and speakers. Everything is
+        checked before anything changes."""
         regions, translations, styles, speakers = (
             regions or {},
             translations or {},
@@ -583,7 +586,8 @@ class StudioProject:
                 raise StudioError(
                     f"{page_id}: give every region once; missing {sorted(missing)}, unknown {sorted(extra)}"
                 )
-            unknown = [r for r in [*regions, *translations, *styles, *speakers] if r not in ids]
+            linked = [r for group in links or [] for r in group]
+            unknown = [r for r in [*regions, *translations, *styles, *speakers, *linked] if r not in ids]
             if unknown:
                 raise StudioError(f"no translatable region {unknown} on {page_id}; its regions: {ids}")
             for rid, fields in regions.items():
@@ -619,13 +623,16 @@ class StudioProject:
                     ran.add("ocr")
             for rid, name in speakers.items():
                 _set_field(w.ordered[ids.index(rid)], "speaker", name)
+            for group in links or []:
+                for rid in group:
+                    _set_field(w.ordered[ids.index(rid)], "link", "+".join(group) if len(group) > 1 else None)
             for rid, text in translations.items():
                 w.translations[ids.index(rid)] = text.strip()
             if translations:
                 ran.add("translate")
             for rid, st in new_styles.items():
                 _set_style(w.ordered[ids.index(rid)], st)
-            changed = list(dict.fromkeys([*regions, *speakers, *translations, *new_styles]))
+            changed = list(dict.fromkeys([*regions, *linked, *speakers, *translations, *new_styles]))
             kinds = [
                 k
                 for k, v in (
@@ -662,9 +669,10 @@ class StudioProject:
         return self.edit(page_id, worker, translations=translations, styles=styles, speakers=speakers)
 
     def set_script(self, pages: dict[str, dict], worker: str) -> dict:
-        """The translator's pass over several pages: per page any of order, regions, translations,
-        speakers (as edit), one render each. Returns per page only what still needs work: the
-        regions untranslated and those whose text doesn't fit or comes out small."""
+        """The translator's pass over several pages: per page any of order, regions (speaker,
+        source, dismissed), links, translations, speakers (as edit), one render each. Returns per
+        page only what still needs work: the regions untranslated and those whose text doesn't fit
+        or comes out small; and the page's sentence links when they were set."""
         for page_id, change in pages.items():
             self._drafted(page_id)
             extra = set(change) - SCRIPT_FIELDS
@@ -672,6 +680,17 @@ class StudioProject:
                 raise StudioError(
                     f"{page_id}: unknown fields {sorted(extra)}; allowed: {sorted(SCRIPT_FIELDS)}"
                 )
+            for rid, fields in (change.get("regions") or {}).items():
+                bad = set(fields) - SCRIPT_REGION_FIELDS
+                if bad:
+                    raise StudioError(
+                        f"{page_id} {rid}: unknown fields {sorted(bad)}; allowed: {sorted(SCRIPT_REGION_FIELDS)}"
+                        + (
+                            "; link sentences with the page's links: [[ids in reading order]]"
+                            if "link" in bad
+                            else ""
+                        )
+                    )
         out = {}
         for page_id, change in pages.items():
             self.edit(page_id, worker, **change)
@@ -683,6 +702,13 @@ class StudioProject:
                 entry["untranslated"] = untranslated
             if problems:
                 entry["problems"] = problems
+            if "links" in change:
+                groups: dict[str, list[str]] = {}
+                for r in info["regions"]:
+                    if r.get("linked_with"):
+                        key = "+".join(sorted([r["id"], *r["linked_with"]]))
+                        groups.setdefault(key, [r["id"], *r["linked_with"]])
+                entry["links"] = list(groups.values())
             out[page_id] = entry
         return out
 

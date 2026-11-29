@@ -55,11 +55,14 @@ You read the whole chapter and write its script, as a scanlation translator does
    call: `view_pages(project, per_image=3)` (three pages per image at reading size, regions
    labelled by id). Read it the way a reader does: who says each line (tails, faces), what happens
    in each panel, the mood, the visual gags. `view_regions` for lettering the OCR got wrong.
-2. Fix the structure before you translate, with `set_script` (`order`, `regions`):
+2. Fix the structure before you translate, with `set_script` (`order`, `regions`, `links`):
    - the reading order: panels right to left and top to bottom, the bubbles within a panel the
      same way; the script's order is the order the reader meets the lines;
-   - misread OCR (`source`), sentences split over bubbles (`link`), detections that aren't text
-     (`dismissed`, with why), and every bubble's `speaker`.
+   - sentences split over bubbles: `links`, each group the bubbles of one sentence in reading
+     order (`[["r2", "r7"]]`); the result shows the page's groups, and the script marks a linked
+     bubble with `(+r7)`;
+   - misread OCR (`source`), detections that aren't text (`dismissed`, with why), and every
+     bubble's `speaker`.
 3. Set down what others need: `set_glossary` (names romanized and consistent, terms with their
    English); `update_notes` for the letterers: the lettering conventions of this chapter (which
    kinds of lines are shouts, whispers, thoughts, captions; the sound-effect policy), and with
@@ -112,6 +115,11 @@ linked bubble is half a sentence). Never reword for taste. List every change in 
   characters at full size; more comes out smaller). A crowded bubble reads badly even when it fits;
   shorter English with the same meaning beats crammed English.
 - **Voice.** Each character keeps the voice the notes give them; names and terms as the glossary.
+- **Honorifics.** Drop -san, -kun, -chan and -sama unless they carry meaning ("Leaf-san" is
+  "Leaf"); keep nicknames, and senpai or sensei where the relationship needs them. Set the policy
+  once for the chapter and keep to it.
+- **Sound effects and signs.** Sound effects as short English onomatopoeia ("THOOM", "tremble",
+  "grin"), small effects lettered small; signs, labels and captions as plain English.
 - **Line breaks.** `\n` forces a break. Round bubbles read best with short first and last lines and
   longer middle ones (a diamond shape); break at phrase boundaries, never inside a name.
 - **Emphasis.** `*italic*` for a quoted or foreign word, `**bold**` for a stressed word; for a whole
