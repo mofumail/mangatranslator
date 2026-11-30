@@ -2,6 +2,8 @@
 name = "mangatl-studio"
 version = "0.1.0"
 description = "Agent-based manga translation: a local studio (detection, OCR, cleaning, typesetting) that agents drive over MCP"
+license = "AGPL-3.0-only"
+license-files = ["LICENSE", "mangatl/LICENSE-MangaTranslator", "mangatl/NOTICE"]
 requires-python = ">=3.13,<3.14"
 dependencies = [
     # pipeline (mangatl/, from MangaTranslator's requirements.txt; gradio UI not vendored)

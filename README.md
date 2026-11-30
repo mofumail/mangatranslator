@@ -235,6 +235,13 @@ eval/                 benchmark pages (OpenMantra), the regression harness and i
 tests/
 ```
 
+## License
+
+GNU Affero General Public License v3.0 (`LICENSE`): if you change this project and distribute it,
+or let others use it over a network, you must publish your changes under the same licence. Code
+derived from MangaTranslator keeps its Apache-2.0 licence (`mangatl/LICENSE-MangaTranslator`,
+`mangatl/NOTICE`).
+
 ## Credits
 
 The image pipeline in `mangatl/` is derived from
