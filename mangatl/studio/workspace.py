@@ -45,6 +45,7 @@ ACTIVITY_KEPT = 5000  # in memory, for the UI (all of it stays in activity.jsonl
 SMALL_TEXT = 0.75
 UNDERFILLED = 0.2  # text at its size cap covering less of the bubble than this: a hint to go bigger
 MAX_PREVIEWS = 4
+PAGE_EDITS = {"set_translations", "fix_regions", "annotate_regions"}  # tools that change a page's look
 TAKEN_OVER = 0.6  # a text-on-art region this much inside an added box is replaced by it
 REGION_FIELDS = {"speaker", "source", "dismissed", "link"}  # what annotate / set_script regions set
 SCRIPT_FIELDS = {"order", "regions", "links", "translations", "speakers", "styles"}
@@ -333,14 +334,31 @@ class StudioProject:
         return out
 
     def release_all(self, reports: dict[str, str], worker: str) -> None:
-        """Release a letterer's pages, each with its report (all checked first)."""
+        """Release a letterer's pages, each with its report (all checked first). A page the worker
+        hasn't looked at since its last change is refused (run 6: a letterer skipped a page)."""
         for page_id in reports:
             self.page(page_id)
             holder = self.claimed_by(page_id)
             if holder and holder != worker:
                 raise StudioError(f"page {page_id} is claimed by {holder}, not {worker}")
+        if unseen := [page_id for page_id in reports if not self._checked(page_id, worker)]:
+            raise StudioError(
+                f'look at {", ".join(unseen)} first: view_page(page, layer="review", worker="{worker}") '
+                "after your last change"
+            )
         for page_id, report in reports.items():
             self.release(page_id, worker, report)
+
+    def _checked(self, page_id: str, worker: str) -> bool:
+        """Whether the worker's last look at the page (view_page) came after its last change."""
+        with self.lock:
+            for e in reversed(self.activity):
+                if e["worker"] == worker and e["page"] == page_id and e["ok"]:
+                    if e["tool"] == "view_page":
+                        return True
+                    if e["tool"] in PAGE_EDITS:
+                        return False
+        return False
 
     def release(self, page_id: str, worker: str, report: str) -> None:
         self.claim(page_id, worker)  # only the holder releases
@@ -1089,7 +1107,7 @@ class StudioProject:
                 region["fits"] = round(FITS_PER_AREA * (x2 - x1) * (y2 - y1) / cap**2)
             if own:
                 region["style"] = own
-            problem = None if item.get("dismissed") else _problem(region)
+            problem = None if item.get("dismissed") else _problem(region, bool(o.get("rewrapped")))
             if problem:
                 region["problem"] = problem
                 problems.append(f"{rid}: {problem}")
@@ -1167,12 +1185,16 @@ class StudioProject:
 
     # ------------------------------------------------------------------ the chapter as text
     def script(
-        self, pages: list[str] | None = None, speaker: str | None = None, budgets: bool = False
+        self,
+        pages: list[str] | None = None,
+        speaker: str | None = None,
+        budgets: bool = False,
+        source: bool = True,
     ) -> str:
         """The chapter as a script: per page, each region in reading order on one line:
         number, id, [speaker], source → translation, and what's wrong with it; a line where a
         new panel starts. budgets: each bubble's `~N` (about how many characters fit at full
-        size)."""
+        size). source=False: the English alone, as an editor reads it."""
         lines = []
         for page_id in pages or self.pages:
             if self.page(page_id).get("draft") != "drafted":
@@ -1204,8 +1226,9 @@ class StudioProject:
                 fits = f" ~{r['fits']}" if budgets and r.get("fits") else ""
                 tail = f"   !! {r['problem']}" if r.get("problem") else ""
                 alt = f" (or {r['ocr_alt']}?)" if r.get("ocr_alt") else ""
+                said = f"{r['ocr']}{alt} → " if source else ""
                 lines.append(
-                    f"{r['order']}. {r['id']}{kind}{fits}{link} {who}{r['ocr']}{alt} → {r['translation'] or '—'}{tail}"
+                    f"{r['order']}. {r['id']}{kind}{fits}{link} {who}{said}{r['translation'] or '—'}{tail}"
                 )
         return "\n".join(lines)
 
@@ -1577,14 +1600,20 @@ def agent_page(info: dict, full: bool = False, drop: tuple[str, ...] = ()) -> di
     return out
 
 
-def _problem(region: dict) -> str | None:
+def _problem(region: dict, rewrapped: bool = False) -> str | None:
+    """What needs work. A bubble keeps the line breaks written in its text, so its small text
+    is fixed by fewer breaks or more room before fewer words (words cut to fit made run 6 stiff)."""
     if not region["translation"]:
         return "not translated"
     if region["outcome"] in PROBLEMS:
         return PROBLEMS[region["outcome"]]
+    if rewrapped:
+        return "line breaks re-wrapped: a line is too wide for the bubble even at the minimum size; rebreak"
     size, cap = region.get("font_size"), region.get("max_font")
     if region.get("kind") == "bubble" and size and cap and size < SMALL_TEXT * cap:
-        return f"small text: {size:.0f}px of {cap:.0f}px; shorten or rebreak"
+        fix = "rebreak or remove the line breaks (kept as written)" if "\n" in region["translation"] else ""
+        fix = ", ".join(f for f in (fix, "give it room (padding, box)") if f)
+        return f"small text: {size:.0f}px of {cap:.0f}px; {fix}, or say it tighter"
     return None
 
 

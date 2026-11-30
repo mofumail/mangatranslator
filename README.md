@@ -62,6 +62,8 @@ al., AAAI 2021; CC BY-NC 4.0): *Tojime no Siora*, `eval/in/tojime_no_siora/`.
                                       bubble's length budget) and the art
    set_glossary, update_notes
    set_script              ──►        render; the lines that don't fit
+ editor (the English alone)
+   get_script, set_script             the script without the Japanese
  letterer (a batch of pages)
    start_pages             ◄──        notes, regions with their translations
    set_translations        ──►        re-render; per region: fit / too small /
@@ -85,14 +87,17 @@ works like a scanlation team:
 1. The **coordinator** drafts the chapter and sets up the lettering's style sheet.
 2. One **translator** reads the whole chapter (the script and the art), fixes the reading order and
    the OCR, writes the glossary and the notes for letterers, and translates every line in one
-   voice, within each bubble's length budget, rewording what doesn't fit.
-3. **Letterers**, one per scene or 6-8 pages, letter the script: presets, sizes, line breaks,
-   placement. They change wording only to make a line fit, and report every change.
-4. The coordinator reviews the pages (the script for flow, the rendered page where something is
+   voice, using each bubble's length budget as room, rewording what doesn't fit.
+3. An **editor** reads the English alone, start to finish, and rewrites the lines that read stiff
+   or translated (text only, so it costs little).
+4. **Letterers**, one per scene or 6-8 pages, letter the script: presets, sizes, line breaks (a
+   bubble keeps them as written), placement. They change wording only to make a line fit, report
+   every change, and release a page only after looking at it since their last change.
+5. The coordinator reviews the pages (the script for flow, the rendered page where something is
    flagged), runs a consistency pass and exports.
 
-[`docs/agents/`](docs/agents) has Claude Code agent definitions for the translator and the
-letterers, limited to the studio tools each needs: a subagent then starts without Claude Code's
+[`docs/agents/`](docs/agents) has Claude Code agent definitions for the translator, the editor and
+the letterers, limited to the studio tools each needs: a subagent then starts without Claude Code's
 general-purpose tools, which in run 3 were most of each worker's tokens. Link them into your
 user-level agents so every Claude Code session has them, and edits here reach them:
 `mkdir -p ~/.claude/agents && ln -sf "$PWD"/docs/agents/*.md ~/.claude/agents/`. [`eval/usage.py`](eval/usage.py) reports what a run cost
@@ -102,8 +107,8 @@ from Claude Code's transcripts.
 
 | Area | Tools |
 |---|---|
-| Project | `get_playbook` (coordinator, translator or letterer), `open_project`, `list_projects`, `draft`, `project_status` |
-| Reading | `get_script` (by panel, with length budgets; or one speaker), `view_pages` (3 or 12 pages per image), `view_page` (a layer, or original beside rendered for review), `view_regions` (several close up in one image), `get_page`, `region_history` |
+| Project | `get_playbook` (coordinator, translator, editor or letterer), `open_project`, `list_projects`, `draft`, `project_status` |
+| Reading | `get_script` (by panel, with length budgets; one speaker; or the English alone), `view_pages` (3 or 12 pages per image), `view_page` (a layer, or original beside rendered for review), `view_regions` (several close up in one image), `get_page`, `region_history` |
 | Translating | `set_script` (several pages: order, corrected source, speakers, links, dismissals, translations), `set_translations` (with speakers and styles), `annotate_regions`, `set_order` |
 | Regions | `fix_regions` (text on the art: add what the detector missed, split, merge; clean up leftover lettering) |
 | Lettering | `start_pages` (claim a batch), `preview_region` (up to four variants side by side, nothing saved), `get_style_sheet`, `set_style_sheet`, `list_fonts` |

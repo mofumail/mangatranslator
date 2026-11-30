@@ -41,7 +41,14 @@ PLAYBOOK = (Path(__file__).parent / "playbook.md").read_text()
 # Each role reads its own steps and the guidelines it uses
 ROLE_SECTIONS = {
     "coordinator": None,  # all of it
-    "translator": ("Translator", "Writing for the bubble", "Reading the outcomes", "Limits of this version"),
+    "translator": (
+        "Translator",
+        "Natural English",
+        "Writing for the bubble",
+        "Reading the outcomes",
+        "Limits of this version",
+    ),
+    "editor": ("Editor", "Natural English", "Writing for the bubble"),
     "letterer": (
         "Letterer",
         "Writing for the bubble",
@@ -65,9 +72,9 @@ def playbook(role: str) -> str:
 INSTRUCTIONS = """\
 Manga translation studio: it detects the text on manga pages, removes it from the art and reads the \
 Japanese; agents write the English and letter it, as a scanlation team: a coordinator, one \
-translator for the whole chapter, letterers for batches of pages. Call get_playbook first with your \
-role ("coordinator", "translator" or "letterer") and follow it. Tools that change a page need \
-`worker`: a name for whoever calls."""
+translator for the whole chapter, an editor for its English, letterers for batches of pages. Call \
+get_playbook first with your role ("coordinator", "translator", "editor" or "letterer") and follow \
+it. Tools that change a page need `worker`: a name for whoever calls."""
 
 
 def _lean_schema(schema: Any) -> Any:
@@ -117,7 +124,7 @@ def build(studio: Studio) -> MCPServer:
     @read
     def get_playbook(role: str = "coordinator") -> str:
         """The workflow and the guidelines. Read it first. role: "coordinator" (all of it),
-        "translator" or "letterer" (that role's steps and the guidelines it uses)."""
+        "translator", "editor" or "letterer" (that role's steps and the guidelines it uses)."""
         if role not in ROLE_SECTIONS:
             raise ToolError(f"role is one of {sorted(ROLE_SECTIONS)}")
         return playbook(role)
@@ -201,7 +208,8 @@ def build(studio: Studio) -> MCPServer:
         on the original, the ones that need a look on the rendered side: red problem, orange hint,
         blue untranslated; overlay_regions and max_side don't apply). overlay_regions: each region's box, reading order and id,
         coloured by outcome (green fit, orange too small, red doesn't fit, blue untranslated,
-        purple original kept), and a ruler in page pixels."""
+        purple original kept), and a ruler in page pixels. A letterer passes its `worker`: its look
+        since its last change is what lets release_pages release the page."""
 
         def run(p: StudioProject) -> list:
             if layer == "review":
@@ -409,12 +417,23 @@ def build(studio: Studio) -> MCPServer:
 
     @read
     def get_script(
-        project: str, pages: list[str] | None = None, speaker: str | None = None, worker: str = ""
+        project: str,
+        pages: list[str] | None = None,
+        speaker: str | None = None,
+        source: bool = True,
+        worker: str = "",
     ) -> str:
         """The chapter (or some pages) as a script: per page, each region in reading order, grouped
         by panel, with its speaker, source and translation, `~N` (about how many characters fit in
-        a bubble at full size) and its problem if any. `speaker`: only that character's lines."""
-        return call("get_script", project, worker, None, lambda p: p.script(pages, speaker, budgets=True))
+        a bubble at full size) and its problem if any. `speaker`: only that character's lines.
+        source=False: the English alone."""
+        return call(
+            "get_script",
+            project,
+            worker,
+            None,
+            lambda p: p.script(pages, speaker, budgets=True, source=source),
+        )
 
     @read
     def get_notes(project: str, worker: str = "") -> str:

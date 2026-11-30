@@ -5,6 +5,7 @@ art and reads the Japanese (OCR); the agents write the English and letter it. Wo
 scanlation team:
 - the **coordinator** runs the chapter and does quality control;
 - one **translator** reads the whole chapter and writes its script: every line, in one voice;
+- an **editor** reads the English alone and makes it read as if written in English;
 - **letterers** (subagents) letter batches of pages from that script.
 
 Every turn re-reads everything before it (each call, each result, each image), so an agent's cost
@@ -32,11 +33,17 @@ the pages; you read their results.
    translator after another: give each its pages; it continues from the glossary, the notes and
    the previous section's last pages. One agent reading 140 pages re-reads all of them on every
    turn.
-5. The letterers: one subagent per scene or 6-8 consecutive pages, several at a time (the
+5. The editor: after the translator (for a long book, after each section's translator, while the
+   next one works), one subagent with the project id and the pages (the `manga-editor` agent if
+   this setup has one; it reads text only), with the instruction to call
+   `get_playbook(role="editor")` first and follow it. It reads the English on its own and rewrites
+   the lines that read stiff. Wait for its report and check the lines it says it changed in
+   meaning.
+6. The letterers: one subagent per scene or 6-8 consecutive pages, several at a time (the
    `manga-letterer` agent if this setup has one; lettering from a finished script suits a cheaper
    model). Give each: the project id, its pages, a worker name (e.g. `pages-013-016`), and the
    instruction to call `get_playbook(role="letterer")` first and follow it.
-6. Quality control, a letterer's batch at a time as letterers return:
+7. Quality control, a letterer's batch at a time as letterers return:
    - `get_script(project, pages)`: the English in reading order, with each region's problem; read
      it for flow, voice and sense, and read the letterer's report (in `project_status` and
      `get_page`) for wording it changed.
@@ -50,7 +57,7 @@ the pages; you read their results.
      `manga-translator` agent with the pages and what is missing, never a general-purpose agent.
      At most two rounds per page. A worker that ended without releasing still holds its claims:
      once it has returned, `start_pages(..., take_over=true)`.
-7. Last, the consistency pass: `check_consistency` (glossary misses, name variants, honorifics,
+8. Last, the consistency pass: `check_consistency` (glossary misses, name variants, honorifics,
    bubbles without a speaker, open problems) and `get_script(speaker=...)` for each main character's
    voice. Fix, approve the remaining pages, `export_project(cbz=true)`, and report to the user: pages
    done, what's unresolved, where the output is.
@@ -88,11 +95,35 @@ You read the whole chapter and write its script, as a scanlation translator does
    book from an earlier section adds to what is there: `update_notes(mode="append")`, and
    `set_glossary` with only new terms.
 4. Translate the chapter in reading order with `set_script`, several pages per call (4-6),
-   following Writing for the bubble. Each call renders the pages and returns only the lines that
-   don't fit or come out small: reword those yourself (you know what matters in a line) in one more
-   call. A line within its `~N` usually fits.
+   following Natural English and Writing for the bubble, with no line breaks in bubbles (the
+   letterers break those lines). Each call renders the pages and returns only the lines that don't fit or come out
+   small. A line that doesn't fit, or is well over its `~N`: say it tighter in one more call,
+   still the way the character talks (cut what repeats, not the tone or the connectives). Small
+   text in a line near its `~N` is the letterers' to solve (room, size): leave it.
 5. End with a short report (your final message): done, lines you were unsure of, anything the
    coordinator should check.
+
+## Editor
+
+You edit the chapter's English as a scanlation editor does. The translation is done and checked
+against the Japanese; your job is that it reads as if it had been written in English. Read it the
+way the reader will: the English alone, start to finish.
+1. `get_notes` (the characters' voices, the glossary), then `get_script(project, pages,
+   source=false)`: the English in reading order, grouped by panel, each bubble with its speaker and
+   `~N`. Read it through in one go. Does each line sound like that character talking? Does it
+   answer the line before and lead into the next? Does the scene flow?
+2. Note the lines that read stiff: word for word, telegraphic, flat, too formal for the speaker,
+   well short of their `~N` with something left out (the tone, a connective, half a thought), two
+   lines that say the same. Check the Japanese only for those: one `get_script(project, pages=[the
+   pages they are on])`.
+3. Rewrite them with `set_script(pages={page: {"translations": {...}}})`, all your changes in one
+   or two calls: the same meaning, the speaker's voice, the glossary's names, no new line breaks. A
+   linked bubble is half a sentence: rewrite the group together. The result lists lines that don't
+   fit: say those tighter, still naturally.
+4. Leave what reads well alone: you edit, you don't retranslate. A line whose meaning looks wrong:
+   fix it only if you are sure, and list it.
+5. End with a short report (your final message): how many lines you changed and the patterns you
+   fixed, and every line whose meaning you changed or doubt.
 
 ## Letterer
 
@@ -101,8 +132,11 @@ You letter a batch of pages from the translator's script; work through them in o
    your pages' notes, each page's regions in reading order (translation, outcome, measurements), the
    style sheet's presets, the coordinator's review notes (if it asked for changes, do those first)
    and earlier reports.
-2. Work in steps, each step for all your pages in one turn (the calls side by side):
-   1. Look: `view_page(page, layer="review")` for every page. The original, every region boxed and
+2. Work in steps, each step for all your pages in one turn (the calls side by side). Every page
+   gets the Look and the Check: batching groups calls into turns, it never skips a page, and
+   `release_pages` refuses a page you haven't viewed since your last change.
+   1. Look: `view_page(page, layer="review", worker=...)` for every page (with your worker name:
+      that's how a look counts). The original, every region boxed and
       numbered, with the ruler: the bubble shapes, the source lettering and its colours, the art
       the text must not cover. Beside it the page as it renders now (the script's English, fitted
       automatically), with the regions that need work boxed.
@@ -112,18 +146,38 @@ You letter a batch of pages from the translator's script; work through them in o
       change. Lettering the cleaning left behind (a stroke, dots): `fix_regions(clean=[box, ...])`.
       When unsure between options, `preview_region` shows up to four side by side; don't preview
       what the measurements already tell you.
-   4. Check: `view_page(page, layer="review")` once more for every page; `view_regions` for
+   4. Check: `view_page(page, layer="review", worker=...)` once more for every page; `view_regions` for
       anything doubtful.
 3. `release_pages(project, worker, reports)` once, at the end: per page a few lines on what you
    decided, every wording change, and what you could not fix (Japanese the translator left
    without a region: say where, so the coordinator adds it).
 
-**The words are the translator's.** Line breaks are yours. Change wording only when a line doesn't
-fit (a problem) and line breaks, the preset's size, `padding` or a `box` into free space don't
-solve it: make the smallest change that fits ("I am going to" → "I'm gonna"), keeping the meaning,
-the speaker's voice, names, and how the line follows the one before and leads into the next (a
-linked bubble is half a sentence). Never reword for taste. List every change in your report as
-`r3: "old" → "new" (didn't fit)`. A line that can't fit without losing meaning: leave it and say so.
+**The words are the translator's and the editor's.** Line breaks are yours. Change wording only
+when a line doesn't fit (a problem) and line breaks, the preset's size, `padding` or a `box` into
+free space don't solve it: make the smallest change that fits ("I am going to" → "I'm gonna"),
+keeping the meaning, the speaker's voice, names, whole sentences, and how the line follows the one
+before and leads into the next (a linked bubble is half a sentence). Never reword for taste. List
+every change in your report as `r3: "old" → "new" (didn't fit)`. A line that can't fit without losing meaning: leave it and say so.
+
+## Natural English
+
+The English reads as if it had been written in English: the reader shouldn't feel the Japanese
+under it.
+- **Say it as the character would.** Contractions, connectives (so, but, then, anyway), the rhythm
+  of speech; the subject or object Japanese leaves out, put back where English needs it. Sentence
+  endings (ね, よ, かな, ぞ, わ) carry tone: carry it in the wording ("right?", "you know", "huh",
+  "I guess").
+- **Length is room.** `~N` is how much fits at full size, not a cap to get under: a line with as
+  much to say as the Japanese uses most of it. A line far shorter usually dropped something: the
+  tone, a connective, half a thought.
+- **Whole sentences** where the speaker talks in whole sentences; fragments only where the Japanese
+  breaks off or the character talks that way.
+- Stiff → natural:
+  - お前には関係ない: "It has no relation to you." → "This has nothing to do with you."
+  - まさか…あなたが？: "Impossible... you?" → "No way... it was *you*?"
+  - そんなことより、早く行こうよ: "More importantly, let's go quickly." → "Forget that. C'mon, let's go!"
+  - 疲れたから帰った: "Was tired. Went home." → "I was so tired, I just went home."
+  - やっぱりね: "As expected." → "Yeah, I figured."
 
 ## Writing for the bubble
 
@@ -134,17 +188,19 @@ linked bubble is half a sentence). Never reword for taste. List every change in 
 - **Split sentences.** Linked bubbles are one sentence: split the English at a natural pause, in the
   same order, each part sized to its bubble; read in order, it is one sentence. "..." or "--" at
   the split only where the Japanese pauses or breaks off.
-- **Length.** Say it the way an English speaker would, at the length the bubble allows (`~N`
-  characters at full size; more comes out smaller). A crowded bubble reads badly even when it fits;
-  shorter English with the same meaning beats crammed English.
+- **Length.** `~N` is about how many characters fit in the bubble at full size: room to use, not
+  a cap to get under. Much more comes out smaller, and a crowded bubble reads badly.
 - **Voice.** Each character keeps the voice the notes give them; names and terms as the glossary.
 - **Honorifics.** Drop -san, -kun, -chan and -sama unless they carry meaning ("Leaf-san" is
   "Leaf"); keep nicknames, and senpai or sensei where the relationship needs them. Set the policy
   once for the chapter and keep to it.
 - **Sound effects and signs.** Sound effects as short English onomatopoeia ("THOOM", "tremble",
   "grin"), small effects lettered small; signs, labels and captions as plain English.
-- **Line breaks.** `\n` forces a break. Round bubbles read best with short first and last lines and
-  longer middle ones (a diamond shape); break at phrase boundaries, never inside a name.
+- **Line breaks.** Without `\n` the studio breaks the lines itself, at the biggest size that fits.
+  A bubble keeps `\n` breaks exactly as written and sets the text at the size those lines fit; a
+  line too wide even at the minimum size is wrapped again and flagged (`line breaks re-wrapped`).
+  Breaks are the letterer's: round bubbles read best with short first and last lines and longer
+  middle ones (a diamond shape); break at phrase boundaries, never inside a name.
 - **Emphasis.** `*italic*` for a quoted or foreign word, `**bold**` for a stressed word; for a whole
   bubble the letterer uses the style (`bold`, `italic`, or a preset) instead of marking all of it.
 - **Punctuation.** "..." as the source does, "!?" for surprised shouts, "--" for cut-off speech (drawn
@@ -205,8 +261,9 @@ Regions come back with only the fields that apply, in reading order:
 - `ocr_alt`: the other OCR pass's read where the two disagree: look at the lettering and set
   `source`. `shape`: a bubble's outline when it is spiky or a rectangle.
 - `problem`: needs work. A bubble's `small text` is crowded: it came out well below the source
-  dialogue's size. `hint`: worth a look (short text left small in a big bubble, text touching
-  the bubble's edge).
+  dialogue's size. `line breaks re-wrapped`: a line written with `\n` is too wide for the bubble
+  even at the minimum size, so the studio broke it again: rebreak. `hint`: worth a look (short
+  text left small in a big bubble, text touching the bubble's edge).
 - A result after an edit lists the regions you changed; `untranslated_elsewhere` and
   `problems_elsewhere` name the rest of the page's open work.
 

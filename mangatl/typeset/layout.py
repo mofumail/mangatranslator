@@ -456,11 +456,12 @@ def check_fit(
     detach_trailing_punctuation: bool = True,
     vertical_stack: bool = False,
     hyphenation_language: str = "",
+    keep_breaks: bool = False,
 ) -> dict | None:
-    """check_fit for text with explicit line breaks: the line breaker keeps the breaks but never
-    wraps inside those lines, so long utterances would shrink the whole block. Wrap each
-    paragraph at this font size (_check_fit_lines) and stack them. (Vertical text with explicit
-    breaks takes this path too.)"""
+    """check_fit for text with explicit line breaks. keep_breaks (a bubble): the lines exactly
+    as written, at whatever size they fit. Otherwise (text on the art: long utterances, one per
+    line) wrap each paragraph at this font size (_check_fit_lines) and stack them, so one long
+    line doesn't shrink the whole block. (Vertical text with explicit breaks takes this path.)"""
     rest = (
         regular_hb_face,
         regular_typeface,
@@ -476,7 +477,7 @@ def check_fit(
         vertical_stack,
         hyphenation_language,
     )
-    if "\n" not in text:
+    if "\n" not in text or (keep_breaks and not vertical_stack):
         return _check_fit_lines(font_size, text, max_render_width, max_render_height, *rest)
     lines, metrics, line_height, widest = [], None, None, 0.0
     for para in (p for p in text.split("\n") if p.strip()):
@@ -830,8 +831,14 @@ def find_optimal_layout(
     detach_trailing_punctuation: bool = True,
     vertical_stack: bool = False,
     hyphenation_language: str = "",
+    keep_line_breaks: bool = False,
 ) -> dict:
     """Find the optimal font size and layout, the way a letterer would.
+
+    - Line breaks: with keep_line_breaks (bubbles) the agent's explicit lines are kept as
+      written and the text is set at the size they fit (run 6: four lines wrapped again into
+      eight choppy ones at a bigger size). Only when they don't fit even at the minimum size is
+      each line wrapped, and the layout says so (`rewrapped`), for the agent to rebreak.
 
     - Line spacing: lettering fonts disagree on built-in line spacing (CC Wild Words is 0.86 em,
       so lines of capitals nearly touch; Comic Neue and Anime Ace are 1.15-1.25). Tight fonts
@@ -841,8 +848,61 @@ def find_optimal_layout(
       Lay out without the tricks first and only accept them when they allow clearly bigger
       text (by 1 / LAYOUT_KEEP_SHARE), as in a short "Fu..." in a narrow bubble.
     """
+    spacing = line_spacing_mult
     if not vertical_stack and regular_typeface is not None:
-        line_spacing_mult *= max(1.0, LINE_HEIGHT_EM / _line_em(regular_typeface))
+        spacing *= max(1.0, LINE_HEIGHT_EM / _line_em(regular_typeface))
+
+    if keep_line_breaks and not vertical_stack and "\n" in text:
+        as_written = "\n".join(line for line in text.split("\n") if line.strip())
+        try:
+            return _search_layout(
+                as_written,
+                max_render_width,
+                max_render_height,
+                regular_hb_face,
+                regular_typeface,
+                loaded_hb_faces,
+                features_to_enable,
+                min_font_size,
+                max_font_size,
+                spacing,
+                False,
+                hyphenation_min_word_length,
+                badness_exponent,
+                verbose,
+                bubble_id,
+                safe_area_mask,
+                box_top_left,
+                False,
+                False,
+                hyphenation_language,
+                keep_breaks=True,
+            )
+        except RenderingError:
+            wrapped = find_optimal_layout(
+                as_written,
+                max_render_width,
+                max_render_height,
+                regular_hb_face,
+                regular_typeface,
+                loaded_hb_faces,
+                features_to_enable,
+                min_font_size,
+                max_font_size,
+                line_spacing_mult,
+                hyphenate_before_scaling,
+                hyphenation_min_word_length,
+                badness_exponent,
+                verbose,
+                bubble_id,
+                safe_area_mask,
+                box_top_left,
+                detach_trailing_punctuation,
+                vertical_stack,
+                hyphenation_language,
+            )
+            wrapped["rewrapped"] = len(wrapped["lines"]) > as_written.count("\n") + 1
+            return wrapped
 
     def run(hyph: bool, detach: bool) -> dict | None:
         try:
@@ -856,7 +916,7 @@ def find_optimal_layout(
                 features_to_enable,
                 min_font_size,
                 max_font_size,
-                line_spacing_mult,
+                spacing,
                 hyph,
                 hyphenation_min_word_length,
                 badness_exponent,
@@ -893,7 +953,7 @@ def find_optimal_layout(
             features_to_enable,
             min_font_size,
             max_font_size,
-            line_spacing_mult,
+            spacing,
             hyphenate_before_scaling,
             hyphenation_min_word_length,
             badness_exponent,
@@ -947,6 +1007,7 @@ def _search_layout(
     detach_trailing_punctuation: bool = True,
     vertical_stack: bool = False,
     hyphenation_language: str = "",
+    keep_breaks: bool = False,
 ) -> dict:
     """Find the optimal font size and layout for text within given dimensions.
 
@@ -1029,6 +1090,7 @@ def _search_layout(
                 detach_trailing_punctuation,
                 vertical_stack,
                 hyphenation_language,
+                keep_breaks,
             )
 
             if fit_data is None:

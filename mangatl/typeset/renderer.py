@@ -49,6 +49,7 @@ class RenderingConfig:
     outline_color_rgb: tuple[int, int, int] | None = None  # None: black or white by contrast
     synthetic_styles: bool = False  # bold / italic drawn from the regular font when missing
     em_dash: bool = False  # draw em dashes (else they become hyphens, which wrap better)
+    keep_line_breaks: bool = False  # explicit lines as written (bubbles), else wrapped further
 
 
 GRAYSCALE_MIDPOINT = 128  # Threshold for determining text color
@@ -518,6 +519,7 @@ def render_text_skia(
             config.detach_trailing_punctuation,
             use_vertical_stack,
             config.hyphenation_language,
+            config.keep_line_breaks,
         )
 
     try:
@@ -629,7 +631,8 @@ def _measure(
     align: str = "center",
 ) -> dict:
     """Where the text block landed and how it sits in its area (the bubble's mask, else the box):
-    the block's box on the page, its line count, the share of the area it covers, and the
+    the block's box on the page, its line count (and `rewrapped` when the agent's line breaks
+    had to be wrapped further), the share of the area it covers, and the
     smallest margin of its lines to the area's edge (0: one touches or crosses it). Rotation is
     ignored."""
     import cv2
@@ -644,6 +647,8 @@ def _measure(
     cx, cy = center
     tx1, ty1, tx2, ty2 = cx - width / 2, cy - height / 2, cx + width / 2, cy + height / 2
     out = {"text_box": [round(tx1), round(ty1), round(tx2), round(ty2)], "lines": len(lines)}
+    if layout_data.get("rewrapped"):
+        out["rewrapped"] = True
     x1, y1, x2, y2 = (int(v) for v in bbox)
     pw, ph = page_size
     if mask is not None and mask.shape[:2] == (ph, pw):
