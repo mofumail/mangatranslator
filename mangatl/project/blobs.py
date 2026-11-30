@@ -1,18 +1,21 @@
 """Images and masks in and out of a project file's blob table.
 
-Everything is stored as PNG, optimised by oxipng (lossless; it also stores an RGBA page that is
-really gray as gray). Masks are 1-bit PNGs of their bounding crop (an empty mask as a 1x1 crop),
+Everything is stored as PNG at zlib's best compression (Pillow encodes without holding the GIL,
+so other threads, the studio's requests among them, go on meanwhile; oxipng would make files a
+few percent smaller at three times the time, all of it blocking). Masks are 1-bit PNGs of their bounding crop (an empty mask as a 1x1 crop),
 so a full-page mask with a small bubble in it costs a few hundred bytes. Edits to a page are
-patches of only the pixels that changed (diff_patches).
+patches of only the pixels that changed (diff_patches). An edit re-stores the whole page, so
+each encoding is remembered by its raw pixels (Project.encoded): what didn't change isn't
+encoded again.
 """
 
 from __future__ import annotations
 
+import hashlib
 import io
 from typing import TYPE_CHECKING
 
 import numpy as np
-import oxipng
 from PIL import Image
 
 from mangatl.project.model import ImageRef, MaskRef, Patch
@@ -23,8 +26,8 @@ if TYPE_CHECKING:
 
 def _png(image: Image.Image) -> bytes:
     buf = io.BytesIO()
-    image.save(buf, format="PNG", compress_level=1)  # oxipng recompresses anyway
-    return oxipng.optimize_from_memory(buf.getvalue(), level=2)
+    image.save(buf, format="PNG", compress_level=9)
+    return buf.getvalue()
 
 
 def _open(data: bytes) -> Image.Image:
@@ -33,25 +36,54 @@ def _open(data: bytes) -> Image.Image:
     return image
 
 
+def _reduced(pixels: np.ndarray, mode: str) -> tuple[np.ndarray, str]:
+    """The smallest of RGBA, RGB and L holding `pixels` exactly (readers convert back to the
+    mode they were stored from): an opaque image loses its alpha, a gray one its color."""
+    if mode == "RGBA" and (pixels[..., 3] == 255).all():
+        pixels, mode = pixels[..., :3], "RGB"
+    if (
+        mode == "RGB"
+        and (pixels[..., 0] == pixels[..., 1]).all()
+        and (pixels[..., 1] == pixels[..., 2]).all()
+    ):
+        pixels, mode = pixels[..., 0], "L"
+    return pixels, mode
+
+
+def _put_pixels(project: Project, pixels: np.ndarray, mode: str) -> str:
+    """The blob of `pixels` (an image of `mode`), encoded once per project and process."""
+    h = hashlib.blake2b(f"{mode} {pixels.shape} {pixels.dtype}".encode(), digest_size=20)
+    h.update(np.ascontiguousarray(pixels).data)
+    key = h.digest()
+    sha = project.encoded.get(key)
+    if sha is None or not project.has_blob(sha):
+        if mode != "1":
+            pixels, mode = _reduced(pixels, mode)
+        sha = project.put_blob(_png(Image.fromarray(np.ascontiguousarray(pixels))))
+        project.encoded[key] = sha
+    return sha
+
+
 def put_mask(project: Project, mask: np.ndarray) -> MaskRef:
     """Store a binary mask (bool, or uint8 holding 0 and one other value)."""
     if mask.ndim != 2:
         raise ValueError(f"mask must be 2-D, got {mask.shape}")
-    values = np.unique(mask)
     if mask.dtype == np.bool_:
         dtype, on = "bool", 1
-    elif mask.dtype == np.uint8 and len(values) <= 2 and (len(values) < 2 or values[0] == 0):
-        dtype, on = "uint8", int(values[-1]) if len(values) and values[-1] else 255
+    elif mask.dtype == np.uint8:
+        top = int(mask.max())
+        if top and np.any(mask[mask != 0] != top):
+            raise ValueError(f"not a binary mask: {mask.dtype} {np.unique(mask)[:5]}")
+        dtype, on = "uint8", top or 255
     else:
-        raise ValueError(f"not a binary mask: {mask.dtype} {values[:5]}")
+        raise ValueError(f"not a binary mask: {mask.dtype}")
     page_h, page_w = mask.shape
-    ys, xs = np.nonzero(mask)
-    if len(ys):
-        x, y, x2, y2 = int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
+    rows, cols = np.flatnonzero(mask.any(axis=1)), np.flatnonzero(mask.any(axis=0))
+    if len(rows):
+        x, y, x2, y2 = int(cols[0]), int(rows[0]), int(cols[-1]) + 1, int(rows[-1]) + 1
     else:
         x, y, x2, y2 = 0, 0, 1, 1
-    crop = Image.fromarray(mask[y:y2, x:x2] != 0).convert("1")
-    blob = project.put_blob(_png(crop))
+    blob = _put_pixels(project, mask[y:y2, x:x2] != 0, "1")
     return MaskRef(blob=blob, x=x, y=y, w=x2 - x, h=y2 - y, page_w=page_w, page_h=page_h, dtype=dtype, on=on)
 
 
@@ -65,7 +97,11 @@ def get_mask(project: Project, ref: MaskRef) -> np.ndarray:
 
 
 def put_image(project: Project, image: Image.Image) -> ImageRef:
-    return ImageRef(blob=project.put_blob(_png(image)), mode=image.mode, w=image.width, h=image.height)
+    if image.mode in ("L", "RGB", "RGBA"):
+        blob = _put_pixels(project, np.asarray(image), image.mode)
+    else:
+        blob = project.put_blob(_png(image))
+    return ImageRef(blob=blob, mode=image.mode, w=image.width, h=image.height)
 
 
 def get_image(project: Project, ref: ImageRef) -> Image.Image:
@@ -95,15 +131,10 @@ def diff_patches(project: Project, base: Image.Image, edited: Image.Image, tile:
         y0, y1 = top + int(ys.min()), top + int(ys.max()) + 1
         keep = changed[y0:y1, x0:x1]
         pixels = b[y0:y1, x0:x1].copy()
-        # blank in a changed pixel's color: a gray, opaque edit stays a gray, opaque PNG
+        # blank in a changed pixel's color (compresses best)
         pixels[~keep] = pixels[keep][0]
-        mask = None
-        if not keep.all():
-            mask = project.put_blob(_png(Image.fromarray(keep).convert("1")))
-        crop = Image.fromarray(pixels)
-        if crop.mode != edited.mode:
-            crop = crop.convert(edited.mode)
-        patches.append(Patch(blob=project.put_blob(_png(crop)), x=x0, y=y0, mask=mask))
+        mask = None if keep.all() else _put_pixels(project, keep, "1")
+        patches.append(Patch(blob=_put_pixels(project, pixels, edited.mode), x=x0, y=y0, mask=mask))
     return patches
 
 

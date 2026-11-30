@@ -1,5 +1,4 @@
 import hashlib
-import pickle
 import threading
 from typing import Any
 
@@ -60,18 +59,6 @@ class UnifiedCache:
         metadata = f"{array.shape}_{array.dtype}".encode()
         combined_data = metadata + array.tobytes()
         return hashlib.sha256(combined_data).hexdigest()[:16]
-
-    def _hash_dict(self, data: dict) -> str:
-        """Compute hash of dictionary.
-
-        Args:
-            data: Dictionary to hash
-
-        Returns:
-            str: Hash string (16 chars)
-        """
-        data_bytes = pickle.dumps(data, protocol=pickle.HIGHEST_PROTOCOL)
-        return hashlib.sha256(data_bytes).hexdigest()[:16]
 
     def get_yolo_cache_key(self, image: Image.Image, model_path: str, confidence: float) -> str:
         """Compute cache key for YOLO detection.
@@ -310,30 +297,6 @@ class UnifiedCache:
             verbose=verbose,
         )
 
-    def clear_yolo_cache(self, verbose: bool = False) -> None:
-        """Clear YOLO detection cache."""
-        with self._lock:
-            self._yolo_cache.cache.clear()
-        log_message("YOLO cache cleared", verbose=verbose)
-
-    def clear_manga_ocr_cache(self, verbose: bool = False) -> None:
-        """Clear manga-ocr cache."""
-        with self._lock:
-            self._manga_ocr_cache.cache.clear()
-        log_message("manga-ocr cache cleared", verbose=verbose)
-
-    def clear_upscale_cache(self, verbose: bool = False) -> None:
-        """Clear upscaling cache."""
-        with self._lock:
-            self._upscale_cache.cache.clear()
-        log_message("Upscale cache cleared", verbose=verbose)
-
-    def clear_inpaint_cache(self, verbose: bool = False) -> None:
-        """Clear inpainting cache."""
-        with self._lock:
-            self._inpaint_cache.cache.clear()
-        log_message("Inpaint cache cleared", verbose=verbose)
-
     def clear_all(self) -> None:
         """Clear all caches."""
         with self._lock:
@@ -342,20 +305,6 @@ class UnifiedCache:
             self._upscale_cache.cache.clear()
             self._inpaint_cache.cache.clear()
         log_message("All caches cleared", always_print=True)
-
-    def get_cache_stats(self) -> dict:
-        """Get statistics about cache sizes.
-
-        Returns:
-            dict: Cache statistics
-        """
-        with self._lock:
-            return {
-                "yolo": len(self._yolo_cache.cache),
-                "manga_ocr": len(self._manga_ocr_cache.cache),
-                "upscale": len(self._upscale_cache.cache),
-                "inpaint": len(self._inpaint_cache.cache),
-            }
 
 
 _global_cache = None

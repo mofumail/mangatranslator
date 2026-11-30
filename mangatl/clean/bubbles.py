@@ -9,7 +9,6 @@ from PIL import Image
 from mangatl.clean.glyph_mask import art_in_fill, glyphs_missed_by_fill
 from mangatl.clean.inpainting import make_inpainter
 from mangatl.clean.page_glyph_map import PageGlyphMap
-from mangatl.common.cancellation import raise_if_cancelled
 from mangatl.common.exceptions import CancellationError, CleaningError, ImageProcessingError, ValidationError
 from mangatl.common.image_utils import pil_to_cv2
 from mangatl.common.log import log_message
@@ -581,7 +580,6 @@ def clean_speech_bubbles(
             maximum=5000,
         )
         for detection in detections:
-            raise_if_cancelled()
             bbox = detection.get("bbox")
             seg_mask = detection.get("seg_mask")
             is_seg_mask = seg_mask is not None
@@ -696,7 +694,6 @@ def clean_speech_bubbles(
                     if inpainter is None:
                         raise ValueError(f"no inpainting model for {inpaint_method!r}")
                     for idx, bubble_info in enumerate(colored_bubbles):
-                        raise_if_cancelled()
                         mask_np = bubble_info["mask"]
                         mask_bool = mask_np.astype(bool)
                         inpaint_mask = _bubble_inpaint_mask(mask_bool, glyph_map, inpaint_method)

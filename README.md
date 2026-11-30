@@ -232,7 +232,7 @@ mangatl/pipeline/     stages.py (detect, clean, prepare, ocr, typeset, render), 
                       drafted: the stages composed, long strips cut into sections), stored.py
                       (stages on a stored page)
 mangatl/engine/       models (local-first download), VRAM budget, priority GPU slot, jobs
-mangatl/project/      page document, operation log with undo, the SQLite project file
+mangatl/project/      page document, operation log, the SQLite project file
 mangatl/typeset/      layout, fonts, renderer, style.py (per-region lettering)
 mangatl/detect/, ocr/, clean/, ml/
 fonts/                Comic Neue, Bangers (OFL); add licensed fonts as fonts/<Name>/

@@ -55,21 +55,6 @@ def shape_line(
         raise RenderingError("HarfBuzz text shaping failed") from e
 
 
-def calculate_line_width(positions: list[hb.GlyphPosition]) -> float:
-    """Calculate visual width using advances and first/last x_offset."""
-    if not positions:
-        return 0.0
-    HB_26_6_SCALE_FACTOR = 64.0
-
-    total_advance_fixed = sum(pos.x_advance for pos in positions)
-    first_offset_fixed = positions[0].x_offset
-    last_offset_fixed = positions[-1].x_offset
-
-    visual_width_fixed = total_advance_fixed + (last_offset_fixed - first_offset_fixed)
-    visual_width = float(visual_width_fixed / HB_26_6_SCALE_FACTOR)
-    return visual_width + VISUAL_WIDTH_EPSILON
-
-
 def calculate_styled_line_width(
     line_with_markers: str,
     font_size: int,

@@ -23,6 +23,7 @@ from PIL import Image  # noqa: E402
 
 from mangatl.project.rebuild import rebuild_page  # noqa: E402
 from mangatl.project.store import Project  # noqa: E402
+from mangatl.typeset.fontconfig import start_fontconfig_quietly  # noqa: E402
 
 
 def _project_files(arg: str) -> list[Path]:
@@ -87,6 +88,7 @@ def main() -> None:
     ap.add_argument("--export", type=Path, help="also write each page's document as JSON here")
     ap.add_argument("--diff", type=Path, help="write rebuilt pages that differ here")
     a = ap.parse_args()
+    start_fontconfig_quietly()
     total = bad = 0
     for path in (f for arg in a.paths for f in _project_files(arg)):
         n, b = check(path, a.export, a.diff)

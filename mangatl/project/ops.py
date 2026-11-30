@@ -1,4 +1,4 @@
-"""Operations on a page document (as JSON-like data): apply, undo, conflicts, staleness.
+"""Operations on a page document (as JSON-like data): apply, staleness.
 
 Every change is one `Op`: a path into the document, the value before and the value after. Paths
 address regions by id ("regions", "r7", "translation"), never by position, so an operation keeps
@@ -6,11 +6,8 @@ meaning while other regions come and go. Adding or removing a region is a set of
 region to / from None; a pixel edit is a set of the page's `cleaned` patch list (the patches
 themselves are blobs, so an operation only stores references).
 
-Undoing an operation restores its old value, but only while the document still holds the value
-the operation set; otherwise it raises Conflict instead of silently overwriting a later change.
 Changing a region's stage result marks the stages after it stale (detect -> ocr -> translate ->
-typeset, clean -> typeset); those status changes are operations in the same group, so undo puts
-them back too.
+typeset, clean -> typeset); those status changes are operations in the same group.
 """
 
 from __future__ import annotations
@@ -53,16 +50,6 @@ class Op:
     path: Path
     old: Any
     new: Any
-
-    def inverse(self) -> Op:
-        return Op(self.path, self.new, self.old)
-
-    def to_json(self) -> dict:
-        return {"path": list(self.path), "old": self.old, "new": self.new}
-
-    @classmethod
-    def from_json(cls, data: dict) -> Op:
-        return cls(tuple(data["path"]), data["old"], data["new"])
 
 
 def _region_index(doc: dict, region_id: str) -> int | None:
@@ -184,27 +171,7 @@ def diff(old: dict, new: dict, author: str = "pipeline", ran: dict[str, set[str]
     return ops
 
 
-def apply(doc: dict, ops: Iterable[Op], check: bool = False) -> None:
-    """Apply operations in order. With `check`, each must find its old value (accepting a
-    proposal made against an earlier state)."""
-    ops = list(ops)
-    if check:
-        scratch = copy.deepcopy(doc)
-        for op in ops:
-            if get(scratch, op.path) != op.old:
-                raise Conflict(f"{'/'.join(op.path)} changed since the operation was made")
-            put(scratch, op.path, op.new)
+def apply(doc: dict, ops: Iterable[Op]) -> None:
+    """Apply operations in order."""
     for op in ops:
         put(doc, op.path, op.new)
-
-
-def undo(doc: dict, ops: Iterable[Op]) -> None:
-    """Undo operations (one, or a whole group) atomically, newest first."""
-    ops = list(ops)
-    scratch = copy.deepcopy(doc)
-    for op in reversed(ops):
-        if get(scratch, op.path) != op.new:
-            raise Conflict(f"{'/'.join(op.path)} was changed after this operation")
-        put(scratch, op.path, op.old)
-    for op in reversed(ops):
-        put(doc, op.path, op.old)

@@ -21,7 +21,7 @@ Claude Code instance with the MCP added) translates and letters them. The agent-
 uv run ruff check . && uv run ruff format --check .
 uv run --group dev pyright
 uv run python -m pytest -q --ignore=tests/test_engine_gpu.py --ignore=tests/test_stages_gpu.py --ignore=tests/test_studio_gpu.py
-uv run python -m pytest -q tests/test_studio_gpu.py tests/test_stages_gpu.py   # GPU, ~1 min
+uv run python -m pytest -q tests/test_studio_gpu.py tests/test_stages_gpu.py   # GPU, ~2 min
 uv run python eval/harness.py check --against ref --name X --force --only om10   # then all sets for pipeline changes
 uv run python eval/rebuild_check.py eval/runs/X                                 # every page rebuilt from project.mtl
 ```
@@ -47,9 +47,15 @@ uv run python eval/rebuild_check.py eval/runs/X                                 
   look at a page through one review image, long books get a translator per section. A false
   problem costs twice: its text is re-read, and agents rework what was fine (run 5's "small
   text" on text on the art was a quarter of all result text).
-- `mangatl/project/capture.py` `READ_KEYS`: every region key typesetting reads must be listed there
-  (and carried by capture `_region` / `_item`); `tests/test_project.py` enforces it. Keys the
-  renderer writes (`mt_outcome`, `mt_font_size`, `mt_max_font`, `mt_layout`) are listed in the test.
+- `tests/roundtrip.py` `READ_KEYS`: every region key typesetting reads must be listed there
+  (and carried by capture `_region` / `_item`); `tests/test_project.py` enforces the list and
+  `test_studio_gpu` checks every capture of a page against the live values (capture doesn't
+  check itself at runtime; `eval/rebuild_check.py` proves the pixels). Keys the renderer writes
+  (`mt_outcome`, `mt_font_size`, `mt_max_font`, `mt_layout`) are listed in the test.
+- Project files: capture and edits put their blobs inside `Project.batch()`, written with the
+  page in one commit (a commit per blob, each a sync to disk, was most of a draft's time). Blobs
+  are PNGs encoded by Pillow: pyoxipng holds the GIL while it works (seconds on a big page),
+  stalling every other thread; an edit re-encodes only what changed (`Project.encoded`).
 - Region fields the agent sets (`style`, `speaker`, `dismissed`, `link`) and the OCR's doubt
   (`ocr_alt`) live in the page document (`mangatl/project/model.py` Region) and in
   `stages.TEXT_STAGE_KEYS`, so they survive re-preparation.
@@ -88,6 +94,6 @@ uv run python eval/rebuild_check.py eval/runs/X                                 
   sections), `stored.py` (stages on a stored page), `regions.py` (regions edited by hand: text on
   the art added, split or merged as drafting would have found it; cleaning touch-ups)
 - `mangatl/engine/`: models, VRAM budget, priority GPU slot, jobs
-- `mangatl/project/`: page document, op log with undo, the SQLite project file
+- `mangatl/project/`: page document, op log (region history), the SQLite project file
 - `mangatl/typeset/`: layout, rendering, `style.py` (per-region lettering)
 - `mangatl/detect/`, `ocr/`, `clean/`

@@ -5,8 +5,6 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from mangatl.common.cancellation import raise_if_cancelled
-
 Box = tuple[int, int, int, int]
 
 # SAM-TS-L was tuned on Manga109, whose single pages are ~830 px wide; pages are
@@ -23,11 +21,6 @@ THRESHOLD = 0.5
 # twice its text scale. Hollow and outlined SFX that the reference scale half-misses
 # come out whole there, but outside text boxes that scale marks hair and hatching
 UPSCALED_FACTOR = 2
-# Tone matching of edit-model redraws samples flat pixels (level range within the
-# window) where the redraw is within the tolerance of the original, and smooths the
-# offset over a scale in dilation radii
-TONE_FLAT_RANGE = 12
-TONE_FLAT_WINDOW = 7
 # Text the OSB model missed: letters merge into one region when the gap between them
 # is within this share of the larger one's letter size. Wider gaps reach art beside
 # the text, and verifying merged regions as one lets that art through
@@ -85,8 +78,6 @@ def page_glyph_probability(image: Image.Image, predict: Callable[[np.ndarray], n
     counts = np.zeros((rows, cols), np.float32)
     for y in _window_starts(rows):
         for x in _window_starts(cols):
-            # A window takes up to ~30 s on the CPU
-            raise_if_cancelled()
             window = rgb[y : y + WINDOW, x : x + WINDOW]
             h, w = window.shape[:2]
             total[y : y + h, x : x + w] += predict(window)
@@ -133,7 +124,6 @@ class UpscaledGlyphMap:
             for x in _window_starts(cols):
                 if x >= hi_x or x + WINDOW <= lo_x or (y, x) in self._done:
                     continue
-                raise_if_cancelled()
                 window = self._rgb[y : y + WINDOW, x : x + WINDOW]
                 h, w = window.shape[:2]
                 self._total[y : y + h, x : x + w] += predict(window)

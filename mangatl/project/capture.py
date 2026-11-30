@@ -4,16 +4,12 @@ The stages still pass dicts between them (the stage API, #10, will make them rea
 page document directly). Until then, `capture` turns what typesetting gets (the work image, the
 cleaned canvas, the regions in reading order, their translations and cleaning results, the page's
 sizes) into a Page, and `render_inputs` turns a Page back into exactly those arguments, so that
-`rebuild` renders the same page from the project file alone.
-
-Capture checks itself: every part it stores without a blob (the work image as the source plus
-patches, the cleaned canvas as patches, original lettering cut from the work image) is rebuilt on
-the spot and compared with the live value; a part that doesn't match is stored whole instead.
+`rebuild` renders the same page from the project file alone (eval/rebuild_check.py proves it
+on every harness page; tests/roundtrip.py checks the rebuilt arguments against the live ones).
 """
 
 from __future__ import annotations
 
-import dataclasses
 import io
 import threading
 from dataclasses import dataclass
@@ -123,7 +119,7 @@ class _Images:
     canvas: Image.Image  # what text is drawn on (or, unrendered, the result)
 
 
-def _store_images(project: Project, page_id: str, images: _Images) -> dict[str, Any]:
+def _store_images(project: Project, images: _Images) -> dict[str, Any]:
     data = images.source_path.read_bytes()
     source_blob = project.put_blob(data, "application/octet-stream")
     source = _decode_source(data, images.work.mode, images.source_crop)
@@ -141,15 +137,11 @@ def _store_images(project: Project, page_id: str, images: _Images) -> dict[str, 
     }
     if source.size == images.work.size:
         fields["work_patches"] = blobs.diff_patches(project, source, images.work)
-        if not _same(blobs.apply_patches(project, source, fields["work_patches"]), images.work):
-            raise RuntimeError(f"{page_id}: work image patches don't rebuild the work image")
     else:  # pre-upscaled
         fields["work_image"] = blobs.put_image(project, images.work)
     base = images.work if images.work.mode == images.canvas.mode else images.work.convert(images.canvas.mode)
     fields["canvas_mode"] = images.canvas.mode
     fields["cleaned"] = blobs.diff_patches(project, base, images.canvas)
-    if not _same(blobs.apply_patches(project, base, fields["cleaned"]), images.canvas):
-        raise RuntimeError(f"{page_id}: cleaning patches don't rebuild the canvas")
     return fields
 
 
@@ -189,7 +181,7 @@ def _region(
 ) -> Region:
     outside = None
     if item.get("is_outside_text"):
-        assert detect_index is not None
+        assert detect_index is not None  # reading order takes outside text from the detections
         outside = OutsideText(
             original_bbox=_ints(item["original_bbox"]),  # type: ignore[arg-type]
             dark_text=bool(item["is_dark_text"]),
@@ -258,10 +250,16 @@ def capture(
     output_path: str | Path | None,
 ) -> Page:
     """Record a page after the pipeline (the whole page, as one pipeline action)."""
-    page = page_document(
-        project, page_id, work=work, source_path=source_path, source_crop=source_crop, output_path=output_path
-    )
-    project.save_page(page)
+    with project.batch():  # the images and the page in one commit
+        page = page_document(
+            project,
+            page_id,
+            work=work,
+            source_path=source_path,
+            source_crop=source_crop,
+            output_path=output_path,
+        )
+        project.save_page(page)
     return page
 
 
@@ -279,14 +277,8 @@ def page_document(
     rendering needs."""
     w = work
     config = w.config
-    if w.page_cv is not None and not np.array_equal(pil_to_cv2(w.image), w.page_cv):
-        raise RuntimeError(f"{page_id}: page_cv is not the work image")
-    if w.typeset_done and len(w.translations) != len(w.ordered):
-        raise RuntimeError(f"{page_id}: {len(w.translations)} translations for {len(w.ordered)} regions")
-    if set(w.glyphs) - {"page", "own"}:
-        raise RuntimeError(f"{page_id}: unknown glyph keys {sorted(w.glyphs)}")
     canvas = w.canvas if w.canvas is not None else w.image
-    fields = _store_images(project, page_id, _Images(source_path, source_crop, w.image, canvas))
+    fields = _store_images(project, _Images(source_path, source_crop, w.image, canvas))
     page_cv = w.page_cv if w.page_cv is not None else pil_to_cv2(w.image)
 
     detect_index = {item["region_id"]: i for i, item in enumerate(w.outside)}
@@ -294,8 +286,6 @@ def page_document(
     texts: list[str | None] = list(w.translations) if w.typeset_done else [None] * len(w.ordered)
     regions: list[Region] = []
     for order, (item, text) in enumerate(zip(w.ordered, texts, strict=True)):
-        if item.get("is_outside_text") and item["region_id"] not in detect_index:
-            raise RuntimeError(f"{page_id}: outside text in reading order but not among the detections")
         regions.append(_capture_region(project, item, order, text, detect_index, info_by_bbox, page_cv, w))
     in_order = {item["region_id"] for item in w.ordered}
     for item in [*w.bubbles, *w.outside]:  # regions not in reading order (nothing to read; fills still paint)
@@ -329,8 +319,6 @@ def page_document(
         settings=_settings_id(project, config),
         output=str(output_path) if output_path else None,
     )
-    if w.typeset_done:
-        _check_round_trip(project, page, w)
     return page
 
 
@@ -536,87 +524,3 @@ def render_inputs(project: Project, page: Page) -> RenderInputs:
         config=Settings.model_validate_json(project.get_settings(page.settings)),
         target_mode=page.target_mode,
     )
-
-
-def _check_round_trip(project: Project, page: Page, w: WorkPage) -> None:
-    """The rebuilt arguments must equal the live ones in what typesetting reads (and in type:
-    boxes are looked up as tuple keys)."""
-    back = render_inputs(project, page)
-    sorted_bubble_data, processed_bubbles_info = w.ordered, w.cleaning
-    if back.translated_texts != list(w.translations):
-        raise RuntimeError(f"{page.id}: translations don't round-trip")
-    sizes = w.sizes
-    if tuple(back.sizes) != tuple(sizes) or [type(v) for v in back.sizes] != [type(v) for v in sizes]:
-        raise RuntimeError(f"{page.id}: sizes don't round-trip: {tuple(sizes)} -> {tuple(back.sizes)}")
-    if back.processing_scale != w.processing_scale:
-        raise RuntimeError(f"{page.id}: processing scale doesn't round-trip")
-    if back.page_glyphs != w.glyphs:
-        raise RuntimeError(f"{page.id}: glyph sizes don't round-trip")
-    for live, rebuilt in zip(sorted_bubble_data, back.sorted_bubble_data, strict=True):
-        for key in READ_KEYS:
-            if (key in live) != (key in rebuilt) and (live.get(key), rebuilt.get(key)) != (False, None):
-                raise RuntimeError(f"{page.id}: region field {key} present in only one of live/rebuilt")
-            if key in rebuilt and not _equal(live[key], rebuilt[key]):
-                raise RuntimeError(
-                    f"{page.id}: region field {key} doesn't round-trip: {live[key]!r} -> {rebuilt[key]!r}"
-                )
-    live_info = _render_info(processed_bubbles_info)
-    back_info = _render_info(back.processed_bubbles_info)
-    for item in sorted_bubble_data:
-        if item.get("is_outside_text"):
-            continue
-        a, b = live_info.get(tuple(item["bbox"])), back_info.get(tuple(item["bbox"]))
-        if (a is None) != (b is None) or (a is not None and b is not None and not _equal(a, b)):
-            raise RuntimeError(f"{page.id}: cleaning of {item['bbox']} doesn't round-trip")
-
-
-# The region keys typesetting reads (typeset.page, typeset.sfx_labels,
-# clean.outside_text's fills); test_project checks this list against the code.
-READ_KEYS = (
-    "bbox",
-    "style",
-    "dismissed",
-    "is_outside_text",
-    "mt_skip",
-    "ocr_text",
-    "original_crop_pil",
-    "pending_fill",
-    "is_dark_text",
-    "text_color_rgb",
-    "needs_text_background",
-    "tilt_deg",
-    "tilt_conf",
-)
-INFO_KEYS = ("color", "mask", "base_mask", "is_seg", "is_colored", "text_bbox", "text_color_bgr")
-
-
-def _render_info(processed: list[dict]) -> dict:
-    """typeset.page's lookup of cleaning results by box, with the fields it reads."""
-    return {
-        tuple(info["bbox"]): {k: info.get(k) for k in INFO_KEYS}
-        for info in processed
-        if "bbox" in info and "color" in info and "mask" in info
-    }
-
-
-def _equal(a: Any, b: Any) -> bool:
-    """Equal in value and in the types that matter (arrays: dtype too; images: mode too; an int
-    is not a float). NumPy scalars count as their Python values."""
-    a = a.item() if isinstance(a, np.generic) else a
-    b = b.item() if isinstance(b, np.generic) else b
-    if isinstance(a, Image.Image) or isinstance(b, Image.Image):
-        return isinstance(a, Image.Image) and isinstance(b, Image.Image) and _same(a, b)
-    if isinstance(a, np.ndarray) or isinstance(b, np.ndarray):
-        return (
-            isinstance(a, np.ndarray)
-            and isinstance(b, np.ndarray)
-            and a.dtype == b.dtype
-            and np.array_equal(a, b)
-        )
-    if isinstance(a, dict) and isinstance(b, dict):
-        return a.keys() == b.keys() and all(_equal(a[k], b[k]) for k in a)
-    if dataclasses.is_dataclass(a) and type(a) is type(b):
-        return all(_equal(getattr(a, f.name), getattr(b, f.name)) for f in dataclasses.fields(a))
-    if isinstance(a, (tuple, list)) and isinstance(b, (tuple, list)):
-        return len(a) == len(b) and all(_equal(x, y) for x, y in zip(a, b))
-    return a == b and (isinstance(a, (int, np.integer)) == isinstance(b, (int, np.integer)) or a is None)

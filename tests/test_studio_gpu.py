@@ -15,13 +15,14 @@ pytest.importorskip("cv2")
 torch = pytest.importorskip("torch")
 pytest.importorskip("mcp")
 
+from tests.roundtrip import checking_captures  # noqa: E402
 from tests.test_stages_gpu import _source_project  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 PAGE = "002.jpg"
 
 
-def test_an_agent_translates_a_page_over_mcp(tmp_path):
+def test_an_agent_translates_a_page_over_mcp(tmp_path, monkeypatch):
     import numpy as np
     from mcp import Client
     from PIL import Image
@@ -229,9 +230,11 @@ def test_an_agent_translates_a_page_over_mcp(tmp_path):
         assert any("not approved" in u for u in out["unresolved"])
 
     try:
-        info = asyncio.run(run())
+        with checking_captures(monkeypatch) as checked:  # the draft's capture and every edit's
+            info = asyncio.run(run())
     finally:
         engine.close()
+    assert checked.count(PAGE) >= 3, checked
     assert info["translated"] == f"{len(translations)}/{len(translations)}"
     assert all(r["outcome"] in ("fit", "kept_original") for r in info["regions"]), info["regions"]
     project = next(iter(studio.projects.values()))
