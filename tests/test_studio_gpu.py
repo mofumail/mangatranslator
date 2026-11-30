@@ -153,9 +153,8 @@ def test_an_agent_translates_a_page_over_mcp(tmp_path):
             "set_translations", project=pid, page=PAGE, translations={a: "Fixed."}, worker="coordinator"
         )
         assert not result.is_error
-        await call(
-            "review_page", project=pid, page=PAGE, verdict="changes_requested", notes="Make it rougher."
-        )
+        _, text = await call("review_pages", project=pid, changes={PAGE: "Make it rougher."})
+        assert json.loads(text) == {"pages": {PAGE: "changes_requested"}}
         await call("update_notes", project=pid, text="r1 is a pun", page=PAGE)
         _, text = await call("start_pages", project=pid, pages=[PAGE], worker="page-002b")
         start = json.loads(text)

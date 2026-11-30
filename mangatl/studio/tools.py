@@ -197,9 +197,9 @@ def build(studio: Studio) -> MCPServer:
         worker: str = "",
     ) -> list:
         """The page as an image. layer: "original", "cleaned" (text removed, nothing drawn),
-        "rendered", or "review" (original beside rendered at a reviewing size, the regions that
-        need a look boxed: red problem, orange hint, blue untranslated; overlay_regions and
-        max_side don't apply). overlay_regions: each region's box, reading order and id,
+        "rendered", or "review" (original beside rendered at a reviewing size: every region boxed
+        on the original, the ones that need a look on the rendered side: red problem, orange hint,
+        blue untranslated; overlay_regions and max_side don't apply). overlay_regions: each region's box, reading order and id,
         coloured by outcome (green fit, orange too small, red doesn't fit, blue untranslated,
         purple original kept), and a ruler in page pixels."""
 
@@ -500,16 +500,24 @@ def build(studio: Studio) -> MCPServer:
         return _json(call("release_pages", project, worker, next(iter(reports), None), run))
 
     @tool
-    def review_page(
-        project: str, page: str, verdict: str, notes: str = "", worker: str = "coordinator"
+    def review_pages(
+        project: str,
+        approved: list[str] | None = None,
+        changes: dict[str, str] | None = None,
+        worker: str = "coordinator",
     ) -> str:
-        """The coordinator's verdict on a page: "approved", or "changes_requested" with notes saying
-        what to change (the next worker on the page gets them from start_pages)."""
+        """The coordinator's verdicts, any number of pages in one call: `approved` pages, and
+        `changes` {page: what to change} (the next worker on the page gets it from start_pages)."""
+        pages = [*(approved or []), *(changes or {})]
 
         def run(p: StudioProject) -> dict:
-            return {**p.review(page, worker, verdict, notes), "summary": f"{verdict}: {notes[:150]}"}
+            states = p.review(approved or [], changes or {}, worker)
+            return {
+                "pages": states,
+                "summary": f"approved {len(approved or [])}, changes {len(changes or {})}",
+            }
 
-        return _json(call("review_page", project, worker, page, run))
+        return _json(call("review_pages", project, worker, pages[0] if len(pages) == 1 else None, run))
 
     @tool
     def export_project(project: str, cbz: bool = False, worker: str = "coordinator") -> str:

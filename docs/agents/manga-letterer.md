@@ -1,6 +1,6 @@
 ---
 name: manga-letterer
-description: Letters a batch of already translated manga pages in the mangatl studio: presets, sizes, line breaks, placement, cleaning touch-ups, visual checks. Use one per scene or 4-6 pages.
+description: Letters a batch of already translated manga pages in the mangatl studio: presets, sizes, line breaks, placement, cleaning touch-ups, visual checks. Use one per scene or 6-8 pages.
 tools: mcp__mangatl-studio__get_playbook, mcp__mangatl-studio__start_pages, mcp__mangatl-studio__get_page, mcp__mangatl-studio__view_page, mcp__mangatl-studio__view_regions, mcp__mangatl-studio__set_translations, mcp__mangatl-studio__preview_region, mcp__mangatl-studio__fix_regions, mcp__mangatl-studio__release_pages
 model: sonnet
 ---

@@ -2,7 +2,6 @@
 
 import dataclasses
 import math
-import re
 from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 
 import cv2
@@ -17,7 +16,6 @@ from mangatl.common.image_utils import estimate_glyph_size
 from mangatl.common.log import log_message
 from mangatl.common.scaling import scale_font_size, scale_scalar
 from mangatl.detect.tilt import compute_effective_tilt_angle
-from mangatl.ocr.line_ocr import script_ratios
 from mangatl.settings import FONTS_DIR, Settings
 from mangatl.typeset import sfx_labels
 from mangatl.typeset.fonts import find_font_variants, get_cap_height_ratio
@@ -806,33 +804,20 @@ def _render_action(bubble: dict[str, Any], text: str) -> str:
     """How to handle one region's translation:
     - "ocr_failed": nothing to draw and the text couldn't be read: its lettering goes back;
     - "invalid": nothing to draw (the region stays cleaned);
-    - "keep_original": outside text left as drawn: its translation repeats the source, or its
-      read is junk (speed lines or art the detector took for lettering); and sound effects that
-      get a label beside the artist's lettering (typeset.sfx_labels);
+    - "keep_original": outside text left as drawn: its translation repeats the source; and sound
+      effects that get a label beside the artist's lettering (typeset.sfx_labels). A read that
+      looks like junk ("h" for わ) is no reason: the translation is the agent's, and art the
+      detector took for lettering is dismissed;
     - "render"."""
     ocr_text = (bubble.get("ocr_text") or "").strip()
     trimmed = (text or "").strip()
     if not trimmed:
         return "ocr_failed" if ocr_text.upper() == "[OCR FAILED]" else "invalid"
-    if (
-        bubble.get("is_outside_text")
-        and "original_crop_pil" in bubble
-        and (ocr_text == trimmed or _junk_read(ocr_text))
-    ):
+    if bubble.get("is_outside_text") and "original_crop_pil" in bubble and ocr_text == trimmed:
         return "keep_original"
     if bubble.get("_sfx_label"):  # label mode only
         return "keep_original"
     return "render"
-
-
-def _junk_read(ocr: str) -> bool:
-    """An outside-text "read" with no Japanese and at most 3 letters is speed lines or
-    artwork the detector mistook for lettering ("H")."""
-    t = re.sub(r"^\[(OSB|Bubble)\]\s*", "", ocr or "").strip()
-    if not t or t.startswith("["):
-        return False
-    _, kana, han = script_ratios(t)
-    return kana + han == 0 and sum(c.isalnum() for c in t) <= 3 and not set(t) <= set("!?.…")
 
 
 def _paint_osb_fills(
