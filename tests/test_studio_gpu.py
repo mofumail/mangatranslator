@@ -141,7 +141,12 @@ def test_an_agent_translates_a_page_over_mcp(tmp_path):
                 "preset": "shout",
                 "align": "left",
             }
+            result, text = await call("release_pages", project=pid, worker="page-002", reports={PAGE: "done"})
+            assert result.is_error and "look at" in text  # restyled after its last look
+            await call("view_page", project=pid, page=PAGE, layer="review", worker="page-002")
             await call("release_pages", project=pid, worker="page-002", reports={PAGE: "done"})
+            _, text = await call("get_script", project=pid, source=False)
+            assert "→" not in text and next(t for t in translations.values() if t) in text  # English alone
             await workflow(call, pid, list(translations))
             return {**info, "same_as_harness": same}
 
@@ -161,6 +166,10 @@ def test_an_agent_translates_a_page_over_mcp(tmp_path):
         page = start["pages"][PAGE]
         assert page["state"] == "in_progress" and page["reviews"][-1]["notes"] == "Make it rougher."
         assert start["page_notes"] == {PAGE: "r1 is a pun"}
+        await call("view_page", project=pid, page=PAGE, layer="review")  # anonymous: not its look
+        result, text = await call("release_pages", project=pid, worker="page-002b", reports={PAGE: "x"})
+        assert result.is_error and 'worker="page-002b"' in text  # the refusal names the call to make
+        await call("view_page", project=pid, page=PAGE, layer="review", worker="page-002b")
         await call("release_pages", project=pid, worker="page-002b", reports={PAGE: "rougher now"})
         _, text = await call("get_page", project=pid, page=PAGE)
         assert [r["text"] for r in json.loads(text)["reports"]] == ["done", "rougher now"]

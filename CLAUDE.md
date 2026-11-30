@@ -62,7 +62,14 @@ uv run python eval/rebuild_check.py eval/runs/X                                 
   page can be compared pixel for pixel with the harness output; `ref-grow` covers
   `grow_short_text`.
 - Lettering decisions belong to the agent, as to a professional letterer: the studio measures and
-  fits sizes, it doesn't choose presets or stack letters on its own (`LetterStyle.layout`).
+  fits sizes, it doesn't choose presets or stack letters on its own (`LetterStyle.layout`). A
+  bubble keeps the agent's `\n` lines as written (`RenderingConfig.keep_line_breaks`) and only
+  wraps them further when they don't fit at the minimum size, reported as `line breaks re-wrapped`;
+  text on the art wraps inside long lines (run 5's one-utterance-per-line blocks).
+- Prose quality (#37): the playbook treats `~N` as room, not a cap, and problem messages put
+  rebreaking and room before cutting words (cuts made run 6 stiff). An editor reads the English
+  alone (`get_script(source=false)`). `release_pages` refuses a page the worker hasn't viewed
+  since its last change (activity log, `StudioProject._checked`).
 - skia's bundled fontconfig prints "Fontconfig error" lines at start; entry points call
   `mangatl.typeset.fontconfig.start_fontconfig_quietly()` first. Never pipe fd 2 through a Python
   thread (it deadlocks on the GIL).
@@ -74,8 +81,9 @@ uv run python eval/rebuild_check.py eval/runs/X                                 
 ## Layout
 - `mangatl/studio/`: workspace.py (projects, drafts, renders with outcomes, batch claims, reviews,
   glossary, chapter and page notes, script, export, the agent's images), tools.py (MCP tools),
-  web.py + static/ (inspector UI), playbook.md (split by role: coordinator, translator,
-  letterer); `docs/agents/` (Claude Code agent definitions for the translator and letterers)
+  web.py + static/ (inspector UI), playbook.md (split by role: coordinator, translator, editor,
+  letterer); `docs/agents/` (Claude Code agent definitions for the translator, editor and
+  letterers)
 - `mangatl/pipeline/stages.py` (the stage API), `draft.py` (drafting a file, long strips cut into
   sections), `stored.py` (stages on a stored page), `regions.py` (regions edited by hand: text on
   the art added, split or merged as drafting would have found it; cleaning touch-ups)

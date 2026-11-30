@@ -216,6 +216,7 @@ def _text_render_config(config: Settings, sizes: _RenderSizes, is_outside_text: 
         vertical_font_size_mult=style.vertical_font_size,
         synthetic_styles=ts.synthetic_styles,
         em_dash=ts.em_dash,
+        keep_line_breaks=not is_outside_text,
     )
 
 

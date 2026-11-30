@@ -45,7 +45,11 @@ def test_problems_an_agent_must_fix():
     assert "minimum font size" in str(_problem(region(outcome="below_min_font")))
     assert "Japanese lettering was put back" in str(_problem(region(outcome="kept_original_no_fit")))
     assert _problem(region(outcome="kept_original")) is None  # on purpose (a labelled SFX)
-    assert str(_problem(region(kind="bubble", font_size=10))).startswith("small text")
+    small = str(_problem(region(kind="bubble", font_size=10)))
+    assert small.startswith("small text") and "line breaks" not in small
+    broken = str(_problem(region(kind="bubble", font_size=10, translation="ONE\nTWO")))
+    assert "line breaks" in broken  # kept as written: fewer breaks before fewer words
+    assert "re-wrapped" in str(_problem(region(kind="bubble"), rewrapped=True))
     assert _problem(region(kind="outside", font_size=10)) is None  # its cap is only a ceiling
 
 
@@ -132,6 +136,10 @@ def test_each_role_reads_its_own_part_of_the_playbook():
     assert "## Letterer" in letterer and "## Lettering" in letterer and "## Reading the outcomes" in letterer
     assert "## Translator" not in letterer and "## Coordinator" not in letterer
     assert len(letterer) < 0.8 * len(full) and len(translator) < 0.6 * len(full)
+    editor = playbook("editor")  # text only: how English reads, not how it is lettered
+    assert "## Editor" in editor and "## Natural English" in editor and "## Natural English" in translator
+    assert "## Natural English" not in letterer and "## Lettering" not in editor
+    assert len(editor) < 0.4 * len(full)
 
 
 def test_the_tool_list_is_lean():
@@ -228,3 +236,26 @@ def test_the_consistency_pass_reads_a_sentence_across_linked_bubbles_and_line_br
         ("001", "r1+r2", "トルティヤーノ様", "Mister Tortiyano!"),
         ("001", "r3", "毒だ", "It's nerve poison"),
     ]
+
+
+def test_a_page_is_released_only_after_a_look_since_the_last_change():
+    """Run 6: a letterer lettered six pages and never looked at one of them."""
+    import threading
+    from types import SimpleNamespace
+
+    from mangatl.studio.workspace import StudioProject
+
+    def entry(tool, page="001.jpg", worker="w1", ok=True):
+        return {"tool": tool, "page": page, "worker": worker, "ok": ok}
+
+    def checked(*entries):
+        p = SimpleNamespace(lock=threading.RLock(), activity=list(entries))
+        return StudioProject._checked(p, "001.jpg", "w1")  # type: ignore[arg-type]
+
+    assert not checked()
+    assert not checked(entry("set_translations"))
+    assert checked(entry("view_page"), entry("set_translations"), entry("view_page"))
+    assert not checked(entry("view_page"), entry("fix_regions"))
+    assert not checked(entry("set_translations"), entry("view_page", worker="w2"))
+    assert not checked(entry("set_translations"), entry("view_page", page="002.jpg"))
+    assert checked(entry("view_page"), entry("set_translations", ok=False))
