@@ -22,7 +22,6 @@ from mangatl.clean.glyph_mask import (
     verified_glyph_box,
 )
 from mangatl.clean.page_glyph_map import PageGlyphMap
-from mangatl.common.exceptions import CancellationError
 from mangatl.common.image_utils import (
     cv2_to_pil,
     pil_to_cv2,
@@ -811,8 +810,6 @@ def prepare_outside_text_work(
                         confidence=_recovery_confidence(osb_confidence),
                         rejected_results=rejected,
                     )
-                except CancellationError:
-                    raise
                 except Exception as e:
                     # The OSB model's own results are still usable
                     log_message(f"Missed OSB text recovery failed: {e}", always_print=True)

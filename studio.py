@@ -59,8 +59,8 @@ def main() -> None:
     try:
         uvicorn.run(build_app(studio), host=args.host, port=args.port, log_level="warning")
     finally:
+        engine.close()  # drafts stopped first: nothing writes after the checkpoint
         close_projects()  # each project file self-contained again
-        engine.close()
 
 
 if __name__ == "__main__":

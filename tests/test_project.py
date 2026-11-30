@@ -116,6 +116,31 @@ def test_masks_and_patches_round_trip(project):
     assert img.mode == "RGBA" and np.array_equal(np.asarray(img), np.asarray(base))
 
 
+def test_a_batch_writes_its_blobs_with_the_next_commit_or_not_at_all(project):
+    pid = "ch1/001.jpg"
+    gray = Image.fromarray(np.full((8, 8, 4), (90, 90, 90, 255), np.uint8), "RGBA")  # opaque gray
+    with project.batch():
+        ref = blobs.put_image(project, gray)
+        assert project.has_blob(ref.blob)  # this thread sees its pending blob ...
+        seen_elsewhere = []
+        t = threading.Thread(target=lambda: seen_elsewhere.append(project.has_blob(ref.blob)))
+        t.start()
+        t.join()
+        assert seen_elsewhere == [False]  # ... no other thread does before the commit
+        doc = project.load_page(pid).model_dump(mode="json")
+        project.apply(pid, oplog.set_op(doc, ("regions", "r1", "translation"), "x"))
+    back = blobs.get_image(project, ref)  # stored as L, read back as the RGBA it was
+    assert back.mode == "RGBA" and np.array_equal(np.asarray(back), np.asarray(gray))
+
+    lost = Image.fromarray(np.full((5, 5), 7, np.uint8), "L")
+    with pytest.raises(Exception):
+        with project.batch():
+            sha = blobs.put_image(project, lost).blob
+            project.apply(pid, [oplog.Op(("regions", "r1", "kind"), "bubble", "nonsense")])  # rolls back
+    assert not project.has_blob(sha)
+    assert blobs.put_image(project, lost).blob == sha and project.has_blob(sha)  # the memo re-encodes it
+
+
 def test_parallel_pages_write_concurrently(tmp_path):
     project = Project(tmp_path / "p.mtl")
 

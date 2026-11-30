@@ -26,7 +26,7 @@ from mangatl.clean.bubbles import clean_speech_bubbles, inpaints_colored_bubbles
 from mangatl.clean.outside_text import paint_pending_osb_fills, process_outside_text
 from mangatl.clean.page_glyph_map import PageGlyphMap
 from mangatl.common.cancellation import CancellationManager, raise_if_manager_cancelled
-from mangatl.common.exceptions import CancellationError, CleaningError
+from mangatl.common.exceptions import CleaningError
 from mangatl.common.image_utils import cv2_to_pil, pil_to_cv2, upscaler_for
 from mangatl.common.log import log_message
 from mangatl.detect.bubbles import detect_panels, detect_speech_bubbles
@@ -78,8 +78,6 @@ def _clean_speech_bubbles_for_page(
     except CleaningError as e:
         log_message(f"Cleaning failed: {e}", always_print=True)
         return fallback_cv_image.copy(), []
-    except CancellationError:
-        raise
     except Exception as e:
         log_message(f"Error during cleaning: {e}", always_print=True)
         return fallback_cv_image.copy(), []

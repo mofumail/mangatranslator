@@ -13,7 +13,6 @@ from PIL import Image
 from mangatl.clean.glyph_mask import THRESHOLD as GLYPH_THRESHOLD
 from mangatl.clean.inpainting import make_inpainter
 from mangatl.clean.page_glyph_map import PageGlyphMap
-from mangatl.common.exceptions import CancellationError
 from mangatl.common.log import log_message
 from mangatl.detect.outside_text import (
     OSB_EXPANSION_PX,
@@ -768,8 +767,6 @@ def _try_model_inpaint(
             strict_mask_clipping=True,
             composite_clip_bbox=composite_clip_bbox,
         )
-    except CancellationError:
-        raise
     except Exception as e:
         return None, f"inpainting error: {e}"
     if inpainted_image is image:
@@ -932,8 +929,6 @@ def finish_outside_text_work(
         )
         return current_image, outside_text_data
 
-    except CancellationError:
-        raise
     except Exception as e:
         log_message(
             f"Error during outside text inpainting: {e}",

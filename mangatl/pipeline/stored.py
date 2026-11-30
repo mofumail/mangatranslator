@@ -6,9 +6,9 @@
     stages.typeset(w); image = stages.render(w)
     save(project, "ch1/002.jpg", w, ran={"ocr", "translate"}, region_ids=["r7"])
 
-`save` records the differences from the stored document as one group of operations (undoable,
-statuses following what changed). The images a stage needs and the document doesn't hold are
-rebuilt on load: the OCR crops (from the work image, masks and boxes, as prepare() cut them)
+`save` records the differences from the stored document as one group of operations (statuses
+following what changed). The images a stage needs and the document doesn't hold are rebuilt on
+load: the OCR crops (from the work image, masks and boxes, as prepare() cut them)
 and the outside-text line OCR's page.
 """
 
