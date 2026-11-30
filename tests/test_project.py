@@ -1,4 +1,4 @@
-"""Page documents: the operation log, undo, conflicts, staleness, proposals, blobs."""
+"""Page documents: the operation log, staleness, blobs."""
 
 import copy
 import threading
@@ -47,40 +47,17 @@ def project(tmp_path):
     p.close()
 
 
-def test_edit_marks_downstream_stale_and_undo_restores(project):
+def test_edit_marks_downstream_stale_and_is_logged(project):
     doc = project.load_page("ch1/001.jpg").model_dump(mode="json")
-    ops = oplog.set_op(doc, ("regions", "r1", "ocr"), "fixed")
-    gid = project.apply("ch1/001.jpg", ops, label="fix OCR")
+    ops = oplog.set_op(doc, ("regions", "r1", "ocr"), "fixed", author="agent")
+    project.apply("ch1/001.jpg", ops, author="agent", label="fix OCR")
     r1 = project.load_page("ch1/001.jpg").region("r1")
     assert r1.ocr == "fixed"
-    assert r1.status == {"detect": "done", "ocr": "user", "translate": "stale", "typeset": "stale"}
-    project.undo_group(gid)
-    r1 = project.load_page("ch1/001.jpg").region("r1")
-    assert r1.ocr == "src1" and r1.status["translate"] == "done" and r1.status["ocr"] == "done"
-
-
-def test_undo_one_operation_of_many(project):
-    pid = "ch1/001.jpg"
-    doc = project.load_page(pid).model_dump(mode="json")
-    project.apply(pid, oplog.set_op(doc, ("regions", "r1", "translation"), "A"))
-    doc = project.load_page(pid).model_dump(mode="json")
-    project.apply(pid, oplog.set_op(doc, ("regions", "r2", "translation"), "B"))
-    first = project.history(pid)[1]["id"]
-    seq = project.group_ops(first)[0][0]
-    project.undo_op(seq)  # only the r1 change, the later r2 change stays
-    page = project.load_page(pid)
-    assert page.region("r1").translation == "en1" and page.region("r2").translation == "B"
-
-
-def test_undo_conflicts_with_later_change(project):
-    pid = "ch1/001.jpg"
-    doc = project.load_page(pid).model_dump(mode="json")
-    gid = project.apply(pid, oplog.set_op(doc, ("regions", "r1", "translation"), "A"))
-    doc = project.load_page(pid).model_dump(mode="json")
-    project.apply(pid, oplog.set_op(doc, ("regions", "r1", "translation"), "B"))
-    with pytest.raises(oplog.Conflict):
-        project.undo_group(gid)
-    assert project.load_page(pid).region("r1").translation == "B"  # untouched
+    assert r1.status == {"detect": "done", "ocr": "done", "translate": "stale", "typeset": "stale"}
+    history = project.region_history("ch1/001.jpg", "r1")
+    assert [(h["field"], h["old"], h["new"], h["author"]) for h in history if h["field"] == "ocr"] == [
+        ("ocr", "src1", "fixed", "agent")
+    ]
 
 
 def test_region_ids_are_stable_when_order_and_membership_change(project):
@@ -93,7 +70,7 @@ def test_region_ids_are_stable_when_order_and_membership_change(project):
     ops += oplog.set_op(doc, ("regions", "r1", "order"), 1)
     ops += oplog.set_op(doc, ("regions", "r2", "order"), 2)
     ops += oplog.set_op(doc, ("next_region",), 4)
-    gid = project.apply(pid, ops)
+    project.apply(pid, ops)
     doc = project.load_page(pid).model_dump(mode="json")
     project.apply(pid, oplog.set_op(doc, ("regions", "r2", "translation"), "kept"))
     page = project.load_page(pid)
@@ -103,30 +80,6 @@ def test_region_ids_are_stable_when_order_and_membership_change(project):
     project.apply(pid, oplog.set_op(doc, ("regions", "r1"), None))
     page = project.load_page(pid)
     assert {r.id for r in page.regions} == {"r2", "r3"} and page.region("r2").translation == "kept"
-    with pytest.raises(oplog.Conflict):  # the order change of r1 can't be undone: r1 is gone
-        project.undo_group(gid)
-
-
-def test_proposals_are_accepted_or_rejected_per_operation(project):
-    pid = "ch1/001.jpg"
-    doc = project.load_page(pid).model_dump(mode="json")
-    ops = [
-        oplog.Op(("regions", "r1", "translation"), "en1", "P1"),
-        oplog.Op(("regions", "r2", "translation"), "en2", "P2"),
-    ]
-    gid = project.propose(pid, ops)
-    assert project.load_page(pid).region("r1").translation == "en1"  # not applied yet
-    (s1, _), (s2, _) = project.group_ops(gid)
-    project.accept(gid, [s1])
-    project.reject(gid, [s2])
-    page = project.load_page(pid)
-    assert page.region("r1").translation == "P1" and page.region("r2").translation == "en2"
-    assert project.history(pid)[-1]["status"] == "applied"
-    # a proposal made against an older state is refused
-    gid = project.propose(pid, [oplog.Op(("regions", "r2", "translation"), "stale value", "P3")])
-    with pytest.raises(oplog.Conflict):
-        project.accept(gid)
-    del doc
 
 
 def test_invalid_edits_are_rejected_atomically(project):
@@ -134,7 +87,7 @@ def test_invalid_edits_are_rejected_atomically(project):
     with pytest.raises(Exception):
         project.apply(pid, [oplog.Op(("regions", "r1", "kind"), "bubble", "nonsense")])
     assert project.load_page(pid).region("r1").kind == "bubble"
-    assert len(project.history(pid)) == 1
+    assert project.region_history(pid, "r1") == []
 
 
 def test_masks_and_patches_round_trip(project):
@@ -163,6 +116,31 @@ def test_masks_and_patches_round_trip(project):
     assert img.mode == "RGBA" and np.array_equal(np.asarray(img), np.asarray(base))
 
 
+def test_a_batch_writes_its_blobs_with_the_next_commit_or_not_at_all(project):
+    pid = "ch1/001.jpg"
+    gray = Image.fromarray(np.full((8, 8, 4), (90, 90, 90, 255), np.uint8), "RGBA")  # opaque gray
+    with project.batch():
+        ref = blobs.put_image(project, gray)
+        assert project.has_blob(ref.blob)  # this thread sees its pending blob ...
+        seen_elsewhere = []
+        t = threading.Thread(target=lambda: seen_elsewhere.append(project.has_blob(ref.blob)))
+        t.start()
+        t.join()
+        assert seen_elsewhere == [False]  # ... no other thread does before the commit
+        doc = project.load_page(pid).model_dump(mode="json")
+        project.apply(pid, oplog.set_op(doc, ("regions", "r1", "translation"), "x"))
+    back = blobs.get_image(project, ref)  # stored as L, read back as the RGBA it was
+    assert back.mode == "RGBA" and np.array_equal(np.asarray(back), np.asarray(gray))
+
+    lost = Image.fromarray(np.full((5, 5), 7, np.uint8), "L")
+    with pytest.raises(Exception):
+        with project.batch():
+            sha = blobs.put_image(project, lost).blob
+            project.apply(pid, [oplog.Op(("regions", "r1", "kind"), "bubble", "nonsense")])  # rolls back
+    assert not project.has_blob(sha)
+    assert blobs.put_image(project, lost).blob == sha and project.has_blob(sha)  # the memo re-encodes it
+
+
 def test_parallel_pages_write_concurrently(tmp_path):
     project = Project(tmp_path / "p.mtl")
 
@@ -182,20 +160,16 @@ def test_parallel_pages_write_concurrently(tmp_path):
     assert reopened.load_page("003.jpg").region("r2").translation == "en2"
 
 
-def test_capture_checks_every_region_key_typesetting_reads():
-    """capture's round-trip check compares READ_KEYS; a key typesetting starts reading must be
-    added there (and to the page document), or rebuilt pages could silently differ."""
-    import ast
+def test_the_round_trip_checks_every_region_key_typesetting_reads():
+    """The round-trip check (tests/roundtrip.py) compares READ_KEYS; a key typesetting starts
+    reading must be added there (and to the page document), or rebuilt pages could silently
+    differ."""
     import re
     from pathlib import Path
 
+    from tests.roundtrip import READ_KEYS as read_keys
+
     root = Path(__file__).resolve().parent.parent / "mangatl"
-    tree = ast.parse((root / "project/capture.py").read_text())
-    read_keys = next(
-        ast.literal_eval(node.value)
-        for node in tree.body
-        if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == "READ_KEYS"
-    )
     pattern = re.compile(r'\b(?:bubble|item|b)(?:\.get\(|\.pop\(|\[)"(\w+)"|"(\w+)" in (?:bubble|item|b)\b')
     used = set()
     for f in ("typeset/page.py", "typeset/sfx_labels.py", "clean/outside_text.py"):
@@ -248,9 +222,6 @@ def test_diff_records_changes_by_region_with_statuses():
     assert got["r1"]["ocr"] == "better read"
     assert got["r1"]["status"] == {"detect": "done", "ocr": "done", "translate": "stale", "typeset": "stale"}
     assert got["r2"]["status"]["translate"] == "done" and got["r2"]["status"]["typeset"] == "done"
-    # the whole thing undoes as a group
-    oplog.undo(doc, ops)
-    assert doc == old
     assert oplog.diff(old, copy.deepcopy(old)) == []
 
 

@@ -7,7 +7,6 @@ from PIL import Image
 from scipy.ndimage import distance_transform_edt
 
 from mangatl.common.caching import get_cache
-from mangatl.common.cancellation import raise_if_cancelled
 from mangatl.common.log import log_message
 from mangatl.engine import Model
 
@@ -309,7 +308,6 @@ class _CropInpainter:
         self.verbose = verbose
 
         self.models = models
-        self.DEVICE = models.device
         self.cache = get_cache()
 
     def _generate_patch(
@@ -369,24 +367,6 @@ class _CropInpainter:
                     y1 = max(0, img_h - target_h)
 
         return x1, y1, x2, y2
-
-    def _compute_luminance_stats(self, image_np: np.ndarray, mask_np: np.ndarray) -> tuple[float, float]:
-        """Compute mean and std of luminance (LAB L channel) for masked pixels.
-
-        Args:
-            image_np: RGB image array (H, W, 3), uint8
-            mask_np: Boolean mask where True = pixels to include
-
-        Returns:
-            (mean, std) of L channel values (0-255 scale, cv2 LAB)
-        """
-        if not np.any(mask_np):
-            return 127.5, 30.0  # Neutral fallback
-
-        lab = cv2.cvtColor(image_np, cv2.COLOR_RGB2LAB)
-        l_values = lab[:, :, 0][mask_np].astype(np.float32)
-
-        return float(np.mean(l_values)), float(np.std(l_values)) + 1e-6
 
     def _prepare_image_for_inference(
         self,
@@ -602,7 +582,6 @@ class _CropInpainter:
             log_message("  - Running inference...", verbose=verbose)
 
             with self.models.use(self.model) as net:
-                raise_if_cancelled()  # Jobs queued for the GPU skip their inference
                 generated_patch_pil = self._generate_patch(
                     net,
                     inference_image,
@@ -613,7 +592,6 @@ class _CropInpainter:
                     verbose,
                 )
 
-            raise_if_cancelled()  # An interrupted run returns a half-denoised patch
             if (inference_w, inference_h) != (width, height):
                 patch_pil = generated_patch_pil.resize((width, height), Image.Resampling.LANCZOS)
             else:

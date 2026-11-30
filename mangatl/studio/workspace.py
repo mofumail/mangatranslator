@@ -25,6 +25,7 @@ import re
 import threading
 import time
 from collections import OrderedDict, defaultdict
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -612,24 +613,11 @@ class StudioProject:
         )
         self._drafted(page_id)
         self._may_edit(page_id, worker)
+        linked = [r for group in links or [] for r in group]
         with self._page_locks[page_id]:
             w = self.work(page_id)
             ids = [item["region_id"] for item in w.ordered]
-            if order is not None and sorted(order) != sorted(ids):
-                missing, extra = set(ids) - set(order), set(order) - set(ids)
-                raise StudioError(
-                    f"{page_id}: give every region once; missing {sorted(missing)}, unknown {sorted(extra)}"
-                )
-            linked = [r for group in links or [] for r in group]
-            unknown = [r for r in [*regions, *translations, *styles, *speakers, *linked] if r not in ids]
-            if unknown:
-                raise StudioError(f"no translatable region {unknown} on {page_id}; its regions: {ids}")
-            for rid, fields in regions.items():
-                extra = set(fields) - REGION_FIELDS
-                if extra:
-                    raise StudioError(
-                        f"{rid}: unknown fields {sorted(extra)}; allowed: {sorted(REGION_FIELDS)}"
-                    )
+            _check_edit(page_id, ids, order, regions, [*regions, *translations, *styles, *speakers, *linked])
             new_styles = {
                 rid: self._merged_style(w.ordered[ids.index(rid)], st) for rid, st in styles.items()
             }
@@ -643,52 +631,21 @@ class StudioProject:
                 w.ordered = [w.ordered[k] for k in pick]
                 w.translations = [w.translations[k] for k in pick]
                 w.ocr_texts = [w.ocr_texts[k] for k in pick]
-                ids = list(order)
-            ran: set[str] = {"typeset"}
-            for rid, fields in regions.items():
-                item = w.ordered[ids.index(rid)]
-                for key in ("speaker", "dismissed", "link"):
-                    if key in fields:
-                        _set_field(item, key, fields[key])
-                if "source" in fields:
-                    text = (fields["source"] or "").strip()
-                    w.ocr_texts[ids.index(rid)] = text
-                    item["ocr_text"] = text
-                    item.pop("ocr_alt", None)  # the doubt is settled
-                    ran.add("ocr")
+            at = {item["region_id"]: k for k, item in enumerate(w.ordered)}
+            ran = _apply_regions(w, at, regions)
             for rid, name in speakers.items():
-                _set_field(w.ordered[ids.index(rid)], "speaker", name)
+                _set_field(w.ordered[at[rid]], "speaker", name)
             for group in links or []:
                 for rid in group:
-                    _set_field(w.ordered[ids.index(rid)], "link", "+".join(group) if len(group) > 1 else None)
+                    _set_field(w.ordered[at[rid]], "link", "+".join(group) if len(group) > 1 else None)
             for rid, text in translations.items():
-                w.translations[ids.index(rid)] = text.strip()
+                w.translations[at[rid]] = text.strip()
             if translations:
                 ran.add("translate")
             for rid, st in new_styles.items():
-                _set_style(w.ordered[ids.index(rid)], st)
+                _set_style(w.ordered[at[rid]], st)
             changed = list(dict.fromkeys([*regions, *linked, *speakers, *translations, *new_styles]))
-            kinds = [
-                k
-                for k, v in (
-                    ("order", order),
-                    ("regions", regions),
-                    ("text", translations or new_styles or speakers),
-                )
-                if v
-            ]
-            labels = {
-                "order": f"reading order by {worker}",
-                "regions": f"regions annotated by {worker}",
-                "text": f"{'translations' if translations else 'styles'} by {worker}",
-            }
-            label = (
-                labels[kinds[0]]
-                if len(kinds) == 1
-                else labels["text"]
-                if not kinds
-                else f"script by {worker}"
-            )
+            label = _edit_label(worker, order, regions, bool(translations), bool(new_styles or speakers))
             self._commit(page_id, w, worker, label, ran, None if order is not None else changed)
         return self.page_info(page_id, only=None if order is not None else changed)
 
@@ -831,74 +788,24 @@ class StudioProject:
         self._may_edit(page_id, worker)
         with self._page_locks[page_id]:
             w = self.work(page_id)
-            size = w.image.size
-            outside = {i["region_id"]: i for i in w.outside}
+            plan = _RegionPlan.of(page_id, w, add, split, merge, clean)
             ordered = {item["region_id"]: k for k, item in enumerate(w.ordered)}
-
-            def boxes(values: list, where: str) -> list:
-                try:
-                    return [edit.check_box(b, size) for b in values]
-                except (TypeError, ValueError) as e:
-                    raise StudioError(f"{page_id} {where}: {e}") from e
-
-            def on_art(rid: str, where: str) -> None:
-                if rid not in outside:
-                    kind = "a bubble" if rid in ordered else "not a region of this page"
-                    raise StudioError(
-                        f"{page_id} {where}: {rid} is {kind}; only text on the art (kind outside) "
-                        "can be split or merged (bubbles of one sentence: link them)"
-                    )
-
-            added = boxes(add, "add")
-            splits = {}
-            for rid, parts in split.items():
-                on_art(rid, "split")
-                if len(parts) < 2:
-                    raise StudioError(f"{page_id} split {rid}: give two or more boxes")
-                splits[rid] = boxes(parts, f"split {rid}")
-            merges = []
-            for group in merge:
-                for rid in group:
-                    on_art(rid, "merge")
-                if len(set(group)) < 2:
-                    raise StudioError(f"{page_id} merge: give two or more regions per group")
-                bounds = [_bounds(outside[r]) for r in group]
-                union = (
-                    min(b[0] for b in bounds),
-                    min(b[1] for b in bounds),
-                    max(b[2] for b in bounds),
-                    max(b[3] for b in bounds),
-                )
-                merges.append((list(group), boxes([union], "merge")))
-            # an added box takes over the text-on-art regions mostly inside it (a fragment)
-            taken = [rid for rid, item in outside.items() if any(_inside(_bounds(item), b) for b in added)]
-            used = [*taken, *splits, *(r for g, _ in merges for r in g)]
-            if len(used) != len(set(used)):
-                raise StudioError(f"{page_id}: a region can be added over, split or merged once per call")
-            cleans = boxes(clean, "clean")
-
             replaced = {}
-            for rid in used:
+            for rid in plan.used:
                 k = ordered.get(rid)
                 if k is not None:
                     text = w.translations[k] if k < len(w.translations) else ""
                     replaced[rid] = {"ocr": w.ordered[k].get("ocr_text") or "", "translation": text}
             new: list[str] = []
-            if added:
-                new += edit.add_text(w, added, remove=taken)
-            for rid, parts in splits.items():
+            if plan.added:
+                new += edit.add_text(w, plan.added, remove=plan.taken)
+            for rid, parts in plan.splits.items():
                 new += edit.add_text(w, parts, remove=[rid])
-            for group, union in merges:
+            for group, union in plan.merges:
                 new += edit.add_text(w, union, remove=group)
-            if cleans:
-                edit.clean_up(w, cleans)
-            what = [
-                f"{len(added)} added" if added else "",
-                f"{len(splits)} split" if splits else "",
-                f"{len(merges)} merged" if merges else "",
-                f"{len(cleans)} cleaned" if cleans else "",
-            ]
-            label = f"regions {', '.join(x for x in what if x)} by {worker}"
+            if plan.cleans:
+                edit.clean_up(w, plan.cleans)
+            label = f"regions {plan.summary()} by {worker}"
             self._commit(page_id, w, worker, label, {"detect", "clean", "ocr", "typeset"}, new)
         info = self.page_info(page_id, only=new)
         if replaced:
@@ -1059,64 +966,24 @@ class StudioProject:
                 for item in ordered
                 if not item.get("is_outside_text")
             }
-        outcomes = page.get("outcomes") or {}
-        links: dict[str, list[str]] = defaultdict(list)
+        view = _PageView(
+            outcomes=page.get("outcomes") or {},
+            links=defaultdict(list),
+            shapes=shapes,
+            glyphs=glyphs,
+            presets=config.typesetting.presets,
+            dialogue=dialogue,
+        )
         for item in ordered:
             if item.get("link"):
-                links[item["link"]].append(item["region_id"])
+                view.links[item["link"]].append(item["region_id"])
         regions, problems, hints = [], [], 0
         for n, (item, text, read) in enumerate(zip(ordered, translations, ocr, strict=True), 1):
-            rid = item["region_id"]
-            o = outcomes.get(rid, {})
-            region = {
-                "id": rid,
-                "order": n,
-                "kind": "outside" if item.get("is_outside_text") else "bubble",
-                "bbox": [int(v) for v in item["bbox"]],
-                "ocr": read,
-                "ocr_alt": item.get("ocr_alt"),
-                "translation": text,
-                "outcome": "dismissed" if item.get("dismissed") else o.get("outcome", "empty"),
-                "font_size": o.get("font_size"),
-                "max_font": o.get("max_font"),
-            }
-            if item.get("panel_id") is not None:
-                region["panel"] = int(item["panel_id"])
-            if item.get("class"):
-                region["detected_as"] = item["class"]
-            if shapes.get(rid):
-                region["shape"] = shapes[rid]
-            source_size = _source_size(glyphs, item["bbox"])
-            if source_size:
-                region["source_size"] = source_size
-            for key in ("speaker", "dismissed"):
-                if item.get(key):
-                    region[key] = item[key]
-            if item.get("link"):
-                region["linked_with"] = [r for r in links[item["link"]] if r != rid]
-            for key in ("fill", "margin", "lines"):
-                if o.get(key) is not None:
-                    region[key] = o[key]
-            own = item.get("style")
-            style = resolve(own, config.typesetting.presets, region["kind"])
-            if style is not None:
-                region["preset"] = style.preset or ("outside" if region["kind"] == "outside" else "dialogue")
-            cap = o.get("max_font") or _size_cap(style, dialogue, source_size)
-            if region["kind"] == "bubble" and cap:
-                x1, y1, x2, y2 = region["bbox"]
-                region["fits"] = round(FITS_PER_AREA * (x2 - x1) * (y2 - y1) / cap**2)
-            if own:
-                region["style"] = own
-            problem = None if item.get("dismissed") else _problem(region, bool(o.get("rewrapped")))
-            if problem:
-                region["problem"] = problem
-                problems.append(f"{rid}: {problem}")
-            elif not item.get("dismissed"):
-                hint = _hint(region)
-                if hint:
-                    region["hint"] = hint
-                    hints += 1
-            if only is None or rid in only:
+            region = view.region(n, item, text, read)
+            if region.get("problem"):
+                problems.append(f"{region['id']}: {region['problem']}")
+            hints += "hint" in region
+            if only is None or region["id"] in only:
                 regions.append(region)
         dismissed = sum(1 for item in ordered if item.get("dismissed"))
         info = {
@@ -1420,6 +1287,123 @@ def _inside(box, outer, share: float = TAKEN_OVER) -> bool:
     return ix * iy >= share * area
 
 
+@dataclass
+class _RegionPlan:
+    """fix_regions' changes, checked: boxes on the page, only text on the art split or merged,
+    each region changed once."""
+
+    added: list
+    splits: dict[str, list]
+    merges: list[tuple[list[str], list]]
+    taken: list[str]  # text-on-art regions an added box takes over (mostly inside it)
+    cleans: list
+
+    @classmethod
+    def of(cls, page_id: str, w, add: list, split: dict, merge: list, clean: list) -> _RegionPlan:
+        from mangatl.pipeline import regions as edit
+
+        size = w.image.size
+        outside = {i["region_id"]: i for i in w.outside}
+        ordered = {item["region_id"] for item in w.ordered}
+
+        def boxes(values: list, where: str) -> list:
+            try:
+                return [edit.check_box(b, size) for b in values]
+            except (TypeError, ValueError) as e:
+                raise StudioError(f"{page_id} {where}: {e}") from e
+
+        def on_art(rids, where: str) -> None:
+            for rid in rids:
+                if rid not in outside:
+                    kind = "a bubble" if rid in ordered else "not a region of this page"
+                    raise StudioError(
+                        f"{page_id} {where}: {rid} is {kind}; only text on the art (kind outside) "
+                        "can be split or merged (bubbles of one sentence: link them)"
+                    )
+
+        added = boxes(add, "add")
+        splits = {}
+        for rid, parts in split.items():
+            on_art([rid], "split")
+            if len(parts) < 2:
+                raise StudioError(f"{page_id} split {rid}: give two or more boxes")
+            splits[rid] = boxes(parts, f"split {rid}")
+        merges = []
+        for group in merge:
+            on_art(group, "merge")
+            if len(set(group)) < 2:
+                raise StudioError(f"{page_id} merge: give two or more regions per group")
+            bounds = [_bounds(outside[r]) for r in group]
+            union = tuple(f(b[k] for b in bounds) for k, f in enumerate((min, min, max, max)))
+            merges.append((list(group), boxes([union], "merge")))
+        taken = [rid for rid, item in outside.items() if any(_inside(_bounds(item), b) for b in added)]
+        plan = cls(added, splits, merges, taken, [])
+        if len(plan.used) != len(set(plan.used)):
+            raise StudioError(f"{page_id}: a region can be added over, split or merged once per call")
+        plan.cleans = boxes(clean, "clean")
+        return plan
+
+    @property
+    def used(self) -> list[str]:
+        """The regions replaced: taken over, split or merged."""
+        return [*self.taken, *self.splits, *(r for g, _ in self.merges for r in g)]
+
+    def summary(self) -> str:
+        counts = zip(
+            ("added", "split", "merged", "cleaned"), (self.added, self.splits, self.merges, self.cleans)
+        )
+        return ", ".join(f"{len(v)} {what}" for what, v in counts if v)
+
+
+def _check_edit(
+    page_id: str, ids: list[str], order: list[str] | None, regions: dict[str, dict], named: list[str]
+) -> None:
+    """Refuse an edit naming regions the page doesn't have, a reading order that doesn't give
+    every region once, or region fields that don't exist."""
+    if order is not None and sorted(order) != sorted(ids):
+        missing, extra = set(ids) - set(order), set(order) - set(ids)
+        raise StudioError(
+            f"{page_id}: give every region once; missing {sorted(missing)}, unknown {sorted(extra)}"
+        )
+    unknown = [r for r in named if r not in ids]
+    if unknown:
+        raise StudioError(f"no translatable region {unknown} on {page_id}; its regions: {ids}")
+    for rid, fields in regions.items():
+        extra = set(fields) - REGION_FIELDS
+        if extra:
+            raise StudioError(f"{rid}: unknown fields {sorted(extra)}; allowed: {sorted(REGION_FIELDS)}")
+
+
+def _edit_label(worker: str, order, regions, translations: bool, styled: bool) -> str:
+    """The history's name for an edit: what it changed, "script" when several kinds."""
+    kinds = [k for k, v in (("order", order), ("regions", regions), ("text", translations or styled)) if v]
+    if len(kinds) > 1:
+        return f"script by {worker}"
+    if kinds and kinds[0] == "order":
+        return f"reading order by {worker}"
+    if kinds and kinds[0] == "regions":
+        return f"regions annotated by {worker}"
+    return f"{'translations' if translations else 'styles'} by {worker}"
+
+
+def _apply_regions(w, at: dict[str, int], regions: dict[str, dict]) -> set[str]:
+    """Set the regions' fields (speaker, dismissed, link; source: the corrected read). Returns
+    the stages that ran (typeset, and ocr for a corrected read)."""
+    ran = {"typeset"}
+    for rid, fields in regions.items():
+        item = w.ordered[at[rid]]
+        for key in ("speaker", "dismissed", "link"):
+            if key in fields:
+                _set_field(item, key, fields[key])
+        if "source" in fields:
+            text = (fields["source"] or "").strip()
+            w.ocr_texts[at[rid]] = text
+            item["ocr_text"] = text
+            item.pop("ocr_alt", None)  # the doubt is settled
+            ran.add("ocr")
+    return ran
+
+
 def _set_field(item: dict, key: str, value) -> None:
     if value in (None, ""):
         item.pop(key, None)
@@ -1432,6 +1416,69 @@ def _set_style(item: dict, style: dict | None) -> None:
         item["style"] = style
     else:
         item.pop("style", None)
+
+
+@dataclass
+class _PageView:
+    """What page_info reads a region's entry from."""
+
+    outcomes: dict
+    links: dict[str, list[str]]
+    shapes: dict[str, str | None]
+    glyphs: dict
+    presets: dict
+    dialogue: float | None
+
+    def region(self, n: int, item: dict, text: str, read: str) -> dict:
+        """A region as the agent reads it: what it is, how its lettering came out, and the
+        problem (or else the hint) it has."""
+        rid = item["region_id"]
+        o = self.outcomes.get(rid, {})
+        region = {
+            "id": rid,
+            "order": n,
+            "kind": "outside" if item.get("is_outside_text") else "bubble",
+            "bbox": [int(v) for v in item["bbox"]],
+            "ocr": read,
+            "ocr_alt": item.get("ocr_alt"),
+            "translation": text,
+            "outcome": "dismissed" if item.get("dismissed") else o.get("outcome", "empty"),
+            "font_size": o.get("font_size"),
+            "max_font": o.get("max_font"),
+        }
+        if item.get("panel_id") is not None:
+            region["panel"] = int(item["panel_id"])
+        if item.get("class"):
+            region["detected_as"] = item["class"]
+        if self.shapes.get(rid):
+            region["shape"] = self.shapes[rid]
+        source_size = _source_size(self.glyphs, item["bbox"])
+        if source_size:
+            region["source_size"] = source_size
+        for key in ("speaker", "dismissed"):
+            if item.get(key):
+                region[key] = item[key]
+        if item.get("link"):
+            region["linked_with"] = [r for r in self.links[item["link"]] if r != rid]
+        region.update({key: o[key] for key in ("fill", "margin", "lines") if o.get(key) is not None})
+        own = item.get("style")
+        style = resolve(own, self.presets, region["kind"])
+        if style is not None:
+            region["preset"] = style.preset or ("outside" if region["kind"] == "outside" else "dialogue")
+        cap = o.get("max_font") or _size_cap(style, self.dialogue, source_size)
+        if region["kind"] == "bubble" and cap:
+            x1, y1, x2, y2 = region["bbox"]
+            region["fits"] = round(FITS_PER_AREA * (x2 - x1) * (y2 - y1) / cap**2)
+        if own:
+            region["style"] = own
+        if item.get("dismissed"):
+            return region
+        problem = _problem(region, bool(o.get("rewrapped")))
+        if problem:
+            region["problem"] = problem
+        elif hint := _hint(region):
+            region["hint"] = hint
+        return region
 
 
 def _source_size(glyphs: dict, bbox) -> float | None:

@@ -13,8 +13,6 @@ from PIL import Image
 from mangatl.clean.glyph_mask import THRESHOLD as GLYPH_THRESHOLD
 from mangatl.clean.inpainting import make_inpainter
 from mangatl.clean.page_glyph_map import PageGlyphMap
-from mangatl.common.cancellation import raise_if_cancelled
-from mangatl.common.exceptions import CancellationError
 from mangatl.common.log import log_message
 from mangatl.detect.outside_text import (
     OSB_EXPANSION_PX,
@@ -681,12 +679,7 @@ def _decide_osb_region_fill(
     if is_border_solid or fallback_fill_color is None:
         fallback_fill_color = detected_color
 
-    ref_bg_rgb = np.array(
-        detected_color
-        if is_border_solid
-        else (fallback_fill_color if fallback_fill_color is not None else (0, 0, 0)),
-        dtype=np.uint8,
-    )
+    ref_bg_rgb = np.array(fallback_fill_color, dtype=np.uint8)  # the border's color when solid
     text_color = _detect_osb_text_color(
         work.pil_image,
         text_bounds,
@@ -774,8 +767,6 @@ def _try_model_inpaint(
             strict_mask_clipping=True,
             composite_clip_bbox=composite_clip_bbox,
         )
-    except CancellationError:
-        raise
     except Exception as e:
         return None, f"inpainting error: {e}"
     if inpainted_image is image:
@@ -847,7 +838,6 @@ def finish_outside_text_work(
                 return paint_mask(image, combined_mask if rect_mask is None else rect_mask, color)
 
             for i, group in enumerate(mask_groups):
-                raise_if_cancelled()
                 log_message(
                     f"Inpainting outside text region {i + 1}/{len(mask_groups)}",
                     verbose=verbose,
@@ -939,8 +929,6 @@ def finish_outside_text_work(
         )
         return current_image, outside_text_data
 
-    except CancellationError:
-        raise
     except Exception as e:
         log_message(
             f"Error during outside text inpainting: {e}",

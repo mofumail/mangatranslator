@@ -32,7 +32,8 @@ import shutil
 import subprocess
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -52,6 +53,7 @@ PLAIN = [
     "typesetting.synthetic_styles=false",
     "typesetting.grow_short_text=false",
     "typesetting.hyphenate_before_scaling=true",
+    "output.png_compression=0",  # pages are compared by their pixels: no time spent shrinking files
 ]
 
 
@@ -237,9 +239,19 @@ class Runner:
         self.studio = Studio(self.engine, run_dir / "_studio", [*PLAIN, *overrides])
 
     def close(self) -> None:
-        self.engine.close()
+        from mangatl.project.capture import close_projects
 
-    def run_unit(self, unit: Unit, run_dir: Path) -> dict:
+        self.engine.close()  # drafts stopped first: nothing writes after the checkpoint
+        close_projects()
+
+    def start(self, unit: Unit):
+        """Queue the unit's draft (drafts run one after another on the engine's batch thread)."""
+        p = self.studio.open(ROOT / unit.input)
+        p.start_draft(None, redo=True)
+        return p
+
+    def finish(self, unit: Unit, p, run_dir: Path) -> dict:
+        """Letter each page as soon as its draft is over (while the rest draft)."""
         d = run_dir / unit.name
         d.mkdir(parents=True)
         t0 = time.time()
@@ -247,11 +259,8 @@ class Runner:
         fixtures = json.loads(path.read_text())["pages"] if path.exists() else {}
         if not fixtures:
             log(f"{unit.name}: no fixtures ({path}); pages stay untranslated")
-        p = self.studio.open(ROOT / unit.input)
-        p.start_draft(None, redo=True)
-        p.wait_draft(24 * 3600)
         errors = {}
-        for page in p.pages:
+        for page in _drafted_pages(p):
             meta = p.page(page)
             if meta.get("draft") != "drafted":
                 errors[page] = meta.get("error") or meta.get("draft")
@@ -296,6 +305,20 @@ class Runner:
         (d / "text" / f"{stem}.json").write_text(json.dumps(dump, ensure_ascii=False, indent=1))
 
 
+def _drafted_pages(p) -> Iterator[str]:
+    """The project's pages, each as soon as its file's draft is over (the rest go on drafting)."""
+    for f in p.files:
+        while True:
+            with p.lock:  # a draft's status and its sections change together under it
+                meta = p.meta["pages"][f]
+                done = meta.get("draft") not in ("queued", "drafting") or p.job.future.done()
+                pages = meta.get("sections") or [f]
+            if done:
+                break
+            time.sleep(0.05)
+        yield from pages
+
+
 def new_run_dir(name: str, force: bool) -> Path:
     d = RUNS / name
     if d.exists():
@@ -315,7 +338,8 @@ def run(
     run_dir = new_run_dir(name, force)
     runner = Runner(run_dir, overrides, fixtures)
     try:
-        results = [runner.run_unit(u, run_dir) for u in units]
+        started = [(u, runner.start(u)) for u in units]
+        results = [runner.finish(u, p, run_dir) for u, p in started]
     finally:
         runner.close()
     meta = {
@@ -366,22 +390,18 @@ def cmd_compare(a) -> int:
 # ---------------------------------------------------------------- comparing
 
 
-def load_dump(d: Path) -> dict[str, list]:
-    """Per page, its regions (also reads the previous harness's dumps: a list of regions)."""
-    out = {}
+def load_dumps(d: Path) -> tuple[dict[str, list], dict[str, list]]:
+    """Per page, its regions; and the fixture regions that matched no drafted region (an older
+    harness's dump is the list of regions alone)."""
+    regions, unmatched = {}, {}
     for f in sorted(d.glob("*.json")) if d.exists() else []:
         data = json.loads(f.read_text())
-        out[f.stem] = data["regions"] if isinstance(data, dict) else data
-    return out
-
-
-def unmatched_of(d: Path) -> dict[str, list]:
-    out = {}
-    for f in sorted(d.glob("*.json")) if d.exists() else []:
-        data = json.loads(f.read_text())
-        if isinstance(data, dict) and data.get("unmatched_fixtures"):
-            out[f.stem] = data["unmatched_fixtures"]
-    return out
+        if isinstance(data, list):
+            data = {"regions": data}
+        regions[f.stem] = data["regions"]
+        if data.get("unmatched_fixtures"):
+            unmatched[f.stem] = data["unmatched_fixtures"]
+    return regions, unmatched
 
 
 TEXT_KEYS = (("ocr", "OCR"), ("tl", "TL"), ("outcome", "outcome"))
@@ -471,89 +491,124 @@ def _image_line(kind: str, a: Path, b: Path, tol: int, diffs: Path, tag: str, re
     ]
 
 
-def report(base: Path, run: Path, tol: int, images_only: bool) -> int:
-    diffs = run / "diffs"
-    shutil.rmtree(diffs, ignore_errors=True)
-    rows, details, total = [], [], 0
-    bmeta = json.loads((base / "meta.json").read_text())
-    rmeta = json.loads((run / "meta.json").read_text())
-    runits = {u["unit"]: u for u in rmeta["units"]}
-    for bu in bmeta["units"]:
-        name = bu["unit"]
-        bd, rd = base / name, run / name
-        if not rd.exists():
-            continue
-        bpages, rpages = _pages(bd / "out"), _pages(rd / "out")
-        bclean, rclean = _pages(bd / "cleaned"), _pages(rd / "cleaned")
-        bdump, rdump = load_dump(bd / "text"), load_dump(rd / "text")
-        img_changed = txt_changed = 0
-        unit_lines = []
-        for page, err in (runits.get(name, {}).get("errors") or {}).items():
-            unit_lines.append(f"- `{page}`: **draft failed**: {err}")
-        for stem, missing in unmatched_of(rd / "text").items():
-            ids = ", ".join(f"{f['id']} {f['bbox']}" for f in missing)
-            unit_lines.append(f"- `{stem}`: fixture regions with no drafted region: {ids}")
-        for page in sorted(set(bpages) | set(rpages)):
-            stem = page.removesuffix(".png").removesuffix("_translated")
-            lines = []
-            if page not in rpages:
-                lines.append("page missing in this run")
-            elif page not in bpages:
-                lines.append("page not in the reference")
-            else:
-                found = _image_line(
-                    "image",
-                    bpages[page],
-                    rpages[page],
-                    tol,
-                    diffs,
-                    f"{name.replace('/', '__')}__{stem}",
-                    bdump.get(stem, []),
-                )
-                img_changed += bool(found)
-                lines += found
-            if not images_only:
-                cpage = f"{stem}.png"
-                if cpage in bclean and cpage in rclean:
-                    lines += _image_line(
-                        "cleaned",
-                        bclean[cpage],
-                        rclean[cpage],
-                        tol,
-                        diffs,
-                        f"{name.replace('/', '__')}__{stem}__cleaned",
-                        bdump.get(stem, []),
-                    )
-                if stem in bdump and stem in rdump:
-                    t = text_changes(bdump[stem], rdump[stem])
-                    if t:
-                        txt_changed += 1
-                        lines += t
-            if lines:
-                unit_lines.append(f"- `{stem}`\n" + "\n".join(f"  {s}" for s in lines))
-        total += len(unit_lines)
-        rows.append(
-            f"| {name} | {len(bpages)} | {img_changed} | {txt_changed} | "
-            f"{bu.get('seconds', '?')}s / {runits.get(name, {}).get('seconds', '?')}s |"
+@dataclass
+class _UnitRuns:
+    """One unit's outputs in the reference (b*) and in the run (r*)."""
+
+    name: str
+    bpages: dict[str, Path]
+    rpages: dict[str, Path]
+    bclean: dict[str, Path]
+    rclean: dict[str, Path]
+    bdump: dict[str, list]
+    rdump: dict[str, list]
+
+    @classmethod
+    def of(cls, name: str, bd: Path, rd: Path) -> tuple[_UnitRuns, dict[str, list]]:
+        """Also the fixture regions this run placed differently from the reference: per page, those
+        no drafted region took."""
+        bdump, bunmatched = load_dumps(bd / "text")
+        rdump, runmatched = load_dumps(rd / "text")
+        # a fixture the reference couldn't place either is no change
+        unmatched = {stem: m for stem, m in runmatched.items() if m != bunmatched.get(stem)}
+        runs = cls(
+            name,
+            _pages(bd / "out"),
+            _pages(rd / "out"),
+            _pages(bd / "cleaned"),
+            _pages(rd / "cleaned"),
+            bdump,
+            rdump,
         )
-        if unit_lines:
-            details.append(f"\n## {name}\n\n" + "\n".join(unit_lines))
+        return runs, unmatched
+
+    def page_lines(
+        self, page: str, tol: int, diffs: Path, images_only: bool
+    ) -> tuple[str, list[str], bool, bool]:
+        """(stem, what changed, image changed, text changed) for one page."""
+        stem = page.removesuffix(".png").removesuffix("_translated")
+        tag = f"{self.name.replace('/', '__')}__{stem}"
+        regions = self.bdump.get(stem, [])
+        lines, image_changed, text_changed = [], False, False
+        if page not in self.rpages:
+            lines.append("page missing in this run")
+        elif page not in self.bpages:
+            lines.append("page not in the reference")
+        else:
+            lines += _image_line("image", self.bpages[page], self.rpages[page], tol, diffs, tag, regions)
+            image_changed = bool(lines)
+        if not images_only:
+            cpage = f"{stem}.png"
+            if cpage in self.bclean and cpage in self.rclean:
+                lines += _image_line(
+                    "cleaned", self.bclean[cpage], self.rclean[cpage], tol, diffs, f"{tag}__cleaned", regions
+                )
+            if stem in self.bdump and stem in self.rdump:
+                t = text_changes(self.bdump[stem], self.rdump[stem])
+                text_changed = bool(t)
+                lines += t
+        return stem, lines, image_changed, text_changed
+
+
+def _unit_report(
+    pool: ThreadPoolExecutor, base: Path, run: Path, bu: dict, ru: dict, tol: int, images_only: bool
+) -> tuple[str, list[str]]:
+    """The unit's table row and its lines of differences."""
+    name = bu["unit"]
+    runs, unmatched = _UnitRuns.of(name, base / name, run / name)
+    lines = [f"- `{page}`: **draft failed**: {err}" for page, err in (ru.get("errors") or {}).items()]
+    for stem, missing in unmatched.items():
+        ids = ", ".join(f"{f['id']} {f['bbox']}" for f in missing)
+        lines.append(f"- `{stem}`: fixture regions with no drafted region: {ids}")
+    pages = sorted(set(runs.bpages) | set(runs.rpages))
+    found = list(pool.map(lambda page: runs.page_lines(page, tol, run / "diffs", images_only), pages))
+    for stem, page_lines, _, _ in found:
+        if page_lines:
+            lines.append(f"- `{stem}`\n" + "\n".join(f"  {s}" for s in page_lines))
+    row = (
+        f"| {name} | {len(runs.bpages)} | {sum(f[2] for f in found)} | {sum(f[3] for f in found)} | "
+        f"{bu.get('seconds', '?')}s / {ru.get('seconds', '?')}s |"
+    )
+    return row, lines
+
+
+def _head(base: Path, run: Path, bmeta: dict, rmeta: dict, tol: int, images_only: bool) -> str:
+    def rev(meta: dict) -> str:
+        return f"{meta['git_rev'][:10]}{' (dirty)' if meta['git_dirty'] else ''}"
+
     head = (
         f"# {run.name} vs {base.name}\n\n"
-        f"reference {bmeta['git_rev'][:10]}{' (dirty)' if bmeta['git_dirty'] else ''}, "
-        f"this run {rmeta['git_rev'][:10]}{' (dirty)' if rmeta['git_dirty'] else ''}; "
+        f"reference {rev(bmeta)}, this run {rev(rmeta)}; "
         f"pixel tolerance {tol}{'; images only' if images_only else ''}\n"
     )
     if bmeta.get("overrides") != rmeta.get("overrides"):
         head += f"\n--set overrides: {bmeta.get('overrides')} -> {rmeta.get('overrides')}\n"
-    if bmeta.get("models") != rmeta.get("models") and "harness" in bmeta:
+    if "models" in bmeta and bmeta["models"] != rmeta.get("models"):
         head += "\n**Model files differ between the two runs** (meta.json `models`).\n"
+    return head
+
+
+def report(base: Path, run: Path, tol: int, images_only: bool) -> int:
+    shutil.rmtree(run / "diffs", ignore_errors=True)
+    bmeta = json.loads((base / "meta.json").read_text())
+    rmeta = json.loads((run / "meta.json").read_text())
+    runits = {u["unit"]: u for u in rmeta["units"]}
+    rows, details, total = [], [], 0
+    with ThreadPoolExecutor(8) as pool:  # decoding and comparing pages releases the GIL
+        for bu in bmeta["units"]:
+            if not (run / bu["unit"]).exists():
+                continue
+            row, lines = _unit_report(pool, base, run, bu, runits.get(bu["unit"], {}), tol, images_only)
+            rows.append(row)
+            total += len(lines)
+            if lines:
+                details.append(f"\n## {bu['unit']}\n\n" + "\n".join(lines))
     table = (
         "\n| unit | pages | image changed | text changed | time ref / run |\n"
         "|---|---|---|---|---|\n" + "\n".join(rows) + "\n"
     )
     verdict = "\nNo differences.\n" if not total else ""
-    text = head + table + verdict + "".join(details) + "\n"
+    text = _head(base, run, bmeta, rmeta, tol, images_only) + table + verdict + "".join(details) + "\n"
     (run / "report.md").write_text(text)
     print(text)
     log(f"report: {(run / 'report.md').relative_to(ROOT)}")

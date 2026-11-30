@@ -518,222 +518,123 @@ def auto_map_variable_fonts(font_files: list[Path], verbose: bool = False) -> di
     return variants
 
 
+STYLES = ("regular", "italic", "bold", "bold_italic")
+# Words naming a weight or width other than the regular one (a file named so isn't the regular)
+_SPECIFIC = (
+    "light",
+    "thin",
+    "condensed",
+    "expanded",
+    "semi",
+    "demi",
+    "extra",
+    "ultra",
+    "book",
+    "medium",
+    "black",
+    "heavy",
+)
+
+
+def _keywords(font_file: Path) -> tuple[bool, bool, bool]:
+    """Whether the file name says bold, italic, regular."""
+    stem = font_file.stem.lower()
+    return tuple(any(kw in stem for kw in FONT_KEYWORDS[k]) for k in ("bold", "italic", "regular"))  # type: ignore[return-value]
+
+
 def find_font_variants(font_dir: str, verbose: bool = False) -> dict[str, Path | None]:
-    """
-    Finds regular, italic, bold, and bold-italic font variants (.ttf, .otf)
-    in a directory based on filename keywords. Caches results per directory.
-
-    Args:
-        font_dir: Directory containing font files.
-        verbose: Whether to print detailed logs.
-
-    Returns:
-        Dictionary mapping style names ("regular", "italic", "bold", "bold_italic")
-        to their respective Path objects, or None if not found.
-    """
+    """The regular, italic, bold and bold-italic fonts (.ttf, .otf) of a directory, by their
+    variable axes or file names (None for a style it lacks; regular is always found when the
+    directory has a font). Cached per directory."""
     resolved_dir = str(Path(font_dir).resolve())
-    if resolved_dir in _font_variants_cache:
-        return _font_variants_cache[resolved_dir]
+    if resolved_dir not in _font_variants_cache:
+        _font_variants_cache[resolved_dir] = _scan_font_dir(Path(resolved_dir), verbose)
+    return _font_variants_cache[resolved_dir]
 
-    log_message(f"Scanning fonts in {os.path.basename(resolved_dir)}", verbose=verbose)
-    font_files: list[Path] = []
-    font_variants: dict[str, Path | None] = {
-        "regular": None,
-        "italic": None,
-        "bold": None,
-        "bold_italic": None,
-    }
-    identified_files: set[Path] = set()
 
+def _scan_font_dir(path: Path, verbose: bool) -> dict[str, Path | None]:
+    log_message(f"Scanning fonts in {path.name}", verbose=verbose)
     try:
-        font_dir_path = Path(resolved_dir)
-        if font_dir_path.exists() and font_dir_path.is_dir():
-            font_files = list(font_dir_path.glob("*.ttf")) + list(font_dir_path.glob("*.otf"))
-        else:
-            log_message(f"Font directory not found: {font_dir_path}", always_print=True)
-            _font_variants_cache[resolved_dir] = font_variants
-            return font_variants
-    except Exception as e:
+        font_files = [*path.glob("*.ttf"), *path.glob("*.otf")] if path.is_dir() else None
+    except OSError as e:
         log_message(f"Font directory access error: {e}", always_print=True)
-        _font_variants_cache[resolved_dir] = font_variants
-        return font_variants
-
+        return dict.fromkeys(STYLES)
+    if font_files is None:
+        log_message(f"Font directory not found: {path}", always_print=True)
+        return dict.fromkeys(STYLES)
     if not font_files:
-        log_message(
-            f"No font files found in {os.path.basename(resolved_dir)}",
-            always_print=True,
+        log_message(f"No font files found in {path.name}", always_print=True)
+        return dict.fromkeys(STYLES)
+    variants = auto_map_variable_fonts(font_files, verbose=verbose)
+    if variants and variants.get("regular"):
+        return _static_for_missing(variants, font_files, verbose)
+    variants = _static_variants(font_files, verbose)
+    found = [f"{style}: {p.name}" for style, p in variants.items() if p]
+    log_message(f"Font variants: {', '.join(found)}", verbose=verbose)
+    return variants
+
+
+def _static_for_missing(variants: dict[str, Path | None], font_files: list[Path], verbose: bool) -> dict:
+    """Variable fonts' styles, with static files named for the styles they lack."""
+    wanted = {"bold": (True, False), "italic": (False, True), "bold_italic": (True, True)}
+    for style in ("italic", "bold", "bold_italic"):
+        if variants[style] is None:
+            variants[style] = next(
+                (
+                    f
+                    for f in font_files
+                    if _validate_font_file(f, verbose=verbose) and _keywords(f)[:2] == wanted[style]
+                ),
+                None,
+            )
+    return variants
+
+
+def _static_variants(font_files: list[Path], verbose: bool) -> dict[str, Path | None]:
+    """Styles by file names: the longest, most specific names first (BoldItalic before Bold);
+    combined styles, then single ones, then the regular (named so, else unnamed, else any
+    file left, else any style found)."""
+    files = sorted(font_files, key=lambda f: len(f.name), reverse=True)
+    valid = [f for f in files if _validate_font_file(f, verbose=verbose)]
+    variants: dict[str, Path | None] = dict.fromkeys(STYLES)
+    taken: set[Path] = set()
+
+    def assign(style: str, f: Path, how: str) -> None:
+        variants[style] = f
+        taken.add(f)
+        log_message(f"{how}: {f.name}", verbose=verbose)
+
+    for f in valid:
+        bold, italic, _ = _keywords(f)
+        if bold and italic and not variants["bold_italic"]:
+            assign("bold_italic", f, "Found bold-italic")
+    for f in (f for f in valid if f not in taken):
+        bold, italic, _ = _keywords(f)
+        if bold and not italic and not variants["bold"]:
+            assign("bold", f, "Found bold")
+        elif italic and not bold and not variants["italic"]:
+            assign("italic", f, "Found italic")
+    for f in (f for f in valid if f not in taken):
+        if _keywords(f) == (False, False, True) and not variants["regular"]:
+            assign("regular", f, "Found regular")
+    if not variants["regular"]:
+        plain = (
+            f
+            for f in valid
+            if f not in taken
+            and _keywords(f) == (False, False, False)
+            and not any(w in f.name.lower() for w in _SPECIFIC)
         )
-        _font_variants_cache[resolved_dir] = font_variants
-        return font_variants
-
-    var_variants = auto_map_variable_fonts(font_files, verbose=verbose)
-    if var_variants and var_variants.get("regular"):
-        # Check if any missing variants can be provided by static files
-        for style in ["italic", "bold", "bold_italic"]:
-            if var_variants[style] is None:
-                for font_file in font_files:
-                    if not _validate_font_file(font_file, verbose=verbose):
-                        continue
-                    stem_lower = font_file.stem.lower()
-                    is_bold = any(kw in stem_lower for kw in FONT_KEYWORDS["bold"])
-                    is_italic = any(kw in stem_lower for kw in FONT_KEYWORDS["italic"])
-                    if style == "bold" and is_bold and not is_italic:
-                        var_variants["bold"] = font_file
-                        break
-                    elif style == "italic" and is_italic and not is_bold:
-                        var_variants["italic"] = font_file
-                        break
-                    elif style == "bold_italic" and is_bold and is_italic:
-                        var_variants["bold_italic"] = font_file
-                        break
-        _font_variants_cache[resolved_dir] = var_variants
-        return var_variants
-
-    # Sort by name length (desc) to prioritize more specific names like "BoldItalic" over "Bold"
-    font_files.sort(key=lambda x: len(x.name), reverse=True)
-
-    # Pass 1: Combined styles first
-    for font_file in font_files:
-        if font_file in identified_files:
-            continue
-
-        if not _validate_font_file(font_file, verbose=verbose):
-            continue
-
-        stem_lower = font_file.stem.lower()
-        is_bold = any(kw in stem_lower for kw in FONT_KEYWORDS["bold"])
-        is_italic = any(kw in stem_lower for kw in FONT_KEYWORDS["italic"])
-        assigned = False
-        if is_bold and is_italic and not font_variants["bold_italic"]:
-            font_variants["bold_italic"] = font_file
-            assigned = True
-            log_message(f"Found bold-italic: {font_file.name}", verbose=verbose)
-        if assigned:
-            identified_files.add(font_file)
-
-    # Pass 2: Single styles
-    for font_file in font_files:
-        if font_file in identified_files:
-            continue
-
-        if not _validate_font_file(font_file, verbose=verbose):
-            continue
-
-        stem_lower = font_file.stem.lower()
-        is_bold = any(kw in stem_lower for kw in FONT_KEYWORDS["bold"])
-        is_italic = any(kw in stem_lower for kw in FONT_KEYWORDS["italic"])
-        assigned = False
-        if is_bold and not is_italic:
-            if not font_variants["bold"]:
-                font_variants["bold"] = font_file
-                assigned = True
-                log_message(f"Found bold: {font_file.name}", verbose=verbose)
-        elif is_italic and not is_bold and not font_variants["italic"]:
-            font_variants["italic"] = font_file
-            assigned = True
-            log_message(f"Found italic: {font_file.name}", verbose=verbose)
-        if assigned:
-            identified_files.add(font_file)
-
-    # Pass 3: Explicit regular matches
-    for font_file in font_files:
-        if font_file in identified_files:
-            continue
-
-        if not _validate_font_file(font_file, verbose=verbose):
-            continue
-
-        stem_lower = font_file.stem.lower()
-        is_regular = any(kw in stem_lower for kw in FONT_KEYWORDS["regular"])
-        is_bold = any(kw in stem_lower for kw in FONT_KEYWORDS["bold"])
-        is_italic = any(kw in stem_lower for kw in FONT_KEYWORDS["italic"])
-        assigned = False
-        if is_regular and not is_bold and not is_italic and not font_variants["regular"]:
-            font_variants["regular"] = font_file
-            assigned = True
-            log_message(f"Found regular: {font_file.name}", verbose=verbose)
-        if assigned:
-            identified_files.add(font_file)
-
-    # Pass 4: Infer regular from files without style keywords
-    if not font_variants["regular"]:
-        for font_file in font_files:
-            if font_file in identified_files:
-                continue
-
-            if not _validate_font_file(font_file, verbose=verbose):
-                continue
-
-            stem_lower = font_file.stem.lower()
-            is_bold = any(kw in stem_lower for kw in FONT_KEYWORDS["bold"])
-            is_italic = any(kw in stem_lower for kw in FONT_KEYWORDS["italic"])
-            if not is_bold and not is_italic and not any(kw in stem_lower for kw in FONT_KEYWORDS["regular"]):
-                font_name_lower = font_file.name.lower()
-                is_likely_specific = any(
-                    spec in font_name_lower
-                    for spec in [
-                        "light",
-                        "thin",
-                        "condensed",
-                        "expanded",
-                        "semi",
-                        "demi",
-                        "extra",
-                        "ultra",
-                        "book",
-                        "medium",
-                        "black",
-                        "heavy",
-                    ]
-                )
-                if not is_likely_specific:
-                    font_variants["regular"] = font_file
-                    identified_files.add(font_file)
-                    log_message(f"Inferred regular: {font_file.name}", verbose=verbose)
-                    break
-
-    # Pass 5: Fallback to first available
-    if not font_variants["regular"]:
-        first_available = next((f for f in font_files if f not in identified_files), None)
-        if first_available:
-            font_variants["regular"] = first_available
-            if first_available not in identified_files:
-                identified_files.add(first_available)
-            log_message(f"Fallback regular: {first_available.name}", verbose=verbose)
-
-    # Pass 6: Final fallback to any variant
-    if not font_variants["regular"]:
-        backup_regular = next(
-            (
-                f
-                for f in [
-                    font_variants.get("bold"),
-                    font_variants.get("italic"),
-                    font_variants.get("bold_italic"),
-                ]
-                if f
-            ),
-            None,
-        )
-        if backup_regular:
-            font_variants["regular"] = backup_regular
-            log_message(f"Fallback regular: {backup_regular.name}", verbose=verbose)
-        elif font_files:
-            font_variants["regular"] = font_files[0]
-            log_message(f"Fallback regular: {font_files[0].name}", verbose=verbose)
-
-    if not font_variants["regular"]:
-        log_message(
-            f"CRITICAL: No regular font found in {os.path.basename(resolved_dir)} - rendering will fail",
-            always_print=True,
-        )
-        raise FontError(f"No regular font found in directory: {resolved_dir}")
-    else:
-        found_variants = [f"{style}: {path.name}" for style, path in font_variants.items() if path]
-        log_message(f"Font variants: {', '.join(found_variants)}", verbose=verbose)
-
-    _font_variants_cache[resolved_dir] = font_variants
-    return font_variants
+        if (f := next(plain, None)) is not None:
+            assign("regular", f, "Inferred regular")
+    if not variants["regular"]:
+        # any file left (unreadable ones too), else a style found: every file left over is one
+        f = next((f for f in files if f not in taken), None)
+        f = f or variants["bold"] or variants["italic"] or variants["bold_italic"]
+        assert f is not None
+        variants["regular"] = f
+        log_message(f"Fallback regular: {f.name}", verbose=verbose)
+    return variants
 
 
 def sanitize_font_data(font_path: str, font_data: bytes) -> bytes:
@@ -823,18 +724,3 @@ def load_font_data(font_path: str) -> bytes:
             raise FontError(f"Failed to load font file: {font_path}") from e
 
     return font_data
-
-
-def load_font_family(font_dir: str, verbose: bool = False) -> dict[str, str | None]:
-    """
-    High-level function to load a complete font family from a directory.
-
-    Args:
-        font_dir: Directory containing font files
-        verbose: Whether to print detailed logs
-
-    Returns:
-        Dictionary mapping style names to font file paths (as strings)
-    """
-    variants = find_font_variants(font_dir, verbose=verbose)
-    return {style: str(path) if path else None for style, path in variants.items()}

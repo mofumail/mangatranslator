@@ -6,9 +6,9 @@
     stages.typeset(w); image = stages.render(w)
     save(project, "ch1/002.jpg", w, ran={"ocr", "translate"}, region_ids=["r7"])
 
-`save` records the differences from the stored document as one group of operations (undoable,
-statuses following what changed). The images a stage needs and the document doesn't hold are
-rebuilt on load: the OCR crops (from the work image, masks and boxes, as prepare() cut them)
+`save` records the differences from the stored document as one group of operations (statuses
+following what changed). The images a stage needs and the document doesn't hold are rebuilt on
+load: the OCR crops (from the work image, masks and boxes, as prepare() cut them)
 and the outside-text line OCR's page.
 """
 
@@ -162,18 +162,17 @@ def save(
     stored = project.load_page(page_id)
     src = stored.source
     crop = (src.crop_mode, src.crop) if src.crop is not None and src.crop_mode is not None else None
-    new = page_document(
-        project, page_id, work=w, source_path=Path(src.path), source_crop=crop, output_path=stored.output
-    )
-    # the stages ran on the regions asked for, never on a locked one (its status stays a person's)
-    scope = ({r.id for r in new.regions} if region_ids is None else set(region_ids)) - w.locked
-    stages = set(ran)
-    ops = oplog.diff(
-        stored.model_dump(mode="json"),
-        new.model_dump(mode="json"),
-        author,
-        {rid: stages for rid in scope},
-    )
-    if not ops:
-        return None
-    return project.apply(page_id, ops, author=author, label=label)
+    with project.batch():  # the new images and the operations in one commit
+        new = page_document(
+            project, page_id, work=w, source_path=Path(src.path), source_crop=crop, output_path=stored.output
+        )
+        # the stages ran on the regions asked for, never on a locked one (its status stays a person's)
+        scope = ({r.id for r in new.regions} if region_ids is None else set(region_ids)) - w.locked
+        stages = set(ran)
+        ops = oplog.diff(
+            stored.model_dump(mode="json"),
+            new.model_dump(mode="json"),
+            author,
+            {rid: stages for rid in scope},
+        )
+        return project.apply(page_id, ops, author=author, label=label) if ops else None

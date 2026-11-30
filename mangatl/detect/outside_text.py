@@ -22,7 +22,6 @@ from mangatl.clean.glyph_mask import (
     verified_glyph_box,
 )
 from mangatl.clean.page_glyph_map import PageGlyphMap
-from mangatl.common.exceptions import CancellationError
 from mangatl.common.image_utils import (
     cv2_to_pil,
     pil_to_cv2,
@@ -482,141 +481,96 @@ def _expand_osb_bboxes(
     """Grow narrow/tall and tiny OSB boxes (which render too small) within their
     panel, without overlapping bubbles or other OSB boxes."""
     style = config.typesetting.outside
-    narrow_expansion_mult = style.expansion_narrow
-    tiny_expansion_mult = style.expansion_tiny
-    aspect_ratio_threshold = style.expansion_aspect_threshold
-    area_ratio_threshold = style.expansion_area_threshold
-    if max(narrow_expansion_mult, tiny_expansion_mult) <= 1.0:
+    if max(style.expansion_narrow, style.expansion_tiny) <= 1.0:
         return outside_text_results
     log_message(
-        f"Expanding OSB bboxes (narrow/tall: {narrow_expansion_mult}x, tiny: {tiny_expansion_mult}x)...",
+        f"Expanding OSB bboxes (narrow/tall: {style.expansion_narrow}x, tiny: {style.expansion_tiny}x)...",
         verbose=verbose,
     )
-    expanded_results = []
-    for i, res in enumerate(outside_text_results):
-        bbox, conf = res
+    bubbles = [
+        _padded([int(c) for c in b["bbox"]], img_w, img_h)
+        for b in bubble_data or []
+        if b.get("bbox") and len(b["bbox"]) == 4
+    ]
+    expanded: list = []
+    for i, (bbox, conf) in enumerate(outside_text_results):
         x1, y1, x2, y2 = bbox
-        w = x2 - x1
-        h = y2 - y1
-
-        aspect_ratio = float(w) / float(max(1, h))
-        area_ratio = (w * h) / float(max(1, img_w * img_h))
-        is_narrow_tall = aspect_ratio <= aspect_ratio_threshold
-        is_tiny = area_ratio < area_ratio_threshold
-
-        expansion_mult = 1.0
-        if is_narrow_tall:
-            expansion_mult = max(expansion_mult, narrow_expansion_mult)
-        if is_tiny:
-            expansion_mult = max(expansion_mult, tiny_expansion_mult)
-
-        if expansion_mult <= 1.0:
-            expanded_results.append(([int(x1), int(y1), int(x2), int(y2)], conf))
+        w, h = x2 - x1, y2 - y1
+        mult = 1.0
+        if float(w) / float(max(1, h)) <= style.expansion_aspect_threshold:  # narrow and tall
+            mult = max(mult, style.expansion_narrow)
+        if (w * h) / float(max(1, img_w * img_h)) < style.expansion_area_threshold:  # tiny
+            mult = max(mult, style.expansion_tiny)
+        if mult <= 1.0:
+            expanded.append(([int(x1), int(y1), int(x2), int(y2)], conf))
             continue
+        cx, cy = x1 + w / 2, y1 + h / 2
+        box = [
+            max(0, int(cx - w * mult / 2)),
+            max(0, int(cy - h * mult / 2)),
+            min(img_w, int(cx + w * mult / 2)),
+            min(img_h, int(cy + h * mult / 2)),
+        ]
+        panel = next((p for p in panels or [] if p[0] <= cx <= p[2] and p[1] <= cy <= p[3]), None)
+        if panel:
+            box = _inside_panel(box, panel)
+        # the other boxes as they are now: those before this one already grown
+        others = [
+            _padded([int(c) for c in (expanded[j] if j < i else res)[0]], img_w, img_h)
+            for j, res in enumerate(outside_text_results)
+            if j != i
+        ]
+        nx1, ny1, nx2, ny2 = _retract(box, bbox, bubbles + others)
+        expanded.append(([min(nx1, int(x1)), min(ny1, int(y1)), max(nx2, int(x2)), max(ny2, int(y2))], conf))
+    return expanded
 
-        cx = x1 + w / 2
-        cy = y1 + h / 2
 
-        new_w = w * expansion_mult
-        new_h = h * expansion_mult
+def _padded(box: list[int], img_w: int, img_h: int) -> tuple[int, int, int, int]:
+    """A box with OSB_EXPANSION_PIXEL_BUFFER around it, on the page."""
+    pad = OSB_EXPANSION_PIXEL_BUFFER
+    return max(0, box[0] - pad), max(0, box[1] - pad), min(img_w, box[2] + pad), min(img_h, box[3] + pad)
 
-        nx1 = int(cx - new_w / 2)
-        ny1 = int(cy - new_h / 2)
-        nx2 = int(cx + new_w / 2)
-        ny2 = int(cy + new_h / 2)
 
-        nx1 = max(0, nx1)
-        ny1 = max(0, ny1)
-        nx2 = min(img_w, nx2)
-        ny2 = min(img_h, ny2)
+def _inside_panel(box: list[int], panel) -> list[int]:
+    """The box kept OSB_EXPANSION_PIXEL_BUFFER inside the panel's edges."""
+    px1, py1, px2, py2 = (int(v) for v in panel)
+    pad = OSB_EXPANSION_PIXEL_BUFFER
+    return [
+        max(min(px1 + pad, px2), box[0]),
+        max(min(py1 + pad, py2), box[1]),
+        min(max(px2 - pad, px1), box[2]),
+        min(max(py2 - pad, py1), box[3]),
+    ]
 
-        if panels:
-            associated_panel = None
-            for p in panels:
-                px1, py1, px2, py2 = p
-                if px1 <= cx <= px2 and py1 <= cy <= py2:
-                    associated_panel = p
-                    break
-            if associated_panel:
-                px1, py1, px2, py2 = associated_panel
-                panel_buffer = OSB_EXPANSION_PIXEL_BUFFER
-                c_px1 = min(int(px1) + panel_buffer, int(px2))
-                c_py1 = min(int(py1) + panel_buffer, int(py2))
-                c_px2 = max(int(px2) - panel_buffer, int(px1))
-                c_py2 = max(int(py2) - panel_buffer, int(py1))
 
-                nx1 = max(c_px1, nx1)
-                ny1 = max(c_py1, ny1)
-                nx2 = min(c_px2, nx2)
-                ny2 = min(c_py2, ny2)
-
-        buffer = OSB_EXPANSION_PIXEL_BUFFER
-        obstacles = []
-        if bubble_data:
-            for b in bubble_data:
-                bb = b.get("bbox")
-                if bb and len(bb) == 4:
-                    bx1, by1, bx2, by2 = [int(c) for c in bb]
-                    obstacles.append(
-                        (
-                            max(0, bx1 - buffer),
-                            max(0, by1 - buffer),
-                            min(img_w, bx2 + buffer),
-                            min(img_h, by2 + buffer),
-                        )
-                    )
-
-        for j, other_res in enumerate(outside_text_results):
-            if i == j:
-                continue
-
-            if j < i:
-                ob, _ = expanded_results[j]
-            else:
-                ob, _ = other_res
-            obx1, oby1, obx2, oby2 = [int(c) for c in ob]
-
-            obstacles.append(
-                (
-                    max(0, obx1 - buffer),
-                    max(0, oby1 - buffer),
-                    min(img_w, obx2 + buffer),
-                    min(img_h, oby2 + buffer),
-                )
-            )
-
-        for ox1, oy1, ox2, oy2 in obstacles:
-            if not (nx2 <= ox1 or nx1 >= ox2 or ny2 <= oy1 or ny1 >= oy2):
-                can_retract_nx2 = (nx2 - ox1) if (ox1 >= x2) else float("inf")
-                can_retract_nx1 = (ox2 - nx1) if (ox2 <= x1) else float("inf")
-                can_retract_ny2 = (ny2 - oy1) if (oy1 >= y2) else float("inf")
-                can_retract_ny1 = (oy2 - ny1) if (oy2 <= y1) else float("inf")
-
-                min_retract = min(
-                    can_retract_nx2,
-                    can_retract_nx1,
-                    can_retract_ny2,
-                    can_retract_ny1,
-                )
-                if min_retract != float("inf"):
-                    if min_retract == can_retract_nx2:
-                        nx2 = ox1
-                    elif min_retract == can_retract_nx1:
-                        nx1 = ox2
-                    elif min_retract == can_retract_ny2:
-                        ny2 = oy1
-                    elif min_retract == can_retract_ny1:
-                        ny1 = oy2
-
-        nx1 = min(nx1, int(x1))
-        ny1 = min(ny1, int(y1))
-        nx2 = max(nx2, int(x2))
-        ny2 = max(ny2, int(y2))
-
-        expanded_results.append(([nx1, ny1, nx2, ny2], conf))
-
-    outside_text_results = expanded_results
-    return outside_text_results
+def _retract(box: list[int], original, obstacles: list) -> list[int]:
+    """Pull back each side of the grown box that overlaps an obstacle lying beyond the original
+    box on that side: the side needing the least retraction."""
+    nx1, ny1, nx2, ny2 = box
+    x1, y1, x2, y2 = original
+    inf = float("inf")
+    for ox1, oy1, ox2, oy2 in obstacles:
+        if nx2 <= ox1 or nx1 >= ox2 or ny2 <= oy1 or ny1 >= oy2:
+            continue
+        sides = (
+            ((nx2 - ox1) if ox1 >= x2 else inf, "x2", ox1),
+            ((ox2 - nx1) if ox2 <= x1 else inf, "x1", ox2),
+            ((ny2 - oy1) if oy1 >= y2 else inf, "y2", oy1),
+            ((oy2 - ny1) if oy2 <= y1 else inf, "y1", oy2),
+        )
+        need = min(s[0] for s in sides)
+        if need == inf:
+            continue
+        side, edge = next((s[1], s[2]) for s in sides if s[0] == need)
+        if side == "x2":
+            nx2 = edge
+        elif side == "x1":
+            nx1 = edge
+        elif side == "y2":
+            ny2 = edge
+        else:
+            ny1 = edge
+    return [nx1, ny1, nx2, ny2]
 
 
 def _build_total_bubble_mask(
@@ -856,8 +810,6 @@ def prepare_outside_text_work(
                         confidence=_recovery_confidence(osb_confidence),
                         rejected_results=rejected,
                     )
-                except CancellationError:
-                    raise
                 except Exception as e:
                     # The OSB model's own results are still usable
                     log_message(f"Missed OSB text recovery failed: {e}", always_print=True)

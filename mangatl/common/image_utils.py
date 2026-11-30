@@ -540,26 +540,6 @@ def resize_lanczos_antiring(image: Image.Image, size: tuple[int, int]) -> Image.
     return Image.fromarray(np.clip(resized, lo, hi))
 
 
-def resize_to_max_side(
-    image: Image.Image, max_side: int, verbose: bool = False, antiring: bool = False
-) -> Image.Image:
-    """Resize so that the largest side equals max_side (aspect ratio preserved)."""
-    width, height = image.size
-    current_max = max(width, height)
-    if current_max == max_side:
-        return image
-    scale = max_side / current_max
-    new_width = max(1, round(width * scale))
-    new_height = max(1, round(height * scale))
-    log_message(
-        f"Resizing to max-side {max_side}: {width}x{height} -> {new_width}x{new_height}",
-        verbose=verbose,
-    )
-    if antiring:
-        return resize_lanczos_antiring(image, (new_width, new_height))
-    return image.resize((new_width, new_height), Image.LANCZOS)
-
-
 def resize_to_min_side(image: Image.Image, min_side: int, verbose: bool = False) -> Image.Image:
     """Resize so that the smallest side equals min_side (aspect ratio preserved)."""
     width, height = image.size

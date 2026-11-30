@@ -21,7 +21,6 @@ from mangatl.typeset.style import LetterStyle
 
 Box = tuple[int, int, int, int]
 Color = tuple[int, ...]  # RGB / BGR, sometimes with alpha (cleaning works on BGRA pages)
-STAGES = ("detect", "ocr", "translate", "clean", "typeset")
 Status = Literal["pending", "done", "stale", "user", "error"]
 
 

@@ -43,6 +43,7 @@ def main() -> None:
 
     from mangatl.common.log import init_file_logging
     from mangatl.engine import Engine
+    from mangatl.project.capture import close_projects
     from mangatl.settings import Settings
     from mangatl.studio.web import build_app
     from mangatl.studio.workspace import Studio
@@ -58,7 +59,8 @@ def main() -> None:
     try:
         uvicorn.run(build_app(studio), host=args.host, port=args.port, log_level="warning")
     finally:
-        engine.close()
+        engine.close()  # drafts stopped first: nothing writes after the checkpoint
+        close_projects()  # each project file self-contained again
 
 
 if __name__ == "__main__":

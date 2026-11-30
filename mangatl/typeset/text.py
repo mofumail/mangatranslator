@@ -177,26 +177,6 @@ def uses_true_hyphenation(language_name: str) -> bool:
     return _normalize_language(language_name) in HYPHENATING_LANGUAGES
 
 
-def text_layout_control_interactivity(
-    output_language: str,
-    batch_output_language: str,
-    hyphenate_before_scaling: bool,
-) -> dict[str, bool]:
-    """
-    Interactive flags for Text Layout hyphenation controls.
-
-    A control is enabled if it is relevant for either the single-tab or batch
-    target language (shared Config panel).
-    """
-    languages = [output_language or "", batch_output_language or ""]
-    word_break = any(supports_long_word_breaking(lang) for lang in languages)
-
-    return {
-        "hyphenate_before_scaling": word_break,
-        "hyphenation_min_word_length": word_break and bool(hyphenate_before_scaling),
-    }
-
-
 def _is_hangul_character(char: str) -> bool:
     """Check if a character is Korean Hangul (syllables or jamo)."""
     if len(char) != 1:
@@ -422,55 +402,48 @@ def _split_with_cjk_awareness(text: str, detach_trailing_punctuation: bool = Tru
     word boundaries without inserting spaces between Thai words.
     """
     tokens: list[str] = []
-    current_token = ""
-
+    current = ""
     for char in text:
         if char.isspace():
-            if current_token:
-                _append_breakable_token(current_token, tokens)
-                current_token = ""
+            if current:
+                _append_breakable_token(current, tokens)
+            current = ""
         elif is_cjk_character(char) and not _is_hangul_character(char):
-            if char in KINSOKU_NOT_AT_START:
-                if current_token:
-                    current_token += char
-                elif tokens:
-                    tokens[-1] += char
-                else:
-                    current_token = char
-            elif char in KINSOKU_NOT_AT_END:
-                if current_token:
-                    _append_breakable_token(current_token, tokens)
-                current_token = char
-            else:
-                if current_token:
-                    if current_token[-1] in KINSOKU_NOT_AT_END:
-                        current_token += char
-                        tokens.append(current_token)
-                        current_token = ""
-                    else:
-                        _append_breakable_token(current_token, tokens)
-                        current_token = ""
-                        tokens.append(char)
-                else:
-                    tokens.append(char)
+            current = _add_cjk_character(char, current, tokens)
         else:
-            current_token += char
+            current += char
+    if current:
+        _append_breakable_token(current, tokens)
+    return _detach_trailing_punctuation(tokens) if detach_trailing_punctuation else tokens
 
-    if current_token:
-        _append_breakable_token(current_token, tokens)
 
-    if detach_trailing_punctuation:
-        final_tokens = []
-        for t in tokens:
-            m = DETACHABLE_TRAILING_PUNCT_RE.match(t)
-            if m and m.group(1):
-                final_tokens.append(m.group(1))
-                final_tokens.append(m.group(2))
-            else:
-                final_tokens.append(t)
-        return final_tokens
+def _add_cjk_character(char: str, current: str, tokens: list[str]) -> str:
+    """Add one CJK character (a token of its own, except where kinsoku keeps it with its
+    neighbour); returns the token still open."""
+    if char in KINSOKU_NOT_AT_START:  # stays with what comes before
+        if current or not tokens:
+            return current + char
+        tokens[-1] += char
+        return ""
+    if char in KINSOKU_NOT_AT_END:  # starts a token with what comes after
+        if current:
+            _append_breakable_token(current, tokens)
+        return char
+    if current and current[-1] in KINSOKU_NOT_AT_END:
+        tokens.append(current + char)
+    else:
+        if current:
+            _append_breakable_token(current, tokens)
+        tokens.append(char)
+    return ""
 
-    return tokens
+
+def _detach_trailing_punctuation(tokens: list[str]) -> list[str]:
+    out = []
+    for t in tokens:
+        m = DETACHABLE_TRAILING_PUNCT_RE.match(t)
+        out += [m.group(1), m.group(2)] if m and m.group(1) else [t]
+    return out
 
 
 def tokenize_styled_text(text: str, detach_trailing_punctuation: bool = True) -> list[tuple[str, bool]]:

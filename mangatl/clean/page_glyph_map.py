@@ -13,7 +13,6 @@ from mangatl.clean.glyph_mask import (
     refine_box_mask_to_glyphs,
     refine_mask_to_glyphs,
 )
-from mangatl.common.exceptions import CancellationError
 from mangatl.common.log import log_message
 from mangatl.engine import Model
 from mangatl.ml.hi_sam import predict_text_probability
@@ -58,8 +57,6 @@ class PageGlyphMap:
                 with self.models.use(Model.TEXT_SAM) as sam:
                     if self.prob is None and not self.failed:
                         self.prob = page_glyph_probability(self.image, partial(predict_text_probability, sam))
-            except CancellationError:
-                raise
             except Exception as e:
                 self.failed = True
                 log_message(
@@ -79,8 +76,6 @@ class PageGlyphMap:
                 if self._upscaled is None:
                     self._upscaled = UpscaledGlyphMap(self.image)
                 return self._upscaled.box_probability(box, partial(predict_text_probability, sam))
-        except CancellationError:
-            raise
         except Exception as e:
             self.upscale_boxes = False
             self._upscaled = None

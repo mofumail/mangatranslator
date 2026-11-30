@@ -12,8 +12,8 @@ the eval pages through the studio, letters them with fixed translations and show
 changed against a saved run.
 
 ```bash
-uv run python eval/harness.py check --against ref --name x --force --only om10   # quick (~2 min)
-uv run python eval/harness.py check --against ref --name x --force               # every set
+uv run python eval/harness.py check --against ref --name x --force --only om10   # quick (~45 s)
+uv run python eval/harness.py check --against ref --name x --force               # every set (~4.5 min)
 uv run python eval/harness.py run --name ref --force        # a new reference, when a change is meant
 uv run python eval/harness.py compare A B                   # report on two existing runs
 uv run python eval/rebuild_check.py eval/runs/x             # every page rebuilt from its project == its PNG
@@ -32,6 +32,9 @@ uv run python eval/rebuild_check.py eval/runs/x             # every page rebuilt
   rendered and the cleaned page with side-by-side images (reference | run | changes in red), which
   regions the changes fall in, and region differences (boxes, OCR, translation, outcome).
   Exit code 0 means no differences.
+- Every unit's draft is queued at the start and each page is lettered as soon as its draft is
+  over, while the rest draft: a unit's time in the report is what it added to the run, not
+  comparable with runs of the harness from before that.
 - `check` reruns with the reference's `--set` overrides and fixtures. Variants are runs with
   overrides, each checked against its own reference, e.g.
   `run --name ref-redraw --sets ch6,djn --set typesetting.sfx=redraw`,
@@ -41,6 +44,8 @@ uv run python eval/rebuild_check.py eval/runs/x             # every page rebuilt
   `run --name ref-grow --sets om10,ch6 --set typesetting.grow_short_text=true`.
 - The studio's lettering defaults (presets, em dash, synthetic styles, growing short text) are off
   in harness runs, so the fixtures decide all styling; `ref-grow` turns growing short text on.
+  Pages are written without PNG optimisation (`output.png_compression=0`): they are compared by
+  their pixels.
 - `fixtures --from RUN` writes the fixtures from a run's projects (one region per line). The
   fixtures of `om10` and `strip` are in git; those of the local-only sets (`ch6`, `djn`, and
   `keep/djn`) are not.

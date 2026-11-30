@@ -9,8 +9,7 @@ from PIL import Image
 from mangatl.clean.glyph_mask import art_in_fill, glyphs_missed_by_fill
 from mangatl.clean.inpainting import make_inpainter
 from mangatl.clean.page_glyph_map import PageGlyphMap
-from mangatl.common.cancellation import raise_if_cancelled
-from mangatl.common.exceptions import CancellationError, CleaningError, ImageProcessingError, ValidationError
+from mangatl.common.exceptions import CleaningError, ImageProcessingError, ValidationError
 from mangatl.common.image_utils import pil_to_cv2
 from mangatl.common.log import log_message
 from mangatl.common.scaling import scale_area, scale_kernel, scale_scalar
@@ -581,7 +580,6 @@ def clean_speech_bubbles(
             maximum=5000,
         )
         for detection in detections:
-            raise_if_cancelled()
             bbox = detection.get("bbox")
             seg_mask = detection.get("seg_mask")
             is_seg_mask = seg_mask is not None
@@ -696,7 +694,6 @@ def clean_speech_bubbles(
                     if inpainter is None:
                         raise ValueError(f"no inpainting model for {inpaint_method!r}")
                     for idx, bubble_info in enumerate(colored_bubbles):
-                        raise_if_cancelled()
                         mask_np = bubble_info["mask"]
                         mask_bool = mask_np.astype(bool)
                         inpaint_mask = _bubble_inpaint_mask(mask_bool, glyph_map, inpaint_method)
@@ -716,8 +713,6 @@ def clean_speech_bubbles(
                             )
                             bubble_info["inpainted"] = True
                             _resample_inpainted_bubble_color(pil_working, bubble_info, mask_bool)
-                        except CancellationError:
-                            raise
                         except Exception as e:
                             log_message(
                                 f"Inpainting failed for bubble {bbox_tuple}: {e}; falling back to standard fill",
@@ -726,8 +721,6 @@ def clean_speech_bubbles(
                             continue
 
                     cleaned_image = cv2.cvtColor(np.array(pil_working.convert("RGB")), cv2.COLOR_RGB2BGR)
-                except CancellationError:
-                    raise
                 except Exception as e:
                     log_message(
                         f"Inpainting aborted; falling back to standard fill: {e}",
@@ -760,8 +753,6 @@ def clean_speech_bubbles(
         return cleaned_image, processed_bubbles
     except OSError as e:
         raise ImageProcessingError(f"Error loading image {image_input}: {e!s}") from e
-    except CancellationError:
-        raise
     except Exception as e:
         raise CleaningError(f"Error cleaning speech bubbles: {e!s}") from e
 
