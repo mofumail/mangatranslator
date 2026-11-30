@@ -27,6 +27,19 @@ def test_a_stacked_word_is_lettered_as_big_as_its_column():
     assert stack["font_size"] > 160 and stack["lines"] == 5
 
 
+def test_stacked_words_keep_a_gap_between_them():
+    """Run 5: "Gonna cum" stacked read as GONNACUM: a space or line break leaves a gap."""
+    from mangatl.typeset.layout import _iter_vertical_units
+
+    units = _iter_vertical_units("GO ON\nUP")
+    assert [u[0] for u in units] == list("GOONUP")
+    assert [u[2] for u in units] == [False, False, True, False, True, False]
+    one = layout("GOON", stacked=True, vertical_max_font_size=120)
+    two = layout("GO ON", stacked=True, vertical_max_font_size=120)
+    height = lambda out: out["text_box"][3] - out["text_box"][1]  # noqa: E731
+    assert two["lines"] == one["lines"] == 4 and height(two) > height(one)
+
+
 def test_nothing_is_stacked_unless_asked():
     # a short word in a tall column stays one line at the page's cap: stacking is the agent's call
     line = layout("DETOX", stacked=False)

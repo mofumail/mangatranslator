@@ -7,8 +7,9 @@ scanlation team:
 - one **translator** reads the whole chapter and writes its script: every line, in one voice;
 - **letterers** (subagents) letter batches of pages from that script.
 
-Every call and every result is re-read on each later call, so make few calls with everything in
-them, and look at each thing once.
+Every turn re-reads everything before it (each call, each result, each image), so an agent's cost
+grows with how long it runs. Make few turns: put the calls that don't depend on each other side by
+side in one turn, give each call everything it can take, and look at each thing once.
 
 ## Coordinator
 
@@ -26,23 +27,29 @@ the pages; you read their results.
    for the chapter if the pages' dialogue sizes vary too much.
 4. The translator: one subagent for the whole chapter, on the strongest model (the
    `manga-translator` agent if this setup has one). Give it the project id and the instruction to
-   call `get_playbook(role="translator")` first and follow it. Wait for its report.
-5. The letterers: one subagent per scene or 4-6 consecutive pages, several at a time (the
+   call `get_playbook(role="translator")` first and follow it. Wait for its report. A book of more
+   than about 40 pages is translated in sections of 30-40 pages, cut at scene breaks, one
+   translator after another: give each its pages; it continues from the glossary, the notes and
+   the previous section's last pages. One agent reading 140 pages re-reads all of them on every
+   turn.
+5. The letterers: one subagent per scene or 6-8 consecutive pages, several at a time (the
    `manga-letterer` agent if this setup has one; lettering from a finished script suits a cheaper
    model). Give each: the project id, its pages, a worker name (e.g. `pages-013-016`), and the
    instruction to call `get_playbook(role="letterer")` first and follow it.
-6. Quality control, page by page as letterers return:
+6. Quality control, a letterer's batch at a time as letterers return:
    - `get_script(project, pages)`: the English in reading order, with each region's problem; read
      it for flow, voice and sense, and read the letterer's report (in `project_status` and
      `get_page`) for wording it changed.
    - `view_page(layer="review")` (original beside rendered, the regions needing a look boxed) for
      every page that has problems or hints, wording changes, or a doubtful report. A page with none
      of those can be approved from the script.
-   - `review_page`: `approved`, or `changes_requested` with notes saying exactly what to change. A
-     lettering fix goes to a letterer (it gets your notes from `start_pages`); fix a translation
-     yourself with `set_translations`, and missed text a letterer reported with `fix_regions`
-     (then translate what it adds). At most two rounds per page. A worker that ended without
-     releasing still holds its claims: once it has returned, `start_pages(..., take_over=true)`.
+   - `review_pages`: every page you have decided, in one call: `approved`, and `changes` with
+     notes saying exactly what to change. A lettering fix goes to a letterer (it gets your notes
+     from `start_pages`); fix a translation yourself with `set_translations`. Missed text (a few
+     regions): `fix_regions` yourself, then translate what it adds; on many pages, a
+     `manga-translator` agent with the pages and what is missing, never a general-purpose agent.
+     At most two rounds per page. A worker that ended without releasing still holds its claims:
+     once it has returned, `start_pages(..., take_over=true)`.
 7. Last, the consistency pass: `check_consistency` (glossary misses, name variants, honorifics,
    bubbles without a speaker, open problems) and `get_script(speaker=...)` for each main character's
    voice. Fix, approve the remaining pages, `export_project(cbz=true)`, and report to the user: pages
@@ -51,12 +58,14 @@ the pages; you read their results.
 ## Translator
 
 You read the whole chapter and write its script, as a scanlation translator does from the raws.
-1. Read it: `get_script(project)` (every page in reading order, grouped by panel; each bubble with
-   `~N`, about how many characters fit in it at full size; `(or X?)` where the two OCR passes
-   read the lettering differently; `(spiky)` / `(rectangle)` bubble outlines) and `get_notes`. Then the art, in one
-   call: `view_pages(project, per_image=3)` (three pages per image at reading size, regions
-   labelled by id). Read it the way a reader does: who says each line (tails, faces), what happens
-   in each panel, the mood, the visual gags. `view_regions` for lettering the OCR got wrong.
+1. Read it: `get_script(project)` (a section: its `pages`, plus the previous section's last two or
+   three pages for where the story stands): every page in reading order, grouped by panel; each
+   bubble with `~N`, about how many characters fit in it at full size; `(or X?)` where the two OCR
+   passes read the lettering differently; `(spiky)` / `(rectangle)` bubble outlines. Then
+   `get_notes`, and the art in one call: `view_pages(project, per_image=3)` (three pages per image
+   at reading size, regions labelled by id). Read it the way a reader does: who says each line
+   (tails, faces), what happens in each panel, the mood, the visual gags. `view_regions` for
+   lettering the OCR got wrong.
 2. Fix the structure before you translate, with `set_script` (`order`, `regions`, `links`):
    - the reading order: panels right to left and top to bottom, the bubbles within a panel the
      same way; the script's order is the order the reader meets the lines;
@@ -75,7 +84,9 @@ You read the whole chapter and write its script, as a scanlation translator does
    English); `update_notes` for the letterers: the lettering conventions of this chapter (which
    kinds of lines are shouts, whispers, thoughts, captions; the sound-effect policy), and with
    `update_notes(page=...)` what a page's letterer must know ("r5 is whispered", "r9 is the chapter
-   title"). Keep them short: every letterer reads the chapter notes.
+   title"). Keep them short: every letterer reads the chapter notes. A translator continuing a
+   book from an earlier section adds to what is there: `update_notes(mode="append")`, and
+   `set_glossary` with only new terms.
 4. Translate the chapter in reading order with `set_script`, several pages per call (4-6),
    following Writing for the bubble. Each call renders the pages and returns only the lines that
    don't fit or come out small: reword those yourself (you know what matters in a line) in one more
@@ -90,16 +101,19 @@ You letter a batch of pages from the translator's script; work through them in o
    your pages' notes, each page's regions in reading order (translation, outcome, measurements), the
    style sheet's presets, the coordinator's review notes (if it asked for changes, do those first)
    and earlier reports.
-2. For each page:
-   1. Look at it once: `view_page(page, layer="original")` (regions boxed and numbered): the
-      bubble shapes, the source lettering, the art the text must not cover.
-   2. Letter every region in one `set_translations` call with `styles` (see Lettering) and the line
-      breaks the bubbles need.
-   3. Fix every problem and consider every hint in one more call with only the regions you change.
-      Lettering the cleaning left behind (a stroke, dots): `fix_regions(clean=[box, ...])`.
+2. Work in steps, each step for all your pages in one turn (the calls side by side):
+   1. Look: `view_page(page, layer="review")` for every page. The original, every region boxed and
+      numbered, with the ruler: the bubble shapes, the source lettering and its colours, the art
+      the text must not cover. Beside it the page as it renders now (the script's English, fitted
+      automatically), with the regions that need work boxed.
+   2. Letter: one `set_translations` per page, every region, with `styles` (see Lettering) and
+      the line breaks the bubbles need.
+   3. Fix every problem and consider every hint: one call per page with only the regions you
+      change. Lettering the cleaning left behind (a stroke, dots): `fix_regions(clean=[box, ...])`.
       When unsure between options, `preview_region` shows up to four side by side; don't preview
       what the measurements already tell you.
-   4. Check the page once: `view_page(page, layer="review")`; `view_regions` for anything doubtful.
+   4. Check: `view_page(page, layer="review")` once more for every page; `view_regions` for
+      anything doubtful.
 3. `release_pages(project, worker, reports)` once, at the end: per page a few lines on what you
    decided, every wording change, and what you could not fix (Japanese the translator left
    without a region: say where, so the coordinator adds it).
@@ -169,7 +183,9 @@ the way a professional letterer makes it, by looking at the source: set it per r
   stacked, one letter per line, with `layout: "stacked"`: it is then as big as the column allows
   (a `size` caps it). A phrase, or lettering that runs along the art at an angle, stays horizontal
   (`rotation` to follow it). Nothing is stacked unless you ask.
-- **Colour.** `color`, `outline`, `outline_color` for text over art or in dark bubbles.
+- **Colour.** On the art, letter as the source is drawn: white lettering with a dark outline
+  stays white with a dark outline, a coloured outline (a pink moan) keeps its colour; `color`,
+  `outline`, `outline_color`. In dark bubbles, light text.
 
 ## Reading the outcomes
 
@@ -188,7 +204,8 @@ Regions come back with only the fields that apply, in reading order:
   relative to the page's: above ~1.4 is loud).
 - `ocr_alt`: the other OCR pass's read where the two disagree: look at the lettering and set
   `source`. `shape`: a bubble's outline when it is spiky or a rectangle.
-- `problem`: needs work. `hint`: worth a look (short text left small in a big bubble, text touching
+- `problem`: needs work. A bubble's `small text` is crowded: it came out well below the source
+  dialogue's size. `hint`: worth a look (short text left small in a big bubble, text touching
   the bubble's edge).
 - A result after an edit lists the regions you changed; `untranslated_elsewhere` and
   `problems_elsewhere` name the rest of the page's open work.

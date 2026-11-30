@@ -27,6 +27,7 @@ from mangatl.typeset.text import (
 VISUAL_WIDTH_EPSILON = 0.0
 HB_26_6_SCALE_FACTOR = 64.0
 VERTICAL_ADVANCE_TRACKING = 0.90
+VERTICAL_WORD_GAP = 0.5  # stacked words are set apart by this share of the font size
 VERTICAL_GROUPED_PUNCTUATION = set(".,;:!?…。．！？｡")
 
 
@@ -247,17 +248,21 @@ def _is_separator_or_space(ch: str) -> bool:
     return ch.isspace() or (len(category) > 0 and category[0] == "Z")
 
 
-def _iter_vertical_units(text: str) -> list[tuple[str, str]]:
-    units: list[tuple[str, str]] = []
+def _iter_vertical_units(text: str) -> list[tuple[str, str, bool]]:
+    """The letters of a stacked layout, one per line: (letter, style, whether a word break
+    comes before it). Spaces and line breaks aren't drawn; they leave a gap between words."""
+    units: list[tuple[str, str, bool]] = []
+    gap = False
     for segment_text, style_name in parse_styled_segments(text):
         current = ""
         current_is_punctuation = False
         for ch in segment_text:
             if _is_separator_or_space(ch):
                 if current:
-                    units.append((current, style_name))
+                    units.append((current, style_name, gap))
                     current = ""
                     current_is_punctuation = False
+                gap = bool(units)
                 continue
             if unicodedata.combining(ch) and current:
                 current += ch
@@ -267,11 +272,13 @@ def _iter_vertical_units(text: str) -> list[tuple[str, str]]:
                 current += ch
                 continue
             if current:
-                units.append((current, style_name))
+                units.append((current, style_name, gap))
+                gap = False
             current = ch
             current_is_punctuation = ch_is_punctuation
         if current:
-            units.append((current, style_name))
+            units.append((current, style_name, gap))
+            gap = False
     return units
 
 
@@ -374,7 +381,7 @@ def _build_vertical_layout(
     metrics,
 ) -> dict | None:
     lines_data_at_size = []
-    for unit_text, style_name in _iter_vertical_units(text):
+    for unit_text, style_name, gap in _iter_vertical_units(text):
         unit = _measure_vertical_unit(
             unit_text,
             style_name,
@@ -384,6 +391,7 @@ def _build_vertical_layout(
         )
         if unit is None:
             continue
+        unit["gap_before"] = gap
         lines_data_at_size.append(unit)
 
     if not lines_data_at_size:
@@ -398,6 +406,8 @@ def _build_vertical_layout(
         )
 
         unit["advance_height"] = advance_height
+        if unit["gap_before"] and index:
+            current_y += font_size * VERTICAL_WORD_GAP
         unit["origin_y"] = current_y + unit.get("baseline_offset_y", 0.0)
         if index == len(lines_data_at_size) - 1:
             current_y += advance_height

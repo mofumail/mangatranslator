@@ -70,7 +70,7 @@ al., AAAI 2021; CC BY-NC 4.0): *Tojime no Siora*, `eval/in/tojime_no_siora/`.
                                       or several regions, as one image
    release_pages (reports)
  coordinator
-   get_script, review_page, check_consistency
+   get_script, review_pages, check_consistency
    export_project          ──►        script.md, .cbz, what's still unresolved
 ```
 
@@ -86,7 +86,7 @@ works like a scanlation team:
 2. One **translator** reads the whole chapter (the script and the art), fixes the reading order and
    the OCR, writes the glossary and the notes for letterers, and translates every line in one
    voice, within each bubble's length budget, rewording what doesn't fit.
-3. **Letterers**, one per scene or 4-6 pages, letter the script: presets, sizes, line breaks,
+3. **Letterers**, one per scene or 6-8 pages, letter the script: presets, sizes, line breaks,
    placement. They change wording only to make a line fit, and report every change.
 4. The coordinator reviews the pages (the script for flow, the rendered page where something is
    flagged), runs a consistency pass and exports.
@@ -108,7 +108,7 @@ from Claude Code's transcripts.
 | Regions | `fix_regions` (text on the art: add what the detector missed, split, merge; clean up leftover lettering) |
 | Lettering | `start_pages` (claim a batch), `preview_region` (up to four variants side by side, nothing saved), `get_style_sheet`, `set_style_sheet`, `list_fonts` |
 | Chapter | `get_notes`, `update_notes` (chapter or page notes), `set_glossary`, `check_consistency` (glossary misses, name variants, honorifics, lines without a speaker) |
-| Workflow | `release_pages` (letterer reports), `review_page` (approve / request changes), `export_project` (script, CBZ) |
+| Workflow | `release_pages` (letterer reports), `review_pages` (approve / request changes, many pages per call), `export_project` (script, CBZ) |
 
 **Lettering.** Each project has a style sheet of presets. By default:
 

@@ -40,7 +40,9 @@ IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
 WORK_CACHE = 8  # stored pages kept loaded (a page's working data: masks, crops, canvas)
 CLAIM_TTL_S = 15 * 60  # a claim nobody renews lapses
 ACTIVITY_KEPT = 5000  # in memory, for the UI (all of it stays in activity.jsonl)
-SMALL_TEXT = 0.75  # font size under this share of the region's size cap reads as crowded
+# A bubble's text under this share of its size cap (the source dialogue's size) reads as crowded.
+# Text on the art isn't held to it: its cap is a ceiling, not the source's size.
+SMALL_TEXT = 0.75
 UNDERFILLED = 0.2  # text at its size cap covering less of the bubble than this: a hint to go bigger
 MAX_PREVIEWS = 4
 TAKEN_OVER = 0.6  # a text-on-art region this much inside an added box is replaced by it
@@ -62,7 +64,7 @@ DEFAULT_PRESETS = {
 
 # How a region's text came out (stages.render outcomes); the ones that need work
 PROBLEMS = {
-    "below_min_font": "text only fits below the minimum font size (too long for the bubble)",
+    "below_min_font": "text only fits below the minimum font size",
     "kept_original_no_fit": "text does not fit at all; the Japanese lettering was put back",
     "failed": "text could not be placed",
 }
@@ -351,21 +353,31 @@ class StudioProject:
                 page["state"] = "translated"
             self._save_meta()
 
-    def review(self, page_id: str, worker: str, verdict: str, notes: str) -> dict:
-        """approved, or changes_requested with notes the next worker on the page reads."""
-        if verdict not in ("approved", "changes_requested"):
-            raise StudioError("verdict is 'approved' or 'changes_requested'")
-        if verdict == "changes_requested" and not notes.strip():
-            raise StudioError("say what to change: notes")
-        self._drafted(page_id)
+    def review(self, approved: list[str], changes: dict[str, str], worker: str) -> dict[str, str]:
+        """Approve pages, or ask for changes with notes the next worker on the page reads; all
+        or nothing. Returns each page's state."""
+        if not approved and not changes:
+            raise StudioError("name the pages: approved and/or changes")
+        if set(approved) & set(changes):
+            raise StudioError(f"approved and changes both name {sorted(set(approved) & set(changes))}")
+        if empty := [page for page, notes in changes.items() if not notes.strip()]:
+            raise StudioError(f"say what to change on {', '.join(empty)}")
+        verdicts = {
+            **{page: ("approved", "") for page in approved},
+            **{page: ("changes_requested", n) for page, n in changes.items()},
+        }
+        for page_id in verdicts:
+            self._drafted(page_id)
         with self.lock:
-            page = self.page(page_id)
-            page.setdefault("reviews", []).append(
-                {"worker": worker, "verdict": verdict, "notes": notes, "t": time.time()}
-            )
-            page["state"] = verdict
+            now = time.time()
+            for page_id, (verdict, notes) in verdicts.items():
+                page = self.page(page_id)
+                page.setdefault("reviews", []).append(
+                    {"worker": worker, "verdict": verdict, "notes": notes, "t": now}
+                )
+                page["state"] = verdict
             self._save_meta()
-            return {"page": page_id, "state": verdict}
+        return {page_id: verdict for page_id, (verdict, _) in verdicts.items()}
 
     def notes(self) -> str:
         path = self.dir / "notes.md"
@@ -1571,8 +1583,8 @@ def _problem(region: dict) -> str | None:
     if region["outcome"] in PROBLEMS:
         return PROBLEMS[region["outcome"]]
     size, cap = region.get("font_size"), region.get("max_font")
-    if size and cap and size < SMALL_TEXT * cap:
-        return f"small text: {size:.0f}px, {size / cap:.0%} of this region's size cap ({cap:.0f}px); shorten or rebreak"
+    if region.get("kind") == "bubble" and size and cap and size < SMALL_TEXT * cap:
+        return f"small text: {size:.0f}px of {cap:.0f}px; shorten or rebreak"
     return None
 
 
@@ -1759,15 +1771,17 @@ REVIEW_AREA = 450_000  # px per side: a 1125x1600 page at 562x800; a strip secti
 
 
 def review_image(project: StudioProject, page_id: str) -> tuple[Image.Image, dict]:
-    """The original beside the rendered page at a reviewing size, with the regions that need a
-    look boxed on the rendered side (red problem, orange hint, blue untranslated)."""
+    """The original beside the rendered page at a reviewing size: on the original every region
+    boxed with its reading order and id, and the ruler; on the rendered side the regions that need
+    a look (red problem, orange hint, blue untranslated). One image for lettering a page and for
+    checking it."""
     info = project.page_info(page_id)
     original = project.image(page_id, "original")
     rendered = project.image(page_id, "rendered")
     scale = min(1.0, (REVIEW_AREA / (rendered.width * rendered.height)) ** 0.5, 1568 / rendered.height)
     size = (round(rendered.width * scale), round(rendered.height * scale))
     height = size[1]
-    original = original.resize(size, Image.Resampling.LANCZOS)
+    original = overlay(original.resize(size, Image.Resampling.LANCZOS), tuple(info["size"]), info["regions"])
     rendered = rendered.resize(size, Image.Resampling.LANCZOS)
     flagged = {r["id"]: (f, r) for r in info["regions"] if (f := _flag(r))}
     sx, sy = size[0] / info["size"][0], size[1] / info["size"][1]

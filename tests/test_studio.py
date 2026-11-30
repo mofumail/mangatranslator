@@ -45,7 +45,8 @@ def test_problems_an_agent_must_fix():
     assert "minimum font size" in str(_problem(region(outcome="below_min_font")))
     assert "Japanese lettering was put back" in str(_problem(region(outcome="kept_original_no_fit")))
     assert _problem(region(outcome="kept_original")) is None  # on purpose (a labelled SFX)
-    assert str(_problem(region(font_size=10))).startswith("small text")
+    assert str(_problem(region(kind="bubble", font_size=10))).startswith("small text")
+    assert _problem(region(kind="outside", font_size=10)) is None  # its cap is only a ceiling
 
 
 def test_overlay_scales_boxes_from_the_work_image():

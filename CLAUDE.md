@@ -41,7 +41,12 @@ uv run python eval/rebuild_check.py eval/runs/X                                 
   startup context re-read on every request): every agent re-reads the tool list and all earlier
   results on each call. Tool results go through `agent_page` / `agent_region` (no empty fields,
   no defaults, each problem once, edits return only what changed); keep tool descriptions short
-  and don't add a tool where a parameter of an existing one does.
+  and don't add a tool where a parameter of an existing one does. An agent's cost is turns x
+  context, so it grows with how long it runs (run 5, 142 pages: 100M; one translator for the book
+  reached 415k context): the playbook has agents batch independent calls into one turn, letterers
+  look at a page through one review image, long books get a translator per section. A false
+  problem costs twice: its text is re-read, and agents rework what was fine (run 5's "small
+  text" on text on the art was a quarter of all result text).
 - `mangatl/project/capture.py` `READ_KEYS`: every region key typesetting reads must be listed there
   (and carried by capture `_region` / `_item`); `tests/test_project.py` enforces it. Keys the
   renderer writes (`mt_outcome`, `mt_font_size`, `mt_max_font`, `mt_layout`) are listed in the test.
