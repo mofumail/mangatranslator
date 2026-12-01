@@ -46,7 +46,11 @@ uv run python eval/rebuild_check.py eval/runs/X                                 
   reached 415k context): the playbook has agents batch independent calls into one turn, letterers
   look at a page through one review image, long books get a translator per section. A false
   problem costs twice: its text is re-read, and agents rework what was fine (run 5's "small
-  text" on text on the art was a quarter of all result text).
+  text" on text on the art was a quarter of all result text). Run 6 (18 pages, 6.8M: translator
+  48%, coordinator 41%): small text in the translator's `set_script` results drove a fifth of
+  its turns (now only letterers and the coordinator see it), and the coordinator lettering pages
+  itself was an eighth of the run (the playbook now routes lettering fixes to a letterer).
+  `eval/usage.py` lists Claude Code's advisor calls apart; they aren't the studio's.
 - `tests/roundtrip.py` `READ_KEYS`: every region key typesetting reads must be listed there
   (and carried by capture `_region` / `_item`); `tests/test_project.py` enforces the list and
   `test_studio_gpu` checks every capture of a page against the live values (capture doesn't

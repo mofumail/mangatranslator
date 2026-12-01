@@ -101,7 +101,16 @@ the letterers, limited to the studio tools each needs: a subagent then starts wi
 general-purpose tools, which in run 3 were most of each worker's tokens. Link them into your
 user-level agents so every Claude Code session has them, and edits here reach them:
 `mkdir -p ~/.claude/agents && ln -sf "$PWD"/docs/agents/*.md ~/.claude/agents/`. [`eval/usage.py`](eval/usage.py) reports what a run cost
-from Claude Code's transcripts.
+from Claude Code's transcripts (advisor calls apart).
+
+The coordinator is the session you start the run in, and it re-reads everything that session
+loads on every turn. In run 6, the listings that session's plugins and other MCP servers added
+(skills, deferred tools, agents, server instructions) came to about 11k tokens per coordinator
+request, half of it the plugins' skill listing; Claude Code's advisor tool, which the subagents
+inherit, took 0.35M tokens over three calls (uncached, on Opus). Start studio runs in a session
+with only the studio's MCP server (`claude --strict-mcp-config --mcp-config <config with
+mangatl-studio>`; plugins are not affected by it), with the plugins you don't need for the run
+disabled and without the advisor.
 
 ## The tools
 

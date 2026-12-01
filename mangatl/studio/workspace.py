@@ -44,6 +44,10 @@ ACTIVITY_KEPT = 5000  # in memory, for the UI (all of it stays in activity.jsonl
 # A bubble's text under this share of its size cap (the source dialogue's size) reads as crowded.
 # Text on the art isn't held to it: its cap is a ceiling, not the source's size.
 SMALL_TEXT = 0.75
+# That problem's name. Small text is the letterers' to solve (line breaks, room, size), not the
+# words': the translator's and the editor's results leave it out (run 6: a fifth of the
+# translator's turns reworked lines for it, and half the lines flagged were within their ~N).
+SMALL = "small text"
 UNDERFILLED = 0.2  # text at its size cap covering less of the bubble than this: a hint to go bigger
 MAX_PREVIEWS = 4
 PAGE_EDITS = {"set_translations", "fix_regions", "annotate_regions"}  # tools that change a page's look
@@ -663,8 +667,8 @@ class StudioProject:
     def set_script(self, pages: dict[str, dict], worker: str) -> dict:
         """The translator's pass over several pages: per page any of order, regions (speaker,
         source, dismissed), links, translations, speakers (as edit), one render each. Returns per
-        page only what still needs work: the regions untranslated and those whose text doesn't fit
-        or comes out small; and the page's sentence links when they were set."""
+        page only what the words still need: the regions untranslated and those whose text doesn't
+        fit (small text is the letterers'); and the page's sentence links when they were set."""
         for page_id, change in pages.items():
             self._drafted(page_id)
             extra = set(change) - SCRIPT_FIELDS
@@ -689,7 +693,11 @@ class StudioProject:
             info = self.page_info(page_id)
             entry: dict[str, Any] = {"translated": f"{info['translated']}/{info['regions_total']}"}
             untranslated = [e.split(": ", 1)[0] for e in info["problems"] if e.endswith(": not translated")]
-            problems = dict(e.split(": ", 1) for e in info["problems"] if not e.endswith(": not translated"))
+            problems = {
+                rid: text
+                for rid, text in (e.split(": ", 1) for e in info["problems"])
+                if text != "not translated" and not text.startswith(SMALL)
+            }
             if untranslated:
                 entry["untranslated"] = untranslated
             if problems:
@@ -1061,7 +1069,8 @@ class StudioProject:
         """The chapter as a script: per page, each region in reading order on one line:
         number, id, [speaker], source → translation, and what's wrong with it; a line where a
         new panel starts. budgets: each bubble's `~N` (about how many characters fit at full
-        size). source=False: the English alone, as an editor reads it."""
+        size). source=False: the English alone, as an editor reads it, with only the problems the
+        words must solve (not small text, the letterers')."""
         lines = []
         for page_id in pages or self.pages:
             if self.page(page_id).get("draft") != "drafted":
@@ -1091,7 +1100,10 @@ class StudioProject:
                     lines.append(f"{r['order']}. {r['id']}{kind}: dismissed ({r['dismissed']})")
                     continue
                 fits = f" ~{r['fits']}" if budgets and r.get("fits") else ""
-                tail = f"   !! {r['problem']}" if r.get("problem") else ""
+                problem = r.get("problem")
+                if not source and problem and problem.startswith(SMALL):
+                    problem = None
+                tail = f"   !! {problem}" if problem else ""
                 alt = f" (or {r['ocr_alt']}?)" if r.get("ocr_alt") else ""
                 said = f"{r['ocr']}{alt} → " if source else ""
                 lines.append(
@@ -1660,7 +1672,7 @@ def _problem(region: dict, rewrapped: bool = False) -> str | None:
     if region.get("kind") == "bubble" and size and cap and size < SMALL_TEXT * cap:
         fix = "rebreak or remove the line breaks (kept as written)" if "\n" in region["translation"] else ""
         fix = ", ".join(f for f in (fix, "give it room (padding, box)") if f)
-        return f"small text: {size:.0f}px of {cap:.0f}px; {fix}, or say it tighter"
+        return f"{SMALL}: {size:.0f}px of {cap:.0f}px; {fix}, or say it tighter"
     return None
 
 
