@@ -426,7 +426,7 @@ def build(studio: Studio) -> MCPServer:
         """The chapter (or some pages) as a script: per page, each region in reading order, grouped
         by panel, with its speaker, source and translation, `~N` (about how many characters fit in
         a bubble at full size) and its problem if any. `speaker`: only that character's lines.
-        source=False: the English alone."""
+        source=False: the English alone (problems: only lines that don't fit)."""
         return call(
             "get_script",
             project,
@@ -497,9 +497,9 @@ def build(studio: Studio) -> MCPServer:
         order], "regions": {region_id: {"source" | "dismissed" | "speaker": ...}}, "links":
         [[region ids of one sentence split across bubbles, in reading order], ...] (a group of one
         unlinks), "translations": {region_id: text}, "speakers": {region_id: name}}}, all
-        optional. Each page is rendered once; returns per page only what still needs work
-        (untranslated regions, lines that don't fit or come out small) and, when you set links,
-        the page's linked groups."""
+        optional. Each page is rendered once; returns per page only what the words still need
+        (untranslated regions, lines that don't fit) and, when you set links, the page's linked
+        groups."""
 
         def run(p: StudioProject) -> dict:
             out = p.set_script(pages, worker)

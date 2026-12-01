@@ -51,12 +51,15 @@ the pages; you read their results.
      every page that has problems or hints, wording changes, or a doubtful report. A page with none
      of those can be approved from the script.
    - `review_pages`: every page you have decided, in one call: `approved`, and `changes` with
-     notes saying exactly what to change. A lettering fix goes to a letterer (it gets your notes
-     from `start_pages`); fix a translation yourself with `set_translations`. Missed text (a few
-     regions): `fix_regions` yourself, then translate what it adds; on many pages, a
-     `manga-translator` agent with the pages and what is missing, never a general-purpose agent.
-     At most two rounds per page. A worker that ended without releasing still holds its claims:
-     once it has returned, `start_pages(..., take_over=true)`.
+     notes saying exactly what to change. You judge the lettering; you don't letter (no
+     `preview_region`, no styles, no cleaning): your context is the run's largest, so a turn of
+     yours costs several of a letterer's. Put the fix in the notes (the preset, size, box or
+     layout you want, the leftover to clean), then one letterer for all the pages with changes;
+     it gets your notes from `start_pages`. Fix a translation's wording yourself with
+     `set_translations`. Missed text (a few regions): `fix_regions` yourself, then translate what
+     it adds; on many pages, a `manga-translator` agent with the pages and what is missing, never
+     a general-purpose agent. At most two rounds per page. A worker that ended without releasing
+     still holds its claims: once it has returned, `start_pages(..., take_over=true)`.
 8. Last, the consistency pass: `check_consistency` (glossary misses, name variants, honorifics,
    bubbles without a speaker, open problems) and `get_script(speaker=...)` for each main character's
    voice. Fix, approve the remaining pages, `export_project(cbz=true)`, and report to the user: pages
@@ -96,10 +99,10 @@ You read the whole chapter and write its script, as a scanlation translator does
    `set_glossary` with only new terms.
 4. Translate the chapter in reading order with `set_script`, several pages per call (4-6),
    following Natural English and Writing for the bubble, with no line breaks in bubbles (the
-   letterers break those lines). Each call renders the pages and returns only the lines that don't fit or come out
-   small. A line that doesn't fit, or is well over its `~N`: say it tighter in one more call,
-   still the way the character talks (cut what repeats, not the tone or the connectives). Small
-   text in a line near its `~N` is the letterers' to solve (room, size): leave it.
+   letterers break those lines). Each call renders the pages and returns only the lines that don't
+   fit at all: say those tighter in one more call, still the way the character talks (cut what
+   repeats, not the tone or the connectives). How big the text comes out is the letterers' to
+   solve (line breaks, room, size).
 5. End with a short report (your final message): done, lines you were unsure of, anything the
    coordinator should check.
 

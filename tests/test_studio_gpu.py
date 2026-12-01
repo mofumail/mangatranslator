@@ -84,6 +84,26 @@ def test_an_agent_translates_a_page_over_mcp(tmp_path, monkeypatch):
             unlink = {PAGE: {"links": [[first], [second]]}}
             _, text = await call("set_script", project=pid, pages=unlink, worker="translator")
             assert json.loads(text)[PAGE]["links"] == []
+            # small text is the letterers' to solve: the translator's result and the editor's
+            # script leave it out, the letterers and the coordinator see it
+            big = "r3"  # the page's biggest bubble: three times its line comes out small, and fits
+            crowded = {PAGE: {"translations": {big: " ".join([translations[big]] * 3)}}}
+            _, text = await call("set_script", project=pid, pages=crowded, worker="translator")
+            assert "problems" not in json.loads(text)[PAGE]
+            _, text = await call("get_page", project=pid, page=PAGE)
+            assert next(r for r in json.loads(text)["regions"] if r["id"] == big)["problem"].startswith(
+                "small text"
+            )
+            _, text = await call("get_script", project=pid, pages=[PAGE])
+            assert "small text" in text
+            _, text = await call("get_script", project=pid, pages=[PAGE], source=False)
+            assert "small text" not in text
+            await call(
+                "set_script",
+                project=pid,
+                pages={PAGE: {"translations": {big: translations[big]}}},
+                worker="translator",
+            )
 
             _, text = await call("start_pages", project=pid, pages=[PAGE], worker="page-002")
             start = json.loads(text)
