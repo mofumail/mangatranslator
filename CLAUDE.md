@@ -59,7 +59,10 @@ uv run python eval/rebuild_check.py eval/runs/X                                 
 - Project files: capture and edits put their blobs inside `Project.batch()`, written with the
   page in one commit (a commit per blob, each a sync to disk, was most of a draft's time). Blobs
   are PNGs encoded by Pillow: pyoxipng holds the GIL while it works (seconds on a big page),
-  stalling every other thread; an edit re-encodes only what changed (`Project.encoded`).
+  stalling every other thread; an edit re-encodes only what changed (`Project.encoded`). Output
+  pages are optimised by oxipng in a child process, on a temp file beside the page then moved
+  over it (`image_utils._oxipng`): no bytes through pipes, whose 4 KB writes each wait for the
+  GIL while other threads are busy.
 - Region fields the agent sets (`style`, `speaker`, `dismissed`, `link`) and the OCR's doubt
   (`ocr_alt`) live in the page document (`mangatl/project/model.py` Region) and in
   `stages.TEXT_STAGE_KEYS`, so they survive re-preparation.
