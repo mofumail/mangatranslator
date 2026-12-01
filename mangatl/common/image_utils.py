@@ -1,10 +1,11 @@
-import io
 import os
+import subprocess
+import sys
+import uuid
 from pathlib import Path
 
 import cv2
 import numpy as np
-import oxipng
 import torch
 from PIL import Image
 
@@ -50,6 +51,29 @@ def cv2_to_pil(cv2_image):
             rgba_image = cv2.cvtColor(cv2_image, cv2.COLOR_BGRA2RGBA)
             return Image.fromarray(rgba_image)
     return Image.fromarray(cv2_image)
+
+
+# pyoxipng holds the GIL while it works (seconds on a big page, #40), stalling every other thread
+# (the studio's requests, the draft), so it runs in a child process that optimises the file in
+# place; waiting on it releases the GIL. Nothing goes through pipes (subprocess sends input in
+# 4 KB writes, each waiting for the GIL while other threads are busy), and only oxipng is
+# imported there, so the child starts in tens of milliseconds.
+_OXIPNG_CHILD = (
+    "import sys, oxipng; oxipng.optimize(sys.argv[1], level=int(sys.argv[2]), optimize_alpha=True)"
+)
+
+
+def _oxipng(path: Path, level: int) -> None:
+    """Optimise the PNG at `path` in place with oxipng at `level`, in a child process."""
+    done = subprocess.run(
+        [sys.executable, "-c", _OXIPNG_CHILD, str(path), str(level)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    if done.returncode != 0:
+        lines = done.stderr.decode(errors="replace").strip().splitlines()
+        raise RuntimeError(lines[-1] if lines else f"oxipng exited with {done.returncode}")
 
 
 def save_image_with_compression(image, output_path, jpeg_quality=95, png_compression=2, verbose=False):
@@ -124,29 +148,20 @@ def save_image_with_compression(image, output_path, jpeg_quality=95, png_compres
         os.makedirs(output_path.parent, exist_ok=True)
 
         if output_format == "PNG":
-            buffer = io.BytesIO()
-            # oxipng recompresses the data anyway, so a slower Pillow level gains nothing
-            image.save(buffer, format="PNG", compress_level=1)
-            png_data = buffer.getvalue()
-
+            # Written beside the page and moved over it once optimised: readers (the review
+            # image, the inspector, export) never see a half-written page
+            tmp = output_path.with_name(f".{output_path.name}.{uuid.uuid4().hex}.tmp")
             try:
-                optimized_data = oxipng.optimize_from_memory(
-                    png_data, level=oxipng_level, optimize_alpha=True
-                )
-                with open(output_path, "wb") as f:
-                    f.write(optimized_data)
-            except oxipng.PngError as e:
-                log_message(
-                    f"oxipng optimization failed: {e}. Falling back to Pillow save.",
-                    verbose=verbose,
-                    always_print=True,
-                )
-                image.save(
-                    str(output_path),
-                    format="PNG",
-                    compress_level=max(0, min(png_compression, 6)),
-                    optimize=True,
-                )
+                # oxipng recompresses the data anyway, so a slower Pillow level gains nothing
+                image.save(tmp, format="PNG", compress_level=1)
+                try:
+                    _oxipng(tmp, oxipng_level)
+                except (RuntimeError, OSError) as e:  # Pillow's PNG instead: lossless, only bigger
+                    log_message(f"oxipng optimization failed: {e}", verbose=verbose, always_print=True)
+                    image.save(tmp, format="PNG", compress_level=1)
+                os.replace(tmp, output_path)
+            finally:
+                tmp.unlink(missing_ok=True)
         else:
             image.save(str(output_path), format=output_format, **save_options)
         return True
