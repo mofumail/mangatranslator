@@ -198,8 +198,8 @@ under it.
   the split only where the Japanese pauses or breaks off.
 - **Length.** `~20/7`: about 20 characters fit in the bubble at full size, the longest word that
   fits on a line has 7 letters (given only where the width limits it). Much more text comes out
-  smaller, and a longer word is hyphenated: choose words that fit the width where they say it as
-  naturally. Names stay as they are.
+  smaller, and a longer word comes out smaller or hyphenated: choose words that fit the width where
+  they say it as naturally. Names stay as they are.
 - **Voice.** Each character keeps the voice the notes give them; names and terms as the glossary.
 - **Honorifics.** Drop -san, -kun, -chan and -sama unless they carry meaning ("Leaf-san" is
   "Leaf"); keep nicknames, and senpai or sensei where the relationship needs them. Set the policy
@@ -208,9 +208,8 @@ under it.
   "grin"), small effects lettered small; signs, labels and captions as plain English.
 - **Line breaks.** Without `\n` the studio breaks the lines itself, at the biggest size that fits.
   A bubble keeps `\n` breaks exactly as written and sets the text at the size those lines fit.
-  They are the letterer's, for where they beat the studio's (if the text comes out smaller, take
-  them out): round bubbles read best with short first and last lines and longer middle ones (a
-  diamond shape); break at phrase boundaries.
+  They are the letterer's, for where they beat the studio's: round bubbles read best with short
+  first and last lines and longer middle ones (a diamond shape); break at phrase boundaries.
 - **Emphasis.** `*italic*` for a quoted or foreign word, `**bold**` for a stressed word; for a whole
   bubble the letterer uses the style (`bold`, `italic`, or a preset) instead of marking all of it.
 - **Punctuation.** "..." as the source does, "!?" for surprised shouts, "--" for cut-off speech (drawn
@@ -245,7 +244,8 @@ the way a professional letterer makes it, by looking at the source: set it per r
 - **Shape.** `align` left/right for text that hugs one side of a bubble or a caption; `line_spacing`
   to loosen or tighten; `padding`: the margin to the edge (smaller gives more room).
 - **Hyphens.** A name or long word broken at a syllable ("SAC-/CHAN") is better than tiny text. The
-  studio does it in bubbles without `\n`; with your own breaks, write the hyphen (`SAC-\nCHAN`).
+  studio does it in bubbles where the text would come out small, but not in text with `\n`: there,
+  write the hyphen yourself (`SAC-\nCHAN`).
 - **Placing text on the art.** A `box` moves the English anywhere (free space beside a narrow
   column); the original lettering is still erased. `rotation` follows lettering at an angle (a
   diagonal sound effect runs the length of its diagonal). A word drawn big down a tall column (a
@@ -272,15 +272,17 @@ Regions come back with only the fields that apply, in reading order:
   relative to the page's: above ~1.4 is loud).
 - `ocr_alt`: the other OCR pass's read where the two disagree: look at the lettering and set
   `source`. `shape`: a bubble's outline when it is spiky or a rectangle.
-- `problem`: needs work.
+- `problem`: needs work (two are separated by `;`). Besides the outcomes that aren't `fit`:
   - `small text: 11px of 22px`: crowded, well below its ceiling. First the line breaks (take yours
-    out, or hyphenate), then room inside the bubble (`padding`, `box`), and only then fewer words.
+    out, or hyphenate in them), then room inside the bubble (`padding`, `box`), and only then fewer
+    words.
   - `crosses the outline`: the text reaches past its bubble. Always fix it: a `box` inside the
-    outline, a smaller `size`, other breaks.
+    outline, less `offset`, a smaller `size`, other breaks.
   - `line breaks re-wrapped`: a line written with `\n` is too wide even at the minimum size, so the
     studio broke it again: rebreak.
-- `hint`: worth a look. Short text left small in a big bubble: a bigger `scale` may suit it. Text
-  touching the bubble's edge: rebreak, or more `padding`.
+- `hint`: worth a look. `without line breaks: 28px`: your `\n` cost size, usually take them
+  out. `touches the edge`: rebreak, or more `padding`. `fills 12% at full size`: small in a big
+  bubble, a bigger `scale` may suit it.
 - `cleaned`: per box of `fix_regions(clean=...)`, the share of it that `changed`. `nothing changed`:
   cleaning can't remove it (a rule, a frame); don't repeat that clean, report what is left.
 - A result after an edit lists the regions you changed; `untranslated_elsewhere` and
