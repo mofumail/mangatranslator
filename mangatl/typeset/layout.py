@@ -837,8 +837,9 @@ def find_optimal_layout(
       text (by 1 / LAYOUT_KEEP_SHARE), as in a short "Fu..." in a narrow bubble.
     - hyphenate_narrow: text that comes out small (under SMALL_TEXT of the cap) because a word is
       wider than its bubble gets the word broken, from NARROW_MIN_WORD letters on (names are
-      short), when that makes it NARROW_HYPHEN_GAIN bigger per word broken. Text that fits well is
-      left alone.
+      short), when that makes it NARROW_HYPHEN_GAIN bigger per word broken. Its trailing
+      marks go on a line of their own for the same gain ("MUR-/DERED/...!?", "AHH/..."). Text that
+      fits well is left alone.
     """
     spacing = line_spacing_mult
     if not vertical_stack and regular_typeface is not None:
@@ -942,7 +943,9 @@ def find_optimal_layout(
         broken = [run(True, False, NARROW_MIN_WORD)]
         if detach_trailing_punctuation:
             broken.append(run(True, True, NARROW_MIN_WORD))
-        hyphenated = _cleanest(broken)
+        # not LAYOUT_KEEP_SHARE: the small layout that keeps the marks attached would win here, then
+        # lose to `best`, and the word would stay whole and tiny
+        hyphenated = _cleanest(broken, 1 / NARROW_HYPHEN_GAIN)
         if hyphenated is not None and (
             best is None
             or hyphenated["font_size"] >= NARROW_HYPHEN_GAIN ** _broken_words(hyphenated) * best["font_size"]
@@ -953,12 +956,15 @@ def find_optimal_layout(
     return best
 
 
-def _cleanest(options: list[dict | None]) -> dict | None:
+LAYOUT_KEEP_SHARE = 0.6  # a less clean layout must allow 1/0.6 = 1.67x bigger text to win
+
+
+def _cleanest(options: list[dict | None], share: float = LAYOUT_KEEP_SHARE) -> dict | None:
     """The first of the layouts (in order of preference) that isn't clearly smaller than the
-    biggest; None when none fits."""
+    biggest (under `share` of its size); None when none fits."""
     valid = [o for o in options if o is not None]
     best = max((o.get("font_size", 0) for o in valid), default=0)
-    return next((o for o in valid if o.get("font_size", 0) >= LAYOUT_KEEP_SHARE * best), None)
+    return next((o for o in valid if o.get("font_size", 0) >= share * best), None)
 
 
 def _broken_words(layout: dict) -> int:
@@ -972,7 +978,6 @@ def _without_breaks(text: str) -> str:
 
 
 LINE_HEIGHT_EM = 1.0  # minimum baseline-to-baseline distance, in font sizes
-LAYOUT_KEEP_SHARE = 0.6  # a less clean layout must allow 1/0.6 = 1.67x bigger text to win
 NARROW_MIN_WORD = 6  # letters of the shortest word broken in a narrow bubble (names: Sakura, Annette)
 NARROW_HYPHEN_GAIN = 1.2  # each word broken must make the text this much bigger
 AUTO_BREAKS_GAIN = 1.2  # text this much bigger without the agent's line breaks: worth telling

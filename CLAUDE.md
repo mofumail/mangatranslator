@@ -75,8 +75,9 @@ uv run python eval/rebuild_check.py eval/runs/X                                 
   page can be compared pixel for pixel with the harness output; `ref-grow` covers
   `grow_short_text`.
 - Narrow bubbles: text that would come out under `SMALL_TEXT` (0.75) of its cap gets a word of 6+
-  letters broken with a hyphen when each break makes it 1.2x bigger (`hyphenate_narrow`,
-  `find_optimal_layout`); everything else lays out as without it. Kept `\n` lines aren't hyphenated;
+  letters broken with a hyphen when each break makes it 1.2x bigger, and its trailing marks on their
+  own line for the same gain ("AHH/...") (`hyphenate_narrow`, `find_optimal_layout`); everything else
+  lays out as without it. Kept `\n` lines aren't hyphenated;
   a hint names the size it would get without its breaks (`without line breaks: 28px`). Names the
   English dictionary can't break go by romaji syllables (`_romaji_syllable_breaks`). A style's
   `hyphenate: false` wins.
