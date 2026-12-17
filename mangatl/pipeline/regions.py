@@ -252,10 +252,21 @@ def add_text(w: WorkPage, boxes: list[Box], remove: Iterable[str] = ()) -> list[
     return sorted(new_ids, key=order.index)
 
 
-def clean_up(w: WorkPage, boxes: list[Box]) -> None:
+VISIBLE_CHANGE = 8  # a pixel changed by cleaning: some channel by more than this (of 255)
+
+
+def _changed_share(before: Image.Image, after: Image.Image) -> float:
+    """The share of pixels that visibly differ between two crops of one size."""
+    a, b = (np.asarray(im.convert("RGB")).astype(np.int16) for im in (before, after))
+    return float((np.abs(a - b).max(axis=2) > VISIBLE_CHANGE).mean())
+
+
+def clean_up(w: WorkPage, boxes: list[Box]) -> list[float]:
     """Erase what cleaning left inside `boxes` (page px, clipped with check_box) on the canvas:
     the letters the text map finds in a box (the whole box when it finds none), filled with the
-    surrounding colour when that is plain, else inpainted."""
+    surrounding colour when that is plain, else inpainted. Returns the share of each box's pixels
+    that visibly changed (0: nothing did; a rule or a frame beside letters stays, as the text
+    map doesn't take it for one)."""
     import cv2
 
     from mangatl.clean.glyph_mask import THRESHOLD, glyph_dilation_radius
@@ -268,8 +279,10 @@ def clean_up(w: WorkPage, boxes: list[Box]) -> None:
     radius = glyph_dilation_radius(size)
     inpainter = None
     canvas = w.canvas
+    changed = []
     for box in boxes:
         x1, y1, x2, y2 = box
+        before = canvas.crop(box)
         mask = np.zeros((size[1], size[0]), bool)
         ink = prob[y1:y2, x1:x2] > THRESHOLD if prob is not None else None
         if ink is not None and int(ink.sum()) >= 4:
@@ -283,15 +296,17 @@ def clean_up(w: WorkPage, boxes: list[Box]) -> None:
         )
         if solid >= OSB_SOLID_RATIO_THRESHOLD:
             canvas = paint_mask(canvas, mask, color)
-            continue
-        if inpainter is None:
-            inpainter = _create_osb_inpainter(w.config, False) or False
-        if inpainter:
-            mode = canvas.mode
-            canvas = inpainter.inpaint_mask(
-                canvas.convert("RGB"), mask, seed=max(1, w.config.cleaning.seed), composite_clip_bbox=box
-            )
-            canvas = canvas if canvas.mode == mode else canvas.convert(mode)
         else:
-            canvas = paint_mask(canvas, mask, color)
+            if inpainter is None:
+                inpainter = _create_osb_inpainter(w.config, False) or False
+            if inpainter:
+                mode = canvas.mode
+                canvas = inpainter.inpaint_mask(
+                    canvas.convert("RGB"), mask, seed=max(1, w.config.cleaning.seed), composite_clip_bbox=box
+                )
+                canvas = canvas if canvas.mode == mode else canvas.convert(mode)
+            else:
+                canvas = paint_mask(canvas, mask, color)
+        changed.append(_changed_share(before, canvas.crop(box)))
     w.canvas = canvas
+    return changed

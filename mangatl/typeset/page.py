@@ -217,6 +217,9 @@ def _text_render_config(config: Settings, sizes: _RenderSizes, is_outside_text: 
         synthetic_styles=ts.synthetic_styles,
         em_dash=ts.em_dash,
         keep_line_breaks=not is_outside_text,
+        hyphenate_narrow=not is_outside_text
+        and ts.hyphenate_narrow
+        and supports_long_word_breaking(ts.target_language),
     )
 
 
@@ -254,7 +257,8 @@ def _styled_config(rc: RenderingConfig, style: LetterStyle | None) -> RenderingC
         outline_px=style.outline if style.outline is not None else rc.outline_px,
         outline_color_rgb=rgb(style.outline_color) or rc.outline_color_rgb,
         align=style.align or rc.align,
-        hyphenate_before_scaling=rc.hyphenate_before_scaling if style.hyphenate is None else style.hyphenate,
+        hyphenate_before_scaling=rc.hyphenate_before_scaling and style.hyphenate is not False,
+        hyphenate_narrow=rc.hyphenate_narrow if style.hyphenate is None else style.hyphenate,
     )
 
 
@@ -538,7 +542,10 @@ def _grow_short_text(
         processing_scale,
         outlined,
         style,
+        hyphenate_narrow=False,  # bigger than the page's dialogue is no reason to break a word
     )
+    if grown is not None and (bubble["mt_font_size"] or 0) < size:
+        grown = None  # it only fits its cap with a word broken
     if grown is None:
         bubble["mt_font_size"], bubble["mt_layout"] = before[0], before[1]
         if render_info is not None and before[2] is not None:
@@ -547,6 +554,8 @@ def _grow_short_text(
         return None
     log_message(f"Bubble {bubble_id}: short text grown, max font {cap} -> {bigger}", verbose=config.verbose)
     bubble["mt_max_font"] = bigger
+    if bubble["mt_layout"]:  # its line breaks cost it nothing: it is above the dialogue's size
+        bubble["mt_layout"].pop("auto_font", None)
     return grown
 
 
@@ -683,6 +692,7 @@ def _render_bubble_once(
     processing_scale: float,
     outlined: bool = False,
     style: LetterStyle | None = None,
+    hyphenate_narrow: bool = True,
 ) -> Image.Image | None:
     """Render one speech bubble translation, or None if it could not be placed.
 
@@ -713,6 +723,8 @@ def _render_bubble_once(
     render_config = _styled_config(render_config, style)
     box = style.box if style is not None and style.box else None  # the text area, instead of the bubble
     render_config = _stacked_config(render_config, style, box or bbox)
+    if not hyphenate_narrow:
+        render_config = dataclasses.replace(render_config, hyphenate_narrow=False)
     if style is not None and style.color:
         text_color_rgb = rgb(style.color)
 
@@ -733,6 +745,7 @@ def _render_bubble_once(
             raise_on_safe_error=raise_on_safe_error and not box,
             fallback_padding_pixels=render_config.padding_pixels if box else None,
             offset=style.offset if style is not None else None,
+            bubble_mask=_outline_mask(mask, base_mask, bbox, image.size),
         )
         # set by this call (a pasted crop's info isn't)
         bubble["mt_font_size"], bubble["mt_layout"] = out.info.get("font_size"), out.info.get("layout")
@@ -799,6 +812,25 @@ def _render_bubble_once(
     except (RenderingError, FontError) as e:
         log_message(f"Text rendering failed: {e}", verbose=verbose)
         return None
+
+
+USABLE_MASK = 0.35  # a mask covering less of its bubble's box than this doesn't show its outline
+
+
+def _outline_mask(
+    mask: np.ndarray | None, base_mask: np.ndarray | None, bbox, page_size: tuple[int, int]
+) -> np.ndarray | None:
+    """The bubble inside its drawn outline (0/255), what its text is checked against: what was
+    detected (base_mask) and cleaned. None when the masks don't show it."""
+    w, h = page_size
+    found = [m for m in (mask, base_mask) if m is not None and m.shape[:2] == (h, w)]
+    if not found:
+        return None
+    outline = np.where(np.any([m > 0 for m in found], axis=0), np.uint8(255), np.uint8(0))
+    x1, y1, x2, y2 = (int(v) for v in bbox)
+    if np.count_nonzero(outline) < USABLE_MASK * (x2 - x1) * (y2 - y1):
+        return None
+    return outline
 
 
 def _render_action(bubble: dict[str, Any], text: str) -> str:

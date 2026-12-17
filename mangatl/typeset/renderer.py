@@ -17,7 +17,7 @@ from mangatl.typeset.drawing import (
     skia_surface_to_pil,
 )
 from mangatl.typeset.fonts import find_font_variants, get_font_features, sanitize_text_for_font
-from mangatl.typeset.layout import find_optimal_layout
+from mangatl.typeset.layout import _styled_line_ink_path, find_optimal_layout
 from mangatl.typeset.text import parse_styled_segments
 
 
@@ -50,6 +50,7 @@ class RenderingConfig:
     synthetic_styles: bool = False  # bold / italic drawn from the regular font when missing
     em_dash: bool = False  # draw em dashes (else they become hyphens, which wrap better)
     keep_line_breaks: bool = False  # explicit lines as written (bubbles), else wrapped further
+    hyphenate_narrow: bool = False  # break a word too wide for its bubble when the text comes out small
 
 
 GRAYSCALE_MIDPOINT = 128  # Threshold for determining text color
@@ -369,6 +370,7 @@ def render_text_skia(
     fallback_padding_pixels: float | None = None,
     layout_dimensions: tuple[float, float] | None = None,
     offset: tuple[float, float] | None = None,
+    bubble_mask: np.ndarray | None = None,
 ) -> Image.Image:
     """
     Fits and renders text within a bounding box using Skia and HarfBuzz.
@@ -397,6 +399,8 @@ def render_text_skia(
         bubble_color_bgr: Background color of the bubble (BGR tuple). Used to determine text color.
         config: RenderingConfig object containing all rendering parameters. If None, uses defaults.
         fallback_padding_pixels: Pixel inset for the no-mask padded-bbox fallback; None keeps the ratio-based fallback.
+        bubble_mask: The bubble's own outline (0/255), which the drawn text is checked against
+            (_measure); the text is still fitted in cleaned_mask, or the bbox without one.
         verbose: Whether to print detailed logs.
 
     Returns:
@@ -520,6 +524,7 @@ def render_text_skia(
             use_vertical_stack,
             config.hyphenation_language,
             config.keep_line_breaks,
+            config.hyphenate_narrow,
         )
 
     try:
@@ -555,8 +560,21 @@ def render_text_skia(
         "synthetic": config.synthetic_styles,
     }
     measured = _measure(
-        layout_data, (target_center_x, target_center_y), bbox, cleaned_mask, pil_image.size, config.align
+        layout_data,
+        (target_center_x, target_center_y),
+        bbox,
+        cleaned_mask,
+        pil_image.size,
+        config.align,
+        bubble_mask,
     )
+    if bubble_mask is not None and _crosses_outline(
+        _block_ink(layout_data, config.align, preload_hb_faces, features_to_enable),
+        (target_center_x, target_center_y),
+        rotation_deg,
+        bubble_mask,
+    ):
+        measured["crosses"] = True
 
     skia_bg_color = None
     if text_background_color is not None:
@@ -629,12 +647,14 @@ def _measure(
     mask: np.ndarray | None,
     page_size: tuple[int, int],
     align: str = "center",
+    bubble_mask: np.ndarray | None = None,
 ) -> dict:
     """Where the text block landed and how it sits in its area (the bubble's mask, else the box):
     the block's box on the page, its line count (and `rewrapped` when the agent's line breaks
-    had to be wrapped further), the share of the area it covers, and the
-    smallest margin of its lines to the area's edge (0: one touches or crosses it). Rotation is
-    ignored."""
+    had to be wrapped further; `auto_font`, the size without them when clearly bigger), the share
+    of the area it covers, and the smallest margin of its lines to the area's edge (0: one touches
+    or crosses it); for a box in a bubble, to the bubble's (bubble_mask). Rotation is ignored here
+    (_crosses_outline takes it into account)."""
     import cv2
 
     lines = layout_data["lines"]
@@ -649,8 +669,16 @@ def _measure(
     out = {"text_box": [round(tx1), round(ty1), round(tx2), round(ty2)], "lines": len(lines)}
     if layout_data.get("rewrapped"):
         out["rewrapped"] = True
+    if layout_data.get("auto_size"):
+        out["auto_font"] = layout_data["auto_size"]
     x1, y1, x2, y2 = (int(v) for v in bbox)
     pw, ph = page_size
+    box_area = None
+    if mask is None and bubble_mask is not None:  # a box in a bubble
+        box_area = (x2 - x1) * (y2 - y1)
+        mask = bubble_mask
+        x1, y1, w, h = cv2.boundingRect(mask)
+        x2, y2 = x1 + w, y1 + h
     if mask is not None and mask.shape[:2] == (ph, pw):
         pad = 2
         ox, oy = max(0, x1 - pad), max(0, y1 - pad)
@@ -682,6 +710,67 @@ def _measure(
         ys = np.round(np.linspace(by1, by2, 4) - oy).astype(int)
         edge = np.concatenate([dist[ys[0], xs], dist[ys[-1], xs], dist[ys, xs[0]], dist[ys, xs[-1]]])
         margin = min(margin, float(edge.min()))
-    out["fill"] = round(width * height / area, 2)
+    out["fill"] = round(width * height / (box_area or area), 2)
     out["margin"] = round(margin, 1)
     return out
+
+
+def _block_ink(layout_data: dict, align: str, hb_faces: dict, features: dict) -> skia.Path:
+    """The block's glyph outlines placed as draw_layout places them, the block's centre at (0, 0)."""
+    block = skia.Path()
+    lines, size = layout_data["lines"], layout_data["font_size"]
+    stacked = layout_data.get("orientation") == "vertical"
+    m, step = layout_data["metrics"], layout_data["line_height"]
+    if stacked:
+        top = -float(layout_data.get("block_height") or 0.0) / 2
+    else:
+        top = -((len(lines) - 1) * step - m.fAscent + m.fDescent) / 2
+    for i, line in enumerate(lines):
+        width = float(line["width"])
+        ink = _styled_line_ink_path(line["text_with_markers"], width, size, hb_faces, features)
+        if ink is None:
+            continue
+        if stacked:
+            x, y = -(line["left"] + line["right"]) / 2, top + line["origin_y"]
+        else:
+            half = float(layout_data["max_line_width"]) / 2
+            x = {"left": -half, "right": half - width}.get(align, -width / 2)
+            y = top - m.fAscent + i * step
+        block.addPath(ink, x, y)
+    return block
+
+
+OUTLINE_TOLERANCE = 3  # px on a 1 MP page: the outline's own width, and how exact masks are
+OUTLINE_MIN_INK = 6  # pixels of lettering past that: less is a stroke's tip
+
+
+def _crosses_outline(
+    ink: skia.Path, center: tuple[float, float], rotation_deg: float, bubble_mask: np.ndarray
+) -> bool:
+    """Whether the block's lettering, as drawn (moved to `center` and rotated), reaches past the
+    bubble's outline by more than a few px."""
+    import cv2
+
+    ph, pw = bubble_mask.shape[:2]
+    tolerance = max(2, round(OUTLINE_TOLERANCE * math.sqrt(pw * ph / 1e6)))
+    placed = skia.Path()
+    ink.transform(skia.Matrix().preTranslate(*center).preRotate(rotation_deg or 0.0), placed)
+    bounds = placed.computeTightBounds()
+    x1, y1 = math.floor(bounds.left()), math.floor(bounds.top())
+    x2, y2 = math.ceil(bounds.right()), math.ceil(bounds.bottom())
+    if x2 <= x1 or y2 <= y1:
+        return False
+    surface = skia.Surface(x2 - x1, y2 - y1)
+    with surface as canvas:
+        canvas.translate(-x1, -y1)
+        canvas.drawPath(placed, skia.Paint(AntiAlias=True))
+    drawn = surface.toarray()[..., 3] >= 128
+    # the mask under the text and `tolerance` around it, empty where that leaves the page
+    t = tolerance
+    under = np.zeros((y2 - y1 + 2 * t, x2 - x1 + 2 * t), np.uint8)
+    px1, py1, px2, py2 = max(0, x1 - t), max(0, y1 - t), min(pw, x2 + t), min(ph, y2 + t)
+    if px2 > px1 and py2 > py1:
+        under[py1 - y1 + t : py2 - y1 + t, px1 - x1 + t : px2 - x1 + t] = bubble_mask[py1:py2, px1:px2] > 0
+    disc = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * t + 1, 2 * t + 1))
+    allowed = cv2.dilate(under, disc)[t:-t, t:-t] > 0
+    return int((drawn & ~allowed).sum()) >= OUTLINE_MIN_INK

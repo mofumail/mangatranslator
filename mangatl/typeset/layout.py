@@ -8,6 +8,7 @@ import uharfbuzz as hb
 
 from mangatl.common.exceptions import RenderingError
 from mangatl.common.log import log_message
+from mangatl.typeset.style import SMALL_TEXT
 from mangatl.typeset.text import (
     NO_SPACE_BEFORE_MARKER,
     STYLE_PATTERN,
@@ -817,13 +818,15 @@ def find_optimal_layout(
     vertical_stack: bool = False,
     hyphenation_language: str = "",
     keep_line_breaks: bool = False,
+    hyphenate_narrow: bool = False,
 ) -> dict:
     """Find the optimal font size and layout, the way a letterer would.
 
     - Line breaks: with keep_line_breaks (bubbles) the agent's explicit lines are kept as
       written and the text is set at the size they fit (run 6: four lines wrapped again into
       eight choppy ones at a bigger size). Only when they don't fit even at the minimum size is
-      each line wrapped, and the layout says so (`rewrapped`), for the agent to rebreak.
+      each line wrapped, and the layout says so (`rewrapped`), for the agent to rebreak. When the
+      text without its breaks would be clearly bigger, the layout carries that size (`auto_size`).
 
     - Line spacing: lettering fonts disagree on built-in line spacing (CC Wild Words is 0.86 em,
       so lines of capitals nearly touch; Comic Neue and Anime Ace are 1.15-1.25). Tight fonts
@@ -832,40 +835,51 @@ def find_optimal_layout(
       words ("NEUROTOX-/IN") and moves trailing punctuation to its own line ("MOTHER" / "!!").
       Lay out without the tricks first and only accept them when they allow clearly bigger
       text (by 1 / LAYOUT_KEEP_SHARE), as in a short "Fu..." in a narrow bubble.
+    - hyphenate_narrow: text that comes out small (under SMALL_TEXT of the cap) because a word is
+      wider than its bubble gets the word broken, from NARROW_MIN_WORD letters on (names are
+      short), when that makes it NARROW_HYPHEN_GAIN bigger per word broken. Text that fits well is
+      left alone.
     """
     spacing = line_spacing_mult
     if not vertical_stack and regular_typeface is not None:
         spacing *= max(1.0, LINE_HEIGHT_EM / _line_em(regular_typeface))
 
+    def search(
+        content: str,
+        hyph: bool,
+        detach: bool,
+        min_word: int = hyphenation_min_word_length,
+        keep: bool = False,
+    ) -> dict:
+        return _search_layout(
+            content,
+            max_render_width,
+            max_render_height,
+            regular_hb_face,
+            regular_typeface,
+            loaded_hb_faces,
+            features_to_enable,
+            min_font_size,
+            max_font_size,
+            spacing,
+            hyph,
+            min_word,
+            badness_exponent,
+            verbose,
+            bubble_id,
+            safe_area_mask,
+            box_top_left,
+            detach,
+            vertical_stack,
+            hyphenation_language,
+            keep_breaks=keep,
+        )
+
     if keep_line_breaks and not vertical_stack and "\n" in text:
-        as_written = "\n".join(line for line in text.split("\n") if line.strip())
-        try:
-            return _search_layout(
-                as_written,
-                max_render_width,
-                max_render_height,
-                regular_hb_face,
-                regular_typeface,
-                loaded_hb_faces,
-                features_to_enable,
-                min_font_size,
-                max_font_size,
-                spacing,
-                False,
-                hyphenation_min_word_length,
-                badness_exponent,
-                verbose,
-                bubble_id,
-                safe_area_mask,
-                box_top_left,
-                False,
-                False,
-                hyphenation_language,
-                keep_breaks=True,
-            )
-        except RenderingError:
-            wrapped = find_optimal_layout(
-                as_written,
+
+        def automatic(content: str) -> dict:
+            return find_optimal_layout(
+                content,
                 max_render_width,
                 max_render_height,
                 regular_hb_face,
@@ -885,34 +899,27 @@ def find_optimal_layout(
                 detach_trailing_punctuation,
                 vertical_stack,
                 hyphenation_language,
+                hyphenate_narrow=hyphenate_narrow,
             )
-            wrapped["rewrapped"] = len(wrapped["lines"]) > as_written.count("\n") + 1
-            return wrapped
 
-    def run(hyph: bool, detach: bool) -> dict | None:
+        as_written = "\n".join(line for line in text.split("\n") if line.strip())
         try:
-            return _search_layout(
-                text,
-                max_render_width,
-                max_render_height,
-                regular_hb_face,
-                regular_typeface,
-                loaded_hb_faces,
-                features_to_enable,
-                min_font_size,
-                max_font_size,
-                spacing,
-                hyph,
-                hyphenation_min_word_length,
-                badness_exponent,
-                verbose,
-                bubble_id,
-                safe_area_mask,
-                box_top_left,
-                detach,
-                vertical_stack,
-                hyphenation_language,
-            )
+            kept = search(as_written, False, False, keep=True)
+        except RenderingError:
+            kept = automatic(as_written)
+            kept["rewrapped"] = len(kept["lines"]) > as_written.count("\n") + 1
+        if "\n" in as_written and kept["font_size"] < max_font_size:
+            try:
+                auto_size = automatic(_without_breaks(as_written))["font_size"]
+            except RenderingError:
+                auto_size = 0
+            if auto_size >= AUTO_BREAKS_GAIN * kept["font_size"]:
+                kept["auto_size"] = auto_size
+        return kept
+
+    def run(hyph: bool, detach: bool, min_word: int = hyphenation_min_word_length) -> dict | None:
+        try:
+            return search(text, hyph, detach, min_word)
         except Exception:
             return None
 
@@ -926,39 +933,49 @@ def find_optimal_layout(
         options.append(run(False, True))
     if hyphenate_before_scaling and detach_trailing_punctuation:
         options.append(run(True, True))
+    best = _cleanest(options)
+    if (
+        hyphenate_narrow
+        and not vertical_stack
+        and (best is None or best["font_size"] < SMALL_TEXT * max_font_size)
+    ):
+        broken = [run(True, False, NARROW_MIN_WORD)]
+        if detach_trailing_punctuation:
+            broken.append(run(True, True, NARROW_MIN_WORD))
+        hyphenated = _cleanest(broken)
+        if hyphenated is not None and (
+            best is None
+            or hyphenated["font_size"] >= NARROW_HYPHEN_GAIN ** _broken_words(hyphenated) * best["font_size"]
+        ):
+            return hyphenated
+    if best is None:  # raises the search's own error
+        return search(text, hyphenate_before_scaling, detach_trailing_punctuation)
+    return best
+
+
+def _cleanest(options: list[dict | None]) -> dict | None:
+    """The first of the layouts (in order of preference) that isn't clearly smaller than the
+    biggest; None when none fits."""
     valid = [o for o in options if o is not None]
-    if not valid:  # raises the search's own error
-        return _search_layout(
-            text,
-            max_render_width,
-            max_render_height,
-            regular_hb_face,
-            regular_typeface,
-            loaded_hb_faces,
-            features_to_enable,
-            min_font_size,
-            max_font_size,
-            spacing,
-            hyphenate_before_scaling,
-            hyphenation_min_word_length,
-            badness_exponent,
-            verbose,
-            bubble_id,
-            safe_area_mask,
-            box_top_left,
-            detach_trailing_punctuation,
-            vertical_stack,
-            hyphenation_language,
-        )
-    best = max(o.get("font_size", 0) for o in valid)
-    for o in valid:  # in order of preference
-        if o.get("font_size", 0) >= LAYOUT_KEEP_SHARE * best:
-            return o
-    return valid[0]
+    best = max((o.get("font_size", 0) for o in valid), default=0)
+    return next((o for o in valid if o.get("font_size", 0) >= LAYOUT_KEEP_SHARE * best), None)
+
+
+def _broken_words(layout: dict) -> int:
+    """Lines ending in a hyphen (at least 1: a break without one, as in Korean or Thai)."""
+    return max(1, sum(line["text_with_markers"].rstrip("*").endswith("-") for line in layout["lines"]))
+
+
+def _without_breaks(text: str) -> str:
+    """The text with its line breaks as spaces, a word broken by hand ("APOTHE-/CARY") whole."""
+    return re.sub(r"(?<=\w)-(\**)\n\1(?=\w)", "", text).replace("\n", " ")
 
 
 LINE_HEIGHT_EM = 1.0  # minimum baseline-to-baseline distance, in font sizes
 LAYOUT_KEEP_SHARE = 0.6  # a less clean layout must allow 1/0.6 = 1.67x bigger text to win
+NARROW_MIN_WORD = 6  # letters of the shortest word broken in a narrow bubble (names: Sakura, Annette)
+NARROW_HYPHEN_GAIN = 1.2  # each word broken must make the text this much bigger
+AUTO_BREAKS_GAIN = 1.2  # text this much bigger without the agent's line breaks: worth telling
 _LINE_EM_CACHE: dict = {}
 
 

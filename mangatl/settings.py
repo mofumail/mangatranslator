@@ -157,6 +157,9 @@ class TypesettingSettings(_Section):
     em_dash: bool = False  # "--" becomes an em dash and dashes are drawn as such (else as hyphens)
     # Short text left small in a big bubble is lettered bigger (typeset.page._grow_short_text)
     grow_short_text: bool = False
+    # A bubble too narrow for a word, so its text would come out small, gets the word broken with a
+    # hyphen, names included (typeset.layout.find_optimal_layout)
+    hyphenate_narrow: bool = False
 
 
 class OutputSettings(_Section):
