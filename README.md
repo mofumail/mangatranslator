@@ -87,14 +87,18 @@ works like a scanlation team:
 1. The **coordinator** drafts the chapter and sets up the lettering's style sheet.
 2. One **translator** reads the whole chapter (the script and the art), fixes the reading order and
    the OCR, writes the glossary and the notes for letterers, and translates every line in one
-   voice, using each bubble's length budget as room, rewording what doesn't fit.
+   voice, using each bubble's room (its characters and, where it is narrow, its longest word),
+   rewording what doesn't fit.
 3. An **editor** reads the English alone, start to finish, and rewrites the lines that read stiff
    or translated (text only, so it costs little).
-4. **Letterers**, one per scene or 6-8 pages, letter the script: presets, sizes, line breaks (a
-   bubble keeps them as written), placement. They change wording only to make a line fit, report
-   every change, and release a page only after looking at it since their last change.
-5. The coordinator reviews the pages (the script for flow, the rendered page where something is
-   flagged), runs a consistency pass and exports.
+4. **Letterers**, one per 6-8 pages, letter the pages that need it (a problem, a hint or a note from
+   the translator; the coordinator looks at the others itself): presets, sizes, line breaks where
+   theirs beat the studio's (a bubble keeps them as written), placement. They change wording only to
+   make a line fit, report every change, and release a page only after looking at it since their
+   last change.
+5. The coordinator reviews the pages (the script for flow, the rendered pages three to an image, the
+   original beside a page that looks wrong), sends fixes back to letterers in even batches, runs a
+   consistency pass and exports.
 
 [`docs/agents/`](docs/agents) has Claude Code agent definitions for the translator, the editor and
 the letterers, limited to the studio tools each needs: a subagent then starts without Claude Code's
@@ -142,8 +146,9 @@ padding.
 Inline `*italic*` and `**bold**` work for single words, and `--` is drawn as an em dash. Styles are
 saved in the page document and survive re-rendering. Lettering decisions are the agent's, made by
 looking at the source as a letterer would (which preset a bubble calls for, whether a word drawn
-in a tall column is stacked with `layout: "stacked"`); the studio only fits the size, and letters
-short text that would sit small in a big bubble bigger.
+in a tall column is stacked with `layout: "stacked"`); the studio only fits the size, hyphenates a
+word too wide for a narrow bubble, and letters short text that would sit small in a big bubble
+bigger.
 
 ## Inspector UI
 
