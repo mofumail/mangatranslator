@@ -39,23 +39,25 @@ the pages; you read their results.
    `get_playbook(role="editor")` first and follow it. It reads the English on its own and rewrites
    the lines that read stiff. Wait for its report and check the lines it says it changed in
    meaning.
-6. The letterers: one subagent per scene or 6-8 consecutive pages, several at a time (the
-   `manga-letterer` agent if this setup has one; lettering from a finished script suits a cheaper
-   model). Give each: the project id, its pages, a worker name (e.g. `pages-013-016`), and the
-   instruction to call `get_playbook(role="letterer")` first and follow it.
+6. The letterers, only for the pages that need one: those with problems or hints in
+   `project_status`, or a page note (`get_notes`). Look at the others rendered (as in step 7),
+   approve the good ones and add the rest to a batch, with `changes` saying why. One subagent per
+   6-8 pages, several at a time (the `manga-letterer` agent if this setup has one; lettering from a
+   finished script suits a cheaper model). Give each: the project id, its pages, a worker name (e.g.
+   `pages-013-021`), and the instruction to call `get_playbook(role="letterer")` first and follow it.
 7. Quality control, a letterer's batch at a time as letterers return:
    - `get_script(project, pages)`: the English in reading order, with each region's problem; read
-     it for flow, voice and sense, and read the letterer's report (in `project_status` and
-     `get_page`) for wording it changed.
-   - `view_page(layer="review")` (original beside rendered, the regions needing a look boxed) for
-     every page that has problems or hints, wording changes, or a doubtful report. A page with none
-     of those can be approved from the script.
+     it for flow, voice and sense, and read the letterer's report (`get_page`) for wording it
+     changed.
+   - `view_pages(pages=[...], layer="rendered", per_image=3)`: the batch, three pages to an image.
+     `view_page(layer="review")` (original beside rendered) only where something looks wrong or
+     you need the original. A region label can hide a small bubble's first word: `view_regions`.
    - `review_pages`: every page you have decided, in one call: `approved`, and `changes` with
-     notes saying exactly what to change. You judge the lettering; you don't letter (no
+     notes saying exactly what to change (the preset, size, box or layout you want, the leftover to
+     clean), not the rules letterers already have. You judge the lettering; you don't letter (no
      `preview_region`, no styles, no cleaning): your context is the run's largest, so a turn of
-     yours costs several of a letterer's. Put the fix in the notes (the preset, size, box or
-     layout you want, the leftover to clean), then one letterer for all the pages with changes;
-     it gets your notes from `start_pages`. Fix a translation's wording yourself with
+     yours costs several of a letterer's. Up to 8 pages with changes: one letterer; more: even
+     batches of about 6-8, at the same time. Fix a translation's wording yourself with
      `set_translations`. Missed text (a few regions): `fix_regions` yourself, then translate what
      it adds; on many pages, a `manga-translator` agent with the pages and what is missing, never
      a general-purpose agent. At most two rounds per page. A worker that ended without releasing
@@ -70,8 +72,8 @@ the pages; you read their results.
 You read the whole chapter and write its script, as a scanlation translator does from the raws.
 1. Read it: `get_script(project)` (a section: its `pages`, plus the previous section's last two or
    three pages for where the story stands): every page in reading order, grouped by panel; each
-   bubble with `~N`, about how many characters fit in it at full size; `(or X?)` where the two OCR
-   passes read the lettering differently; `(spiky)` / `(rectangle)` bubble outlines. Then
+   bubble with its room, `~20/7` (see Writing for the bubble); `(or X?)` where the two OCR passes
+   read the lettering differently; `(spiky)` / `(rectangle)` bubble outlines. Then
    `get_notes`, and the art in one call: `view_pages(project, per_image=3)` (three pages per image
    at reading size, regions labelled by id). Read it the way a reader does: who says each line
    (tails, faces), what happens in each panel, the mood, the visual gags. `view_regions` for
@@ -94,15 +96,15 @@ You read the whole chapter and write its script, as a scanlation translator does
    English); `update_notes` for the letterers: the lettering conventions of this chapter (which
    kinds of lines are shouts, whispers, thoughts, captions; the sound-effect policy), and with
    `update_notes(page=...)` what a page's letterer must know ("r5 is whispered", "r9 is the chapter
-   title"). Keep them short: every letterer reads the chapter notes. A translator continuing a
-   book from an earlier section adds to what is there: `update_notes(mode="append")`, and
-   `set_glossary` with only new terms.
+   title"): a page with a note goes to a letterer. Keep them short: every letterer reads the chapter
+   notes. A translator continuing a book from an earlier section adds to what is there:
+   `update_notes(mode="append")`, and `set_glossary` with only new terms.
 4. Translate the chapter in reading order with `set_script`, several pages per call (4-6),
-   following Natural English and Writing for the bubble, with no line breaks in bubbles (the
-   letterers break those lines). Each call renders the pages and returns only the lines that don't
-   fit at all: say those tighter in one more call, still the way the character talks (cut what
-   repeats, not the tone or the connectives). How big the text comes out is the letterers' to
-   solve (line breaks, room, size).
+   following Natural English and Writing for the bubble, with no line breaks or hyphenation in
+   bubbles (the studio does those, or the letterer). Each call renders the pages and returns only
+   the lines that don't fit at all: say those tighter in one more call, still the way the character
+   talks (cut what repeats, not the tone or the connectives). How big the text comes out is the
+   letterers' to solve (line breaks, room, size).
 5. End with a short report (your final message): done, lines you were unsure of, anything the
    coordinator should check.
 
@@ -113,10 +115,10 @@ against the Japanese; your job is that it reads as if it had been written in Eng
 way the reader will: the English alone, start to finish.
 1. `get_notes` (the characters' voices, the glossary), then `get_script(project, pages,
    source=false)`: the English in reading order, grouped by panel, each bubble with its speaker and
-   `~N`. Read it through in one go. Does each line sound like that character talking? Does it
-   answer the line before and lead into the next? Does the scene flow?
+   its room (`~20/7`). Read it through in one go. Does each line sound like that character talking?
+   Does it answer the line before and lead into the next? Does the scene flow?
 2. Note the lines that read stiff: word for word, telegraphic, flat, too formal for the speaker,
-   well short of their `~N` with something left out (the tone, a connective, half a thought), two
+   well short of their room with something left out (the tone, a connective, half a thought), two
    lines that say the same. Check the Japanese only for those: one `get_script(project, pages=[the
    pages they are on])`.
 3. Rewrite them with `set_script(pages={page: {"translations": {...}}})`, all your changes in one
@@ -130,37 +132,41 @@ way the reader will: the English alone, start to finish.
 
 ## Letterer
 
-You letter a batch of pages from the translator's script; work through them in order.
-1. `start_pages(project, pages, worker)`: claims your pages and returns the notes for letterers,
-   your pages' notes, each page's regions in reading order (translation, outcome, measurements), the
-   style sheet's presets, the coordinator's review notes (if it asked for changes, do those first)
-   and earlier reports.
+You letter a batch of pages from the translator's script; work through them in order. On every page
+(details in Lettering):
+- text in a bubble is horizontal, never rotated or stacked;
+- text never crosses its bubble's outline;
+- a word too wide for its bubble is hyphenated, not set tiny;
+- the sound-effect font is for sound effects only.
+
+1. `start_pages(project, pages, worker)`: claims your pages and returns the notes, the presets, each
+   page's regions in reading order, and earlier reports and reviews (changes the coordinator asked
+   for come first).
 2. Work in steps, each step for all your pages in one turn (the calls side by side). Every page
-   gets the Look and the Check: batching groups calls into turns, it never skips a page, and
-   `release_pages` refuses a page you haven't viewed since your last change.
+   gets the Look, and every page you changed the Check: `release_pages` refuses a page you haven't
+   viewed since your last change.
    1. Look: `view_page(page, layer="review", worker=...)` for every page (with your worker name:
-      that's how a look counts). The original, every region boxed and
-      numbered, with the ruler: the bubble shapes, the source lettering and its colours, the art
-      the text must not cover. Beside it the page as it renders now (the script's English, fitted
-      automatically), with the regions that need work boxed.
-   2. Letter: one `set_translations` per page, every region, with `styles` (see Lettering) and
-      the line breaks the bubbles need.
-   3. Fix every problem and consider every hint: one call per page with only the regions you
-      change. Lettering the cleaning left behind (a stroke, dots): `fix_regions(clean=[box, ...])`.
-      When unsure between options, `preview_region` shows up to four side by side; don't preview
-      what the measurements already tell you.
-   4. Check: `view_page(page, layer="review", worker=...)` once more for every page; `view_regions` for
-      anything doubtful.
+      that's how a look counts). The original, its regions boxed: the bubble shapes, the source
+      lettering and its colours, the art the text must not cover. Beside it the page as it renders
+      now, the regions that need work boxed.
+   2. Letter: one `set_translations` per page, with the `styles` its regions need (see Lettering).
+      Leave out what already reads well, and `\n` unless your breaks are better.
+   3. Fix every problem and consider every hint: one call per page with only the regions
+      you change. Lettering the cleaning left behind (a stroke, dots):
+      `fix_regions(clean=[box, ...])`. When unsure between options, `preview_region` shows up to
+      four side by side; don't preview what the measurements already tell you.
+   4. Check: the same `view_page` once more for every page you changed; `view_regions` for anything
+      doubtful.
 3. `release_pages(project, worker, reports)` once, at the end: per page a few lines on what you
    decided, every wording change, and what you could not fix (Japanese the translator left
    without a region: say where, so the coordinator adds it).
 
 **The words are the translator's and the editor's.** Line breaks are yours. Change wording only
-when a line doesn't fit (a problem) and line breaks, the preset's size, `padding` or a `box` into
-free space don't solve it: make the smallest change that fits ("I am going to" → "I'm gonna"),
-keeping the meaning, the speaker's voice, names, whole sentences, and how the line follows the one
-before and leads into the next (a linked bubble is half a sentence). Never reword for taste. List
-every change in your report as `r3: "old" → "new" (didn't fit)`. A line that can't fit without losing meaning: leave it and say so.
+when line breaks and then room don't solve a problem: make the smallest change that fits ("I am
+going to" → "I'm gonna"), keeping the meaning, the speaker's voice, names, whole sentences, and how
+the line follows the one before and leads into the next (a linked bubble is half a sentence). Never
+reword for taste. List every change in your report as `r3: "old" → "new" (didn't fit)`. A line that
+can't fit without losing meaning: leave it and say so.
 
 ## Natural English
 
@@ -170,9 +176,8 @@ under it.
   of speech; the subject or object Japanese leaves out, put back where English needs it. Sentence
   endings (ね, よ, かな, ぞ, わ) carry tone: carry it in the wording ("right?", "you know", "huh",
   "I guess").
-- **Length is room.** `~N` is how much fits at full size, not a cap to get under: a line with as
-  much to say as the Japanese uses most of it. A line far shorter usually dropped something: the
-  tone, a connective, half a thought.
+- **Length is room**, not a cap to get under: a line with as much to say as the Japanese uses most
+  of it. A line far shorter usually dropped something: the tone, a connective, half a thought.
 - **Whole sentences** where the speaker talks in whole sentences; fragments only where the Japanese
   breaks off or the character talks that way.
 - Stiff → natural:
@@ -191,8 +196,10 @@ under it.
 - **Split sentences.** Linked bubbles are one sentence: split the English at a natural pause, in the
   same order, each part sized to its bubble; read in order, it is one sentence. "..." or "--" at
   the split only where the Japanese pauses or breaks off.
-- **Length.** `~N` is about how many characters fit in the bubble at full size: room to use, not
-  a cap to get under. Much more comes out smaller, and a crowded bubble reads badly.
+- **Length.** `~20/7`: about 20 characters fit in the bubble at full size, the longest word that
+  fits on a line has 7 letters (given only where the width limits it). Much more text comes out
+  smaller, and a longer word comes out smaller or hyphenated: choose words that fit the width where
+  they say it as naturally. Names stay as they are.
 - **Voice.** Each character keeps the voice the notes give them; names and terms as the glossary.
 - **Honorifics.** Drop -san, -kun, -chan and -sama unless they carry meaning ("Leaf-san" is
   "Leaf"); keep nicknames, and senpai or sensei where the relationship needs them. Set the policy
@@ -200,10 +207,9 @@ under it.
 - **Sound effects and signs.** Sound effects as short English onomatopoeia ("THOOM", "tremble",
   "grin"), small effects lettered small; signs, labels and captions as plain English.
 - **Line breaks.** Without `\n` the studio breaks the lines itself, at the biggest size that fits.
-  A bubble keeps `\n` breaks exactly as written and sets the text at the size those lines fit; a
-  line too wide even at the minimum size is wrapped again and flagged (`line breaks re-wrapped`).
-  Breaks are the letterer's: round bubbles read best with short first and last lines and longer
-  middle ones (a diamond shape); break at phrase boundaries, never inside a name.
+  A bubble keeps `\n` breaks exactly as written and sets the text at the size those lines fit.
+  They are the letterer's, for where they beat the studio's: round bubbles read best with short
+  first and last lines and longer middle ones (a diamond shape); break at phrase boundaries.
 - **Emphasis.** `*italic*` for a quoted or foreign word, `**bold**` for a stressed word; for a whole
   bubble the letterer uses the style (`bold`, `italic`, or a preset) instead of marking all of it.
 - **Punctuation.** "..." as the source does, "!?" for surprised shouts, "--" for cut-off speech (drawn
@@ -224,24 +230,27 @@ the way a professional letterer makes it, by looking at the source: set it per r
   big bubble: look; a spiky outline is only flagged when it is clearly spiky).
   Cloud bubble: `thought`. Small lettering or a dotted bubble: `whisper`. Rectangular caption box
   (`shape: rectangle`): `narration`.
+- **Preset on the art.** Text on the art gets the sound-effect font by default (Bangers, or the
+  sheet's `outside` preset). Anything else needs a preset: speech `dialogue` (or `shout`,
+  `whisper`, `thought`); titles, teasers, captions, labels and print `narration` (a title also
+  `bold` and a `size`).
 - **Size.** `scale` relative to the page's dialogue size (or `size` in px). Keep one size for
-  ordinary dialogue across the page; go bigger for emphasis (a hint flags short text still small
-  in a big bubble), smaller for asides. The size is a ceiling: the text is fitted at or below it.
+  ordinary dialogue across the page; go bigger for emphasis, smaller for asides. The size is a
+  ceiling: the text is fitted at or below it.
+- **Never rotate or stack text in a bubble**, however tall it is. `rotation` there is only a slight
+  tilt, for a bubble drawn tilted.
+- **Inside the outline.** A `box` on a bubble stays inside its outline: `box` / `offset` are for where
+  the bubble's centre is wrong (a tail, an overlap with art).
 - **Shape.** `align` left/right for text that hugs one side of a bubble or a caption; `line_spacing`
-  to loosen or tighten; `padding` for more room to the edge; `rotation` for tilted bubbles and
-  text on the art (rotated text is fitted along the rotated frame, so a diagonal sound effect
-  runs the length of its diagonal); `box` / `offset` to put text where the bubble's centre is
-  wrong (a tail, an overlap with art). On the art a `box` moves the English anywhere (free space
-  beside a narrow column); the original lettering is still erased.
-- **Hyphens.** Words aren't broken with hyphens: a long word that doesn't fit comes out smaller.
-  Rebreak, give the text more room or say it shorter; `hyphenate: true` only for a long word in
-  a narrow bubble with no other way.
-- **Vertical source lettering.** Japanese is written in columns; English is lettered in
-  horizontal lines, in bubbles always. On the art, look at how the source is drawn: a word drawn
-  big down a tall column (a brush sound effect, a technique name, "DEMON!?") is usually lettered
-  stacked, one letter per line, with `layout: "stacked"`: it is then as big as the column allows
-  (a `size` caps it). A phrase, or lettering that runs along the art at an angle, stays horizontal
-  (`rotation` to follow it). Nothing is stacked unless you ask.
+  to loosen or tighten; `padding`: the margin to the edge (smaller gives more room).
+- **Hyphens.** A name or long word broken at a syllable ("SAC-/CHAN") is better than tiny text. The
+  studio does it in bubbles where the text would come out small, but not in text with `\n`: there,
+  write the hyphen yourself (`SAC-\nCHAN`).
+- **Placing text on the art.** A `box` moves the English anywhere (free space beside a narrow
+  column); the original lettering is still erased. `rotation` follows lettering at an angle (a
+  diagonal sound effect runs the length of its diagonal). A word drawn big down a tall column (a
+  brush sound effect, a technique name, "DEMON!?") is usually stacked, one letter per line, with
+  `layout: "stacked"`, as big as the column allows (a `size` caps it); a phrase stays horizontal.
 - **Colour.** On the art, letter as the source is drawn: white lettering with a dark outline
   stays white with a dark outline, a coloured outline (a pink moan) keeps its colour; `color`,
   `outline`, `outline_color`. In dark bubbles, light text.
@@ -249,13 +258,13 @@ the way a professional letterer makes it, by looking at the source: set it per r
 ## Reading the outcomes
 
 Regions come back with only the fields that apply, in reading order:
-- `outcome`: `fit` (good), `below_min_font` (too long: only fits very small), `kept_original_no_fit`
-  (does not fit at all; the Japanese was put back), `kept_original` (the studio kept the drawn
-  lettering on purpose, e.g. a sound effect it labelled), `dismissed` (not text; the art is
-  shown as it was), `empty` (no translation yet), `failed`.
-- `fits`: about how many characters fit in the bubble at full size.
-- `font_size` and `max_font`: the size the text came out at and its ceiling for this region. Well
-  below `max_font` means the text is crowded: shorten, rebreak, or give it more room.
+- `outcome`: `fit` (good), `below_min_font` (only fits very small), `kept_original_no_fit` (does not
+  fit; the Japanese was put back), `kept_original` (the drawn lettering kept on purpose, e.g. a
+  sound effect it labelled), `dismissed` (not text; shown as drawn), `empty` (no translation yet),
+  `failed`.
+- `fits`, `longest_word`: the script's `~20/7`: about how many characters fit in the bubble at full
+  size, and the letters of the longest word that fits on a line.
+- `font_size` and `max_font`: the size the text came out at and its ceiling for this region.
 - `fill`: the share of the bubble the text block covers; `margin`: px from the text to the bubble's
   edge (0: touching); `lines`.
 - `preset` (when not the kind's default) / `style`: the lettering the region uses.
@@ -263,15 +272,25 @@ Regions come back with only the fields that apply, in reading order:
   relative to the page's: above ~1.4 is loud).
 - `ocr_alt`: the other OCR pass's read where the two disagree: look at the lettering and set
   `source`. `shape`: a bubble's outline when it is spiky or a rectangle.
-- `problem`: needs work. A bubble's `small text` is crowded: it came out well below the source
-  dialogue's size. `line breaks re-wrapped`: a line written with `\n` is too wide for the bubble
-  even at the minimum size, so the studio broke it again: rebreak. `hint`: worth a look (short
-  text left small in a big bubble, text touching the bubble's edge).
+- `problem`: needs work (two are separated by `;`). Besides the outcomes that aren't `fit`:
+  - `small text: 11px of 22px`: crowded, well below its ceiling. First the line breaks (take yours
+    out, or hyphenate in them), then room inside the bubble (`padding`, `box`), and only then fewer
+    words.
+  - `crosses the outline`: the text reaches past its bubble. Always fix it: a `box` inside the
+    outline, less `offset`, a smaller `size`, other breaks.
+  - `line breaks re-wrapped`: a line written with `\n` is too wide even at the minimum size, so the
+    studio broke it again: rebreak.
+- `hint`: worth a look. `without line breaks: 28px`: your `\n` cost size, usually take them
+  out. `touches the edge`: rebreak, or more `padding`. `fills 12% at full size`: small in a big
+  bubble, a bigger `scale` may suit it.
+- `cleaned`: per box of `fix_regions(clean=...)`, the share of it that `changed`. `nothing changed`:
+  cleaning can't remove it (a rule, a frame); don't repeat that clean, report what is left.
 - A result after an edit lists the regions you changed; `untranslated_elsewhere` and
   `problems_elsewhere` name the rest of the page's open work.
 
-A page is done when every region has a translation, no region has a problem, the hints are
-considered, and the rendered page reads naturally from top right to bottom left.
+A page is done, whether a letterer worked on it or not, when every region has a translation, no
+region has a problem, the hints are considered, and the rendered page, looked at, reads naturally
+from top right to bottom left.
 
 ## Limits of this version
 
