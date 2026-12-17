@@ -153,6 +153,9 @@ def bubble(w: int, h: int, text: str, page=(400, 600), **kw) -> tuple[dict, str]
         (75, "REALLY,", "REAL-/LY,"),
         (90, "SAKURA!!", "SAKU-/RA!!"),
         (90, "TAKASHI...", "TAKA-/SHI..."),
+        # the marks on their own line when that is clearly bigger (kept on "DERED" they cost the break)
+        (80, "ELTON WAS... MURDERED...!?", "MUR-/DERED/...!?"),
+        (60, "WAIT...!?", "WAIT/...!?"),
     ],
 )
 def test_a_long_word_in_a_narrow_bubble_is_broken_without_asking(width, text, lines):
