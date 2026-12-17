@@ -53,6 +53,7 @@ PLAIN = [
     "typesetting.synthetic_styles=false",
     "typesetting.grow_short_text=false",
     "typesetting.hyphenate_before_scaling=true",
+    "typesetting.hyphenate_narrow=false",
     "output.png_compression=0",  # pages are compared by their pixels: no time spent shrinking files
 ]
 

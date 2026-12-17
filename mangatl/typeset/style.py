@@ -18,6 +18,10 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 HEX = r"^#[0-9a-fA-F]{6}$"
+# A bubble's text under this share of its size cap (the source dialogue's size) reads as crowded:
+# long words are then broken with a hyphen (typeset.layout), and what is still small is a problem
+# for the letterer (studio.workspace)
+SMALL_TEXT = 0.75
 
 
 class LetterStyle(BaseModel):
@@ -44,8 +48,9 @@ class LetterStyle(BaseModel):
     )
     offset: tuple[float, float] | None = None  # move the text block by (dx, dy) px
     padding: float | None = Field(default=None, ge=0)  # margin to the bubble's edge (px)
-    # break a word too long for its line with a hyphen ("APOTHE-/CARY"); the studio leaves it off,
-    # as letterers avoid it, and a region turns it on where a long word has no other way to fit
+    # break a word too long for its line with a hyphen ("APOTHE-/CARY") where the text would come out
+    # small without; the studio does it in bubbles (typesetting.hyphenate_narrow), as letterers avoid
+    # it elsewhere. true: also on the art; false: never
     hyphenate: bool | None = None
 
     def over(self, base: LetterStyle | None) -> LetterStyle:
