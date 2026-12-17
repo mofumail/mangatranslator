@@ -70,16 +70,26 @@ uv run python eval/rebuild_check.py eval/runs/X                                 
   regions are inserted where they belong (`regions._insert`).
 - Fonts `fonts/CC Wild Words` and `fonts/Anime Ace` are licensed, user-supplied and gitignored; the
   studio's default style sheet uses them. Comic Neue and Bangers are bundled (OFL).
-- The studio's lettering defaults (presets, em dash, synthetic styles, `grow_short_text`, no
-  hyphenation) are off in the harness (`PLAIN`) and the studio GPU test, so a
+- The studio's lettering defaults (presets, em dash, synthetic styles, `grow_short_text`,
+  `hyphenate_narrow`) are off in the harness (`PLAIN`) and the studio GPU test, so a
   page can be compared pixel for pixel with the harness output; `ref-grow` covers
   `grow_short_text`.
+- Narrow bubbles: text that would come out under `SMALL_TEXT` (0.75) of its cap gets a word of 6+
+  letters broken with a hyphen when each break makes it 1.2x bigger (`hyphenate_narrow`,
+  `find_optimal_layout`); everything else lays out as without it. Kept `\n` lines aren't hyphenated;
+  a hint names the size it would get without its breaks (`without line breaks: 28px`). Names the
+  English dictionary can't break go by romaji syllables (`_romaji_syllable_breaks`). A style's
+  `hyphenate: false` wins.
+- Problems and hints are short codes with their numbers (`small text: 11px of 22px`, `crosses the
+  outline`, `touches the edge`): what to do about each is the playbook's, not the result's.
+  `crosses the outline` is measured on the ink as drawn (box, offset, rotation) against the
+  detected bubble, with ~3 px of tolerance (`renderer._crosses_outline`).
 - Lettering decisions belong to the agent, as to a professional letterer: the studio measures and
   fits sizes, it doesn't choose presets or stack letters on its own (`LetterStyle.layout`). A
   bubble keeps the agent's `\n` lines as written (`RenderingConfig.keep_line_breaks`) and only
   wraps them further when they don't fit at the minimum size, reported as `line breaks re-wrapped`;
   text on the art wraps inside long lines (run 5's one-utterance-per-line blocks).
-- Prose quality (#37): the playbook treats `~N` as room, not a cap, and problem messages put
+- Prose quality (#37): the playbook treats `~N` as room, not a cap, and puts
   rebreaking and room before cutting words (cuts made run 6 stiff). An editor reads the English
   alone (`get_script(source=false)`). `release_pages` refuses a page the worker hasn't viewed
   since its last change (activity log, `StudioProject._checked`).

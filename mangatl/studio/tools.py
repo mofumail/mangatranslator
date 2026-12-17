@@ -295,7 +295,8 @@ def build(studio: Studio) -> MCPServer:
           color / outline_color: "#rrggbb"; outline: width in px (0 none)
           box: [x1, y1, x2, y2] the text area on the page instead of the bubble's
           offset: [dx, dy] move the text block in px; padding: margin to the bubble's edge in px
-          hyphenate: true lets a word too long for its line break with a hyphen (off by default)
+          hyphenate: false never breaks a word with a hyphen (bubbles too narrow for one do it
+            by themselves); true also does on the art
         Refuses a page another worker holds."""
 
         def run(p: StudioProject) -> dict:
@@ -324,15 +325,16 @@ def build(studio: Studio) -> MCPServer:
         box, a fragment, is replaced); split: {region_id: [box, box, ...]}
         one text-on-art region that holds several texts; merge: [[region ids]] text-on-art
         regions that are one text; clean: boxes around leftover lettering to erase. One render;
-        returns the new regions and the replaced ones' source and translation."""
+        returns the new regions, the replaced ones' source and translation, and per cleaned box
+        the share of its pixels that changed."""
 
         def run(p: StudioProject) -> dict:
             info = p.fix_regions(page, worker, add=add, split=split, merge=merge, clean=clean)
             out = agent_page(info)
-            if info.get("replaced"):
-                out["replaced"] = info["replaced"]
-            n = len(info["regions"])
-            return {**out, "summary": f"{n} new regions; {len(clean or [])} cleaned"}
+            out.update({k: info[k] for k in ("replaced", "cleaned") if info.get(k)})
+            n, boxes = len(info["regions"]), info.get("cleaned") or []
+            done = sum(1 for c in boxes if c["changed"])
+            return {**out, "summary": f"{n} new regions; {done}/{len(boxes)} boxes cleaned"}
 
         return _json(call("fix_regions", project, worker, page, run))
 
@@ -425,7 +427,8 @@ def build(studio: Studio) -> MCPServer:
     ) -> str:
         """The chapter (or some pages) as a script: per page, each region in reading order, grouped
         by panel, with its speaker, source and translation, `~N` (about how many characters fit in
-        a bubble at full size) and its problem if any. `speaker`: only that character's lines.
+        a bubble at full size; `~N/W`: a narrow one, its longest word about W letters) and its
+        problem if any. `speaker`: only that character's lines.
         source=False: the English alone (problems: only lines that don't fit)."""
         return call(
             "get_script",

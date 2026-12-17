@@ -7,6 +7,7 @@ Needs the models, a GPU and a local harness run of om10 (see test_stages_gpu); s
 
 import asyncio
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -49,6 +50,7 @@ def test_an_agent_translates_a_page_over_mcp(tmp_path, monkeypatch):
         "typesetting.synthetic_styles=false",
         "typesetting.grow_short_text=false",
         "typesetting.hyphenate_before_scaling=true",
+        "typesetting.hyphenate_narrow=false",
     ]
     studio = Studio(engine, tmp_path / "ws", plain)
     server = tools.build(studio)
@@ -72,6 +74,13 @@ def test_an_agent_translates_a_page_over_mcp(tmp_path, monkeypatch):
             # the translator's pass: the script for the page, then what still needs work
             _, text = await call("get_script", project=pid, pages=[PAGE])
             assert "(panel" in text and " ~" in text
+            narrow = re.search(r"\. (r\d+)[^~\n]* ~(\d+)/(\d+) ", text)  # its longest word, where that limits
+            assert narrow and int(narrow[3]) < min(10, int(narrow[2])), text
+            _, text = await call("get_script", project=pid, pages=[PAGE], source=False)
+            assert f"~{narrow[2]}/{narrow[3]} " in text  # the editor sees it too
+            _, text = await call("get_page", project=pid, page=PAGE)
+            region = next(r for r in json.loads(text)["regions"] if r["id"] == narrow[1])
+            assert (region["fits"], region["longest_word"]) == (int(narrow[2]), int(narrow[3]))
             first, second = list(translations)[:2]
             script = {"translations": translations, "links": [[first, second]]}
             _, text = await call("set_script", project=pid, pages={PAGE: script}, worker="translator")
@@ -157,6 +166,17 @@ def test_an_agent_translates_a_page_over_mcp(tmp_path, monkeypatch):
                 variants=[{"style": {"scale": 1.5}}, {"text": "Hm."}],
             )
             assert [x.type for x in result.content] == ["text", "image"] and len(json.loads(text)) == 2
+            x1, y1, x2, y2 = region["bbox"]  # a box half outside its bubble: said before it is applied
+            _, text = await call(
+                "preview_region",
+                project=pid,
+                page=PAGE,
+                region=region["id"],
+                variants=[{"text": "Hm."}, {"text": "Hm.", "style": {"box": [x2 - 20, y1, x2 + 20, y2]}}],
+            )
+            inside, outside = json.loads(text)
+            assert "problem" not in inside and outside["problem"].startswith("crosses the outline"), text
+            assert "crosses" not in outside
             _, text = await call("get_page", project=pid, page=PAGE)
             assert next(r for r in json.loads(text)["regions"] if r["id"] == rid)["style"] == {
                 "preset": "shout",
@@ -421,8 +441,13 @@ def test_regions_on_the_art_are_added_split_merged_and_cleaned(tmp_path):
         bx1, by1, bx2, by2 = bubble["bbox"]
         box = [bx1 + 4, by1 + 4, bx1 + 40, by1 + 40]
         before = written()
-        p.fix_regions(page, "letterer", clean=[box])
+        (cleaned_box,) = p.fix_regions(page, "letterer", clean=[box])["cleaned"]
+        assert cleaned_box["box"] == box
         after = written()
+        # what has nothing left to erase says so, on the box it is true of
+        (again,) = p.fix_regions(page, "letterer", clean=[box])["cleaned"]
+        assert again == {"box": box, "changed": 0, "problem": "nothing changed"}
+        assert np.array_equal(after, written())
         outside_box = np.ones(after.shape[:2], bool)
         outside_box[box[1] : box[3], box[0] : box[2]] = False
         assert np.array_equal(before[outside_box], after[outside_box])

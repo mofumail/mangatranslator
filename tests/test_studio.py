@@ -16,7 +16,9 @@ from PIL import Image  # noqa: E402
 from mangatl.studio.workspace import (  # noqa: E402
     STATIC,
     StudioProject,
+    _for_the_words,
     _hint,
+    _longest_word,
     _natural_key,
     _problem,
     _slug,
@@ -42,15 +44,59 @@ def region(**kw):
 def test_problems_an_agent_must_fix():
     assert _problem(region()) is None
     assert _problem(region(translation="")) == "not translated"
-    assert "minimum font size" in str(_problem(region(outcome="below_min_font")))
-    assert "Japanese lettering was put back" in str(_problem(region(outcome="kept_original_no_fit")))
+    assert _problem(region(outcome="below_min_font")) == "below minimum size"
+    assert _problem(region(outcome="kept_original_no_fit")) == "doesn't fit, original kept"
     assert _problem(region(outcome="kept_original")) is None  # on purpose (a labelled SFX)
-    small = str(_problem(region(kind="bubble", font_size=10)))
-    assert small.startswith("small text") and "line breaks" not in small
-    broken = str(_problem(region(kind="bubble", font_size=10, translation="ONE\nTWO")))
-    assert "line breaks" in broken  # kept as written: fewer breaks before fewer words
-    assert "re-wrapped" in str(_problem(region(kind="bubble"), rewrapped=True))
+    # codes and numbers alone: every later request re-reads them, the playbook has the advice
+    assert _problem(region(kind="bubble", font_size=10)) == "small text: 10px of 20px"
+    assert _problem(region(kind="bubble"), rewrapped=True) == "line breaks re-wrapped"
+    assert _problem(region(kind="bubble"), crosses=True) == "crosses the outline"
     assert _problem(region(kind="outside", font_size=10)) is None  # its cap is only a ceiling
+
+
+def test_small_text_is_left_out_for_those_who_write_the_words():
+    both = str(_problem(region(kind="bubble", font_size=10), crosses=True))
+    assert both == "crosses the outline; small text: 10px of 20px"
+    assert _for_the_words(both) == "crosses the outline"
+    assert _for_the_words("small text: 10px of 20px") is None
+    assert _for_the_words("below minimum size") == "below minimum size"
+
+
+def test_the_longest_word_follows_the_bubbles_width_and_its_lettering():
+    from mangatl.settings import FONTS_DIR
+    from mangatl.typeset.style import LetterStyle
+
+    font = str(FONTS_DIR / "Comic Neue")
+    plain = _longest_word(120, 20, None, font)
+    assert 8 <= plain <= 14
+    assert _longest_word(60, 20, None, font) == pytest.approx(plain / 2, abs=1)
+    assert _longest_word(120, 40, None, font) == pytest.approx(plain / 2, abs=1)
+    assert _longest_word(120, 20, LetterStyle(caps=True), font) < plain  # capitals are wider
+    assert _longest_word(1, 20, None, font) == 1
+
+
+def test_a_script_line_gives_a_narrow_bubbles_longest_word():
+    """ "HOPELESS" was within its bubble's ~N and wider than the bubble: the script says both, to the
+    translator and to the editor, and only where the width limits the words."""
+    from types import SimpleNamespace
+
+    def line(source=True, **kw):
+        r = region(kind="bubble", ocr="絶望的", fits=20, problem="small text: 10px of 20px", **kw)
+        info = {"state": "drafted", "translated": 1, "regions_total": 1, "regions": [r]}
+        p = SimpleNamespace(pages=["1"], page=lambda _: {"draft": "drafted"}, page_info=lambda _: info)
+        return StudioProject.script(p, budgets=True, source=source).splitlines()[-1]  # type: ignore[arg-type]
+
+    assert line(longest_word=7) == "1. r1 ~20/7 絶望的 → Hi.   !! small text: 10px of 20px"
+    assert line(source=False, longest_word=7) == "1. r1 ~20/7 Hi."
+    assert " ~20 " in line()
+
+
+def test_a_clean_that_did_nothing_says_so():
+    from mangatl.studio.workspace import _cleaned
+
+    assert _cleaned((1, 2, 30, 40), 0.1234) == {"box": [1, 2, 30, 40], "changed": 0.12}
+    assert _cleaned((1, 2, 30, 40), 0.001)["changed"] == 0.01  # little, not nothing
+    assert _cleaned((1, 2, 30, 40), 0) == {"box": [1, 2, 30, 40], "changed": 0, "problem": "nothing changed"}
 
 
 def test_overlay_scales_boxes_from_the_work_image():
@@ -99,7 +145,7 @@ def test_tool_results_leave_out_what_says_nothing():
     }
     shout = region(kind="bubble", preset="shout", style={"preset": "shout"}, panel=0)
     assert "preset" not in agent_region(shout) and agent_region(shout)["panel"] == 0
-    assert set(agent_region(region(kind="bubble", ocr="あ", fits=12), drop=STATIC)) == {
+    assert set(agent_region(region(kind="bubble", ocr="あ", fits=12, longest_word=5), drop=STATIC)) == {
         "id",
         "translation",
         "outcome",
@@ -113,16 +159,16 @@ def test_an_edit_result_names_the_rest_of_the_pages_work_once():
         "page": "001.jpg",
         "translated": 2,
         "regions_total": 4,
-        "regions": [region(kind="bubble", problem="text only fits below the minimum font size")],
+        "regions": [region(kind="bubble", problem="below minimum size")],
         "problems": [
-            "r1: text only fits below the minimum font size",
+            "r1: below minimum size",
             "r3: not translated",
             "r4: small text: 9px",
         ],
     }
     out = agent_page(info)
     assert out["translated"] == "2/4"
-    assert out["regions"][0]["problem"].startswith("text only fits")
+    assert out["regions"][0]["problem"] == "below minimum size"
     assert out["untranslated_elsewhere"] == ["r3"] and out["problems_elsewhere"] == {"r4": "small text: 9px"}
     assert "reviews" not in out and "size" not in out
 
@@ -216,10 +262,16 @@ def test_the_agent_definitions_name_real_tools():
 
 
 def test_hints_flag_text_touching_its_bubble_and_short_text_left_small():
-    assert "touches" in str(_hint(region(kind="bubble", margin=0.0, fill=0.5)))
+    assert _hint(region(kind="bubble", margin=0.0, fill=0.5)) == "touches the edge"
     assert _hint(region(kind="bubble", margin=4.0, fill=0.5)) is None
     assert _hint(region(kind="outside", margin=0.0, fill=0.5)) is None  # text on the art: no edge
-    assert "bigger scale" in str(_hint(region(kind="bubble", margin=9.0, fill=0.1)))
+    assert _hint(region(kind="bubble", margin=9.0, fill=0.1)) == "fills 10% at full size"
+
+
+def test_line_breaks_that_cost_size_are_said_even_beside_a_problem():
+    small = region(kind="bubble", font_size=10, margin=0.0)
+    assert _hint(small, auto_font=18, has_problem=True) == "without line breaks: 18px"
+    assert _hint(small, has_problem=True) is None  # one thing at a time otherwise
 
 
 def test_the_consistency_pass_reads_a_sentence_across_linked_bubbles_and_line_breaks():

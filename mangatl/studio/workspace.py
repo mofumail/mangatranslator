@@ -26,6 +26,7 @@ import threading
 import time
 from collections import OrderedDict, defaultdict
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -35,18 +36,17 @@ from mangatl.common.log import log_message
 from mangatl.engine import Engine, Priority
 from mangatl.engine.models import Model
 from mangatl.settings import FONTS_DIR, Settings
-from mangatl.typeset.style import LetterStyle, font_packs, resolve
+from mangatl.typeset.style import SMALL_TEXT, LetterStyle, font_packs, resolve
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
 WORK_CACHE = 8  # stored pages kept loaded (a page's working data: masks, crops, canvas)
 CLAIM_TTL_S = 15 * 60  # a claim nobody renews lapses
 ACTIVITY_KEPT = 5000  # in memory, for the UI (all of it stays in activity.jsonl)
-# A bubble's text under this share of its size cap (the source dialogue's size) reads as crowded.
-# Text on the art isn't held to it: its cap is a ceiling, not the source's size.
-SMALL_TEXT = 0.75
-# That problem's name. Small text is the letterers' to solve (line breaks, room, size), not the
-# words': the translator's and the editor's results leave it out (run 6: a fifth of the
-# translator's turns reworked lines for it, and half the lines flagged were within their ~N).
+# The problem of a bubble's text under SMALL_TEXT of its size cap (the source dialogue's size): it
+# reads as crowded. Text on the art isn't held to it: its cap is a ceiling, not the source's size.
+# Small text is the letterers' to solve (line breaks, room, size), not the words': the translator's
+# and the editor's results leave it out (run 6: a fifth of the translator's turns reworked lines for
+# it, and half the lines flagged were within their ~N).
 SMALL = "small text"
 UNDERFILLED = 0.2  # text at its size cap covering less of the bubble than this: a hint to go bigger
 MAX_PREVIEWS = 4
@@ -58,6 +58,9 @@ SCRIPT_REGION_FIELDS = REGION_FIELDS - {"link"}  # set_script links sentences wi
 # About how many characters a bubble holds at its size cap: k * width * height / cap^2 (run 3:
 # text that fitted at its cap had a median of 0.43; bubble shape matters as much as length)
 FITS_PER_AREA = 0.45
+# A bubble is too narrow for some words when fewer letters than this fit on one line at its size cap
+# (2-3% of a script's words are longer); wider ones don't say (`longest_word`)
+WIDE_WORD = 10
 
 # The style sheet new projects start with: lettering in capitals, as in English manga
 DEFAULT_PRESETS = {
@@ -69,10 +72,12 @@ DEFAULT_PRESETS = {
 }
 
 # How a region's text came out (stages.render outcomes); the ones that need work
+# (problems and hints are short codes with their numbers: every later request re-reads them, and the
+# playbook says what to do about each)
 PROBLEMS = {
-    "below_min_font": "text only fits below the minimum font size",
-    "kept_original_no_fit": "text does not fit at all; the Japanese lettering was put back",
-    "failed": "text could not be placed",
+    "below_min_font": "below minimum size",
+    "kept_original_no_fit": "doesn't fit, original kept",
+    "failed": "not placed",
 }
 
 
@@ -127,6 +132,7 @@ class Studio:
                 "typesetting.em_dash": True,
                 "typesetting.grow_short_text": True,
                 "typesetting.hyphenate_before_scaling": False,
+                "typesetting.hyphenate_narrow": True,
             }
         )
         return settings.overridden(self.overrides)
@@ -172,6 +178,7 @@ class StudioProject:
         self._work: OrderedDict[str, Any] = OrderedDict()  # page id -> WorkPage
         self._work_lock = threading.Lock()  # the cache (a page's own use is under its page lock)
         self._shapes: dict[tuple, str | None] = {}  # bubble outlines, by page, region and box
+        self._widths: dict[tuple, float | None] = {}  # bubbles' usable widths (_usable_width)
         self.claims: dict[str, tuple[str, float]] = {}
         self.job = None
         meta_path = directory / "studio.json"
@@ -497,6 +504,9 @@ class StudioProject:
         with self._work_lock:
             for d in drafted:
                 self._work.pop(d.page_id, None)
+            redrawn = {d.page_id for d in drafted}
+            self._shapes = {k: v for k, v in self._shapes.items() if k[0] not in redrawn}
+            self._widths = {k: v for k, v in self._widths.items() if k[0] not in redrawn}
         with self.lock:
             pages = self.meta["pages"]
             for gone in set(pages[file].get("sections") or []) - set(sections):
@@ -579,6 +589,7 @@ class StudioProject:
                 "typesetting.em_dash": ts.em_dash,
                 "typesetting.grow_short_text": ts.grow_short_text,
                 "typesetting.hyphenate_before_scaling": ts.hyphenate_before_scaling,
+                "typesetting.hyphenate_narrow": ts.hyphenate_narrow,
             }
         )
         if w.typeset_done and drafted_base != ts.base_size:
@@ -694,9 +705,9 @@ class StudioProject:
             entry: dict[str, Any] = {"translated": f"{info['translated']}/{info['regions_total']}"}
             untranslated = [e.split(": ", 1)[0] for e in info["problems"] if e.endswith(": not translated")]
             problems = {
-                rid: text
+                rid: left
                 for rid, text in (e.split(": ", 1) for e in info["problems"])
-                if text != "not translated" and not text.startswith(SMALL)
+                if text != "not translated" and (left := _for_the_words(text))
             }
             if untranslated:
                 entry["untranslated"] = untranslated
@@ -811,13 +822,14 @@ class StudioProject:
                 new += edit.add_text(w, parts, remove=[rid])
             for group, union in plan.merges:
                 new += edit.add_text(w, union, remove=group)
-            if plan.cleans:
-                edit.clean_up(w, plan.cleans)
+            changed = edit.clean_up(w, plan.cleans) if plan.cleans else []
             label = f"regions {plan.summary()} by {worker}"
             self._commit(page_id, w, worker, label, {"detect", "clean", "ocr", "typeset"}, new)
         info = self.page_info(page_id, only=new)
         if replaced:
             info["replaced"] = replaced
+        if plan.cleans:
+            info["cleaned"] = [_cleaned(box, share) for box, share in zip(plan.cleans, changed, strict=True)]
         return info
 
     def history(self, page_id: str, region_id: str) -> list[dict]:
@@ -862,11 +874,15 @@ class StudioProject:
                     outcomes: dict = {}
                     image = stages.render(w, outcomes=outcomes)
                     o = outcomes.get(region_id, {})
+                    kind = "outside" if item.get("is_outside_text") else "bubble"
+                    tried = {"translation": w.translations[idx], "kind": kind, **o}
+                    problem = _problem(tried, bool(o.get("rewrapped")), bool(o.get("crosses")))
                     results.append(
                         {
                             "variant": len(results) + 1,
-                            **o,
-                            "problem": _problem({"translation": w.translations[idx], **o}),
+                            **{k: v for k, v in o.items() if k not in ("rewrapped", "crosses", "auto_font")},
+                            "problem": problem,
+                            "hint": _hint(tried, o.get("auto_font"), bool(problem)) if o else None,
                         }
                     )
                     crops.append(
@@ -974,6 +990,16 @@ class StudioProject:
                 for item in ordered
                 if not item.get("is_outside_text")
             }
+            cleaned = {tuple(c["bbox"]): c.get("mask") for c in w.cleaning if c.get("mask") is not None}
+            padding = getattr(w.sizes, "padding_pixels", None) or config.typesetting.bubbles.padding
+            widths = {
+                item["region_id"]: self._width(
+                    page_id, item, cleaned.get(tuple(item["bbox"])), style, padding
+                )
+                for item in ordered
+                if not item.get("is_outside_text")
+                for style in [resolve(item.get("style"), config.typesetting.presets, "bubble")]
+            }
         view = _PageView(
             outcomes=page.get("outcomes") or {},
             links=defaultdict(list),
@@ -981,6 +1007,8 @@ class StudioProject:
             glyphs=glyphs,
             presets=config.typesetting.presets,
             dialogue=dialogue,
+            widths=widths,
+            font=config.typesetting.bubbles.font_dir,
         )
         for item in ordered:
             if item.get("link"):
@@ -1026,6 +1054,17 @@ class StudioProject:
             self._shapes[key] = bubble_shape(mask)
         return self._shapes[key]
 
+    def _width(self, page_id: str, item: dict, mask, style, padding: float) -> float | None:
+        """The width (px) a bubble's lines have, in its style's box or its mask (cached)."""
+        if style is not None and style.padding is not None:
+            padding = style.padding
+        if style is not None and style.box:
+            return max(0.0, style.box[2] - style.box[0] - 2 * padding)
+        key = (page_id, item["region_id"], tuple(item["bbox"]), padding)
+        if key not in self._widths:
+            self._widths[key] = _usable_width(mask, padding)
+        return self._widths[key]
+
     def status(self) -> dict:
         pages = []
         for pid in self.pages:
@@ -1069,8 +1108,9 @@ class StudioProject:
         """The chapter as a script: per page, each region in reading order on one line:
         number, id, [speaker], source → translation, and what's wrong with it; a line where a
         new panel starts. budgets: each bubble's `~N` (about how many characters fit at full
-        size). source=False: the English alone, as an editor reads it, with only the problems the
-        words must solve (not small text, the letterers')."""
+        size), `~N/W` in a narrow one (W: the longest word that fits on a line). source=False: the
+        English alone, as an editor reads it, with only the problems the words must solve (not small
+        text, the letterers')."""
         lines = []
         for page_id in pages or self.pages:
             if self.page(page_id).get("draft") != "drafted":
@@ -1100,9 +1140,11 @@ class StudioProject:
                     lines.append(f"{r['order']}. {r['id']}{kind}: dismissed ({r['dismissed']})")
                     continue
                 fits = f" ~{r['fits']}" if budgets and r.get("fits") else ""
+                if fits and r.get("longest_word"):
+                    fits += f"/{r['longest_word']}"
                 problem = r.get("problem")
-                if not source and problem and problem.startswith(SMALL):
-                    problem = None
+                if not source and problem:
+                    problem = _for_the_words(problem)
                 tail = f"   !! {problem}" if problem else ""
                 alt = f" (or {r['ocr_alt']}?)" if r.get("ocr_alt") else ""
                 said = f"{r['ocr']}{alt} → " if source else ""
@@ -1440,6 +1482,8 @@ class _PageView:
     glyphs: dict
     presets: dict
     dialogue: float | None
+    widths: dict[str, float | None]
+    font: str  # the bubbles' font folder, where the style has none
 
     def region(self, n: int, item: dict, text: str, read: str) -> dict:
         """A region as the agent reads it: what it is, how its lettering came out, and the
@@ -1481,16 +1525,64 @@ class _PageView:
         if region["kind"] == "bubble" and cap:
             x1, y1, x2, y2 = region["bbox"]
             region["fits"] = round(FITS_PER_AREA * (x2 - x1) * (y2 - y1) / cap**2)
+            width = self.widths.get(rid)
+            if width is not None and not (style is not None and style.layout == "stacked"):
+                word = _longest_word(width, cap, style, self.font)
+                if word < min(WIDE_WORD, region["fits"]):
+                    region["longest_word"] = word
         if own:
             region["style"] = own
         if item.get("dismissed"):
             return region
-        problem = _problem(region, bool(o.get("rewrapped")))
+        problem = _problem(region, bool(o.get("rewrapped")), bool(o.get("crosses")))
         if problem:
             region["problem"] = problem
-        elif hint := _hint(region):
+        if hint := _hint(region, o.get("auto_font"), bool(problem)):
             region["hint"] = hint
         return region
+
+
+def _usable_width(mask, padding: float) -> float | None:
+    """The width of the area the renderer fits a bubble's text in; None without a usable mask."""
+    from mangatl.common.exceptions import ImageProcessingError
+    from mangatl.common.image_utils import calculate_centroid_expansion_box
+
+    if mask is None:
+        return None
+    try:
+        (_, _, width, _), _ = calculate_centroid_expansion_box(mask, padding_pixels=padding)
+    except ImageProcessingError:
+        return None
+    return float(width)
+
+
+def _longest_word(width: float, size: float, style: LetterStyle | None, font_dir: str) -> int:
+    """How many letters of a word fit in `width` px at this size, in the style's font and case."""
+    font = str(FONTS_DIR / style.font) if style is not None and style.font else font_dir
+    em = _letter_em(font, bool(style is not None and style.caps), bool(style is not None and style.bold))
+    return max(1, int(width / (em * size)))
+
+
+# English letters by how often they come (per 100)
+LETTERS = "e12t9a8o8i7n7s6h6r6d4l4c3u3m2w2f2g2y2p2b1v1"
+
+
+@lru_cache(maxsize=64)
+def _letter_em(font_dir: str, caps: bool, bold: bool) -> float:
+    """The average letter's width in a font, in em."""
+    from mangatl.typeset.fonts import find_font_variants
+
+    variants = find_font_variants(font_dir, verbose=False)
+    font = ImageFont.truetype(str((bold and variants.get("bold")) or variants["regular"]), 200)
+    counts = [(ch.upper() if caps else ch, int(n)) for ch, n in re.findall(r"([a-z])(\d+)", LETTERS)]
+    return sum(font.getlength(ch) * n for ch, n in counts) / sum(n for _, n in counts) / 200
+
+
+def _cleaned(box: tuple, share: float) -> dict:
+    """What cleaning did in a box: the share of its pixels that changed."""
+    if share == 0:
+        return {"box": list(box), "changed": 0, "problem": "nothing changed"}
+    return {"box": list(box), "changed": max(0.01, round(share, 2))}
 
 
 def _source_size(glyphs: dict, bbox) -> float | None:
@@ -1521,21 +1613,18 @@ def _size_cap(style, dialogue: float | None, source_size: float | None) -> float
     return dialogue
 
 
-def _hint(region: dict) -> str | None:
-    """Not a problem, but worth a look: short text left small in a big bubble, text touching
-    a bubble's edge."""
-    if region["outcome"] == "fit" and region["kind"] == "bubble" and region.get("margin") == 0:
-        return "text touches the bubble's edge: rebreak, pad or shorten"
+def _hint(region: dict, auto_font: float | None = None, has_problem: bool = False) -> str | None:
+    """Not a problem, but worth a look: line breaks that cost size (also beside a problem: they may
+    be its cause), text touching a bubble's edge, short text left small in a big bubble."""
+    if auto_font:
+        return f"without line breaks: {auto_font:.0f}px"
+    if has_problem or region["outcome"] != "fit":
+        return None
+    if region["kind"] == "bubble" and region.get("margin") == 0:
+        return "touches the edge"
     fill, size, cap = region.get("fill"), region.get("font_size"), region.get("max_font")
-    if (
-        region["outcome"] == "fit"
-        and fill is not None
-        and size
-        and cap
-        and fill < UNDERFILLED
-        and size >= cap - 0.5
-    ):
-        return f"text covers {fill:.0%} of the bubble at its size cap: a bigger scale may suit it"
+    if fill is not None and size and cap and fill < UNDERFILLED and size >= cap - 0.5:
+        return f"fills {fill:.0%} at full size"
     return None
 
 
@@ -1595,7 +1684,18 @@ def font_samples(max_width: int = 900) -> Image.Image:
 
 
 # What an edit doesn't change (the agent has it from start_pages / get_page, or just sent it)
-STATIC = ("kind", "bbox", "ocr", "ocr_alt", "shape", "panel", "detected_as", "source_size", "fits")
+STATIC = (
+    "kind",
+    "bbox",
+    "ocr",
+    "ocr_alt",
+    "shape",
+    "panel",
+    "detected_as",
+    "source_size",
+    "fits",
+    "longest_word",
+)
 SENT = ("translation", "speaker")
 
 
@@ -1659,21 +1759,26 @@ def agent_page(info: dict, full: bool = False, drop: tuple[str, ...] = ()) -> di
     return out
 
 
-def _problem(region: dict, rewrapped: bool = False) -> str | None:
-    """What needs work. A bubble keeps the line breaks written in its text, so its small text
-    is fixed by fewer breaks or more room before fewer words (words cut to fit made run 6 stiff)."""
+def _problem(region: dict, rewrapped: bool = False, crosses: bool = False) -> str | None:
+    """What needs work, as short codes ("; " between two)."""
     if not region["translation"]:
         return "not translated"
     if region["outcome"] in PROBLEMS:
         return PROBLEMS[region["outcome"]]
-    if rewrapped:
-        return "line breaks re-wrapped: a line is too wide for the bubble even at the minimum size; rebreak"
+    found = []
+    if crosses:
+        found.append("crosses the outline")
     size, cap = region.get("font_size"), region.get("max_font")
-    if region.get("kind") == "bubble" and size and cap and size < SMALL_TEXT * cap:
-        fix = "rebreak or remove the line breaks (kept as written)" if "\n" in region["translation"] else ""
-        fix = ", ".join(f for f in (fix, "give it room (padding, box)") if f)
-        return f"{SMALL}: {size:.0f}px of {cap:.0f}px; {fix}, or say it tighter"
-    return None
+    if rewrapped:
+        found.append("line breaks re-wrapped")
+    elif region.get("kind") == "bubble" and size and cap and size < SMALL_TEXT * cap:
+        found.append(f"{SMALL}: {size:.0f}px of {cap:.0f}px")
+    return "; ".join(found) or None
+
+
+def _for_the_words(problem: str) -> str | None:
+    """A problem without its small text, which the letterers solve, not the words."""
+    return "; ".join(p for p in problem.split("; ") if not p.startswith(SMALL)) or None
 
 
 # --------------------------------------------------------------------------- images

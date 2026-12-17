@@ -528,12 +528,41 @@ def _drop_leading_trema(text: str) -> str:
     return unicodedata.normalize("NFC", first) + text[1:]
 
 
+# One syllable of romanized Japanese, as names are written (Hepburn: "shi", "tsu", a closing n or
+# half of a doubled consonant). English words rarely split into these all the way through.
+_ROMAJI_SYLLABLE_RE = re.compile(
+    r"(?:(?:[kgnhbpmr]y|sh|ch|[kgnhbpmrj])[auo]|(?:sh|ch|[kgnbpmrj])i|[kgsztdnhbpmr][eo]|[szdtw]a|hi|[szy]u|y[ao]"
+    r"|tsu|fu|[aiueo])(?:n(?![aiueoy])|k(?=k)|s(?=s)|p(?=p)|t(?=t|ch)|c(?=ch))?"
+)
+
+
+def _romaji_syllable_breaks(word: str) -> list[int]:
+    """
+    Indices where a romanized Japanese name may break (Taka-shi, Gao-shun); none for other words.
+
+    Never before a lone vowel (Kae-de, not Ka-ede), nor before a last syllable in -e: that is
+    how an English word with a silent e would come apart (minu-te).
+    """
+    lower = word.lower()
+    breaks: list[int] = []
+    pos = 0
+    while pos < len(lower):
+        match = _ROMAJI_SYLLABLE_RE.match(lower, pos)
+        if not match:
+            return []
+        if pos and lower[pos] not in "aiueo" and not (match.end() == len(lower) and lower.endswith("e")):
+            breaks.append(pos)
+        pos = match.end()
+    return breaks
+
+
 def _break_pairs(core_word: str, language: str) -> list[tuple[str, str]]:
     """
     Candidate (left, right) splits of a word, most balanced first.
 
     Dictionary languages only break where the dictionary allows, since its
-    patterns leave some words unbroken on purpose (stranger). Syllable-rule
+    patterns leave some words unbroken on purpose (stranger); a Japanese name
+    it doesn't know breaks between its syllables (Taka-shi). Syllable-rule
     words that yield nothing (e.g. "HMMMMMMMM") and other languages fall back
     to every position near the middle. Breaks touching an existing hyphen or
     apostrophe are skipped; existing hyphens are tried separately.
@@ -544,6 +573,8 @@ def _break_pairs(core_word: str, language: str) -> list[tuple[str, str]]:
     if dictionary is not None:
         # iterate() applies spelling changes such as Hungarian asz-szony.
         pairs = list(dictionary.iterate(core_word))
+        if not pairs:
+            pairs = [(core_word[:i], core_word[i:]) for i in _romaji_syllable_breaks(core_word)]
     elif syllable_rule is not None:
         pairs = [(core_word[:i], core_word[i:]) for i in syllable_rule(core_word)]
     pairs = [
@@ -553,6 +584,7 @@ def _break_pairs(core_word: str, language: str) -> list[tuple[str, str]]:
         and len(right) >= 2
         and left[-1] not in _BREAK_SEPARATORS
         and right[0] not in _BREAK_SEPARATORS
+        and right.lower() not in ("n't", "n’t")  # could-n't
     ]
 
     if not pairs and dictionary is None:
@@ -562,7 +594,9 @@ def _break_pairs(core_word: str, language: str) -> list[tuple[str, str]]:
             if core_word[i - 1] not in _BREAK_SEPARATORS and core_word[i] not in _BREAK_SEPARATORS
         ]
 
-    # Ties favor the left split.
+    # A two-letter start only when there is no other way (real-ly, not re-ally). Ties favor the
+    # left split.
+    pairs = [p for p in pairs if len(p[0]) > 2] or pairs
     mid = len(core_word) // 2
     return sorted(pairs, key=lambda p: (abs(len(p[0]) - mid), len(p[0])))
 

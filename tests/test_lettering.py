@@ -92,3 +92,149 @@ def test_rotated_text_is_fitted_in_frames_inside_its_area(deg):
     for fw, fh in frames:
         assert fw * c + fh * s <= 290 + 1e-6 and fw * s + fh * c <= 190 + 1e-6
     assert frames[0][0] > frames[-1][0]  # the flatter frames are longer
+
+
+BUBBLES = str(FONTS_DIR / "Comic Neue")
+
+
+def bubble(w: int, h: int, text: str, page=(400, 600), **kw) -> tuple[dict, str]:
+    """Text set in an oval bubble `w` x `h` in the middle of a page: its outcome and font size, and
+    the lines it was broken into."""
+    import cv2
+    import numpy as np
+
+    import mangatl.typeset.renderer as renderer
+
+    mask = np.zeros((page[1], page[0]), np.uint8)
+    cx, cy = page[0] // 2, page[1] // 2
+    cv2.ellipse(mask, (cx, cy), (w // 2, h // 2), 0, 0, 360, 255, -1)
+    box = kw.pop("box", None)
+    place = {k: kw.pop(k) for k in ("rotation_deg", "offset") if k in kw}
+    rc = RenderingConfig(
+        **{
+            "min_font_size": 8,
+            "max_font_size": 30,
+            "keep_line_breaks": True,
+            "hyphenate_before_scaling": False,
+            "hyphenate_narrow": True,
+            "hyphenation_language": "English",
+            "supersampling_factor": 1,
+            **kw,
+        }
+    )
+    drawn = []
+    real = renderer.draw_layout
+
+    def draw_layout(surface, layout_data, *args, **kwargs):
+        drawn.append([line["text_with_markers"] for line in layout_data["lines"]])
+        return real(surface, layout_data, *args, **kwargs)
+
+    renderer.draw_layout = draw_layout
+    try:
+        out = render_text_skia(
+            Image.new("RGB", page, "white"),
+            text,
+            box or (cx - w // 2, cy - h // 2, cx + w // 2, cy + h // 2),
+            BUBBLES,
+            None if box else mask,
+            config=rc,
+            bubble_mask=mask,
+            **place,
+        )
+    finally:
+        renderer.draw_layout = real
+    return {"font_size": out.info["font_size"], **out.info["layout"]}, "/".join(drawn[0])
+
+
+@pytest.mark.parametrize(
+    "width, text, lines",
+    [
+        (90, "YOU'RE QUITE HOPELESS.", "HOPE-/LESS."),
+        (75, "REALLY,", "REAL-/LY,"),
+        (90, "SAKURA!!", "SAKU-/RA!!"),
+        (90, "TAKASHI...", "TAKA-/SHI..."),
+    ],
+)
+def test_a_long_word_in_a_narrow_bubble_is_broken_without_asking(width, text, lines):
+    """A word wider than its bubble made the whole text tiny; names are short and no dictionary has
+    them all."""
+    broken, how = bubble(width, 300, text)
+    whole, _ = bubble(width, 300, text, hyphenate_narrow=False)  # a style's hyphenate: false
+    assert how.endswith(lines)
+    assert broken["font_size"] >= 1.2 * whole["font_size"] and "crosses" not in broken
+
+
+@pytest.mark.parametrize("text", ["YOU'RE QUITE HOPELESS.", "I HAD MISJUDGED YOU, SAKURA. LET'S GO HOME."])
+def test_an_ordinary_bubble_lays_out_as_before(text):
+    assert bubble(300, 300, text) == bubble(300, 300, text, hyphenate_narrow=False)
+    # a little narrower than the text would like: smaller, not broken
+    slightly = bubble(150, 300, text)
+    assert slightly == bubble(150, 300, text, hyphenate_narrow=False) and "-" not in slightly[1]
+
+
+def test_written_line_breaks_stay_and_say_what_they_cost():
+    text = "YOU ARE QUITE\nHOPELESS."
+    kept, how = bubble(130, 300, text)
+    assert how == "YOU ARE QUITE/HOPELESS."
+    auto, _ = bubble(130, 300, text.replace("\n", " "))
+    assert kept["auto_font"] == auto["font_size"] >= 1.2 * kept["font_size"]
+    good, _ = bubble(300, 300, text)  # they cost nothing here
+    assert "auto_font" not in good
+
+
+def test_a_word_broken_by_hand_is_whole_without_its_breaks():
+    from mangatl.typeset.layout import _without_breaks
+
+    assert _without_breaks("AN APOTHE-\nCARY\nHERE") == "AN APOTHECARY HERE"
+    assert _without_breaks("*APOTHE-*\n*CARY*") == "*APOTHECARY*"
+    assert _without_breaks("WAIT--\nWHAT") == "WAIT-- WHAT"
+
+
+def test_words_break_where_a_reader_would_break_them():
+    from mangatl.typeset.text import _break_pairs
+
+    def first(word):
+        return "-".join(next(iter(_break_pairs(word, "english")), ("none",)))
+
+    assert [first(w) for w in ("REALLY", "HOPELESS", "GAOSHUN", "SATOSHI")] == [
+        "REAL-LY",
+        "HOPE-LESS",
+        "GAO-SHUN",
+        "SATO-SHI",
+    ]
+    # English the dictionary leaves whole stays whole, and a contraction's ending isn't a syllable
+    assert [first(w) for w in ("STRANGER", "THROUGH", "COULDN'T")] == ["none"] * 3
+
+
+def test_text_past_the_bubbles_outline_is_reported():
+    """Letterers widened a box past its bubble to get bigger text, and were told it fits."""
+    inside, _ = bubble(120, 300, "SENSEI!!", box=(150, 200, 250, 400))
+    assert "crosses" not in inside and inside["margin"] > 0
+    wide, _ = bubble(120, 300, "SENSEI!!", box=(100, 200, 300, 400), max_font_size=50)
+    assert wide["crosses"] is True and wide["margin"] == 0
+    # a box past the outline is fine as long as the lettering stays in
+    roomy, _ = bubble(120, 300, "NO.", box=(100, 200, 300, 400))
+    assert "crosses" not in roomy
+
+
+def test_moved_or_rotated_text_is_checked_where_it_is_drawn():
+    # drawn down a tall bubble it fits, across it doesn't
+    long = {"box": (60, 270, 340, 330), "max_font_size": 30}
+    assert bubble(100, 400, "SO LONG A LINE", **long)[0]["crosses"] is True
+    assert "crosses" not in bubble(100, 400, "SO LONG A LINE", rotation_deg=90, **long)[0]
+    assert "crosses" not in bubble(200, 200, "HEY")[0]
+    assert bubble(200, 200, "HEY", offset=(90, 0))[0]["crosses"] is True
+
+
+def test_a_mask_that_doesnt_show_the_bubble_isnt_used():
+    import numpy as np
+
+    from mangatl.typeset.page import _outline_mask
+
+    box, page = (100, 100, 200, 300), (400, 600)
+    full, scrap = np.zeros((600, 400), np.uint8), np.zeros((600, 400), np.uint8)
+    full[100:300, 100:200], scrap[100:140, 100:140] = 255, 255
+    assert _outline_mask(None, None, box, page) is None
+    assert _outline_mask(scrap, None, box, page) is None
+    outline = _outline_mask(scrap, full, box, page)
+    assert outline is not None and np.array_equal(outline, full)
