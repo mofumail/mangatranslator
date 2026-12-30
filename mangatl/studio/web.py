@@ -14,7 +14,9 @@ from pydantic import BaseModel
 from starlette.applications import Starlette
 
 from mangatl.studio import tools
-from mangatl.studio.workspace import Studio, StudioError, encode, overlay
+from mangatl.studio.book import StudioError
+from mangatl.studio.images import encode, overlay
+from mangatl.studio.workspace import Studio
 
 STATIC = Path(__file__).parent / "static"
 
@@ -73,7 +75,7 @@ def build_app(studio: Studio) -> Starlette:
     def page(pid: str, page: str = Query(...)):
         p = project(pid)
         meta = p.page(page)
-        info = p.page_info(page) if meta.get("draft") == "drafted" else {"page": page, "regions": []}
+        info = p.page_info(page) if p.is_drafted(page) else {"page": page, "regions": []}
         return {**info, "draft": meta.get("draft"), "version": meta.get("version", 0)}
 
     @ui.get("/api/projects/{pid}/script")
@@ -85,9 +87,8 @@ def build_app(studio: Studio) -> Starlette:
         p = project(pid)
         try:
             im = p.image(page, layer)
-            if regions and p.page(page).get("draft") == "drafted":
-                size, items = p.regions_for_overlay(page)
-                im = overlay(im, size, items)
+            if regions and p.is_drafted(page):
+                im = overlay(im, im.size, p.page_info(page)["regions"])
         except StudioError as e:
             raise HTTPException(400, str(e)) from e
         return Response(

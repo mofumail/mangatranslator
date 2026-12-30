@@ -2,7 +2,7 @@
 
 from types import SimpleNamespace
 
-from mangatl.ocr.line_ocr import is_japanese, is_list, is_other_cjk, pick_read, pick_sfx_read, script_ratios
+from mangatl.ocr.reads import is_japanese, is_list, is_other_cjk, other_read, pick_read, script_ratios
 
 
 def test_script_ratios():
@@ -39,16 +39,9 @@ def test_pick_read_keeps_the_fuller_read():
     assert pick_read("...", "えっ") == "えっ"  # a read of only dots is not "contained"
 
 
-def test_pick_sfx_read_prefers_the_padded_crop():
-    assert pick_sfx_read("むり", "むに") == "むに"
-    assert pick_sfx_read("ドクッ", "ド") == "ドクッ"
-
-
 def test_the_other_read_is_kept_only_when_the_two_ocr_passes_really_disagree():
     """ch6: 23 of 173 regions had two different reads, a third of them only in kana size or the
     long-vowel mark; the rest are the translator's doubts (002: おと少しで, the other read あと)."""
-    from mangatl.ocr.line_ocr import other_read
-
     assert other_read("おと少しで", "あと少しで", "おと少しで") == "あと少しで"
     assert other_read("ボコッ", "ビクッ", "ビクッ") == "ボコッ"
     assert other_read("ああめんどくせェ〜", "あぁめんどくせェ〰", "ああめんどくせェ〜") is None

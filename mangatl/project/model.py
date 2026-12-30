@@ -1,56 +1,46 @@
 """The page document: everything known about one page, shared by drafting, the studio and the
 agent.
 
-A page holds its images (by blob reference into the project file) and its regions. A region is
-one piece of text (a speech bubble or text on the art) with a stable, never reused id; its
-position in reading order is a separate field, so the numbers shown to a user (1, 2, 3, ...) may
-change while the region underneath stays the same. Each region carries the results of every
-stage (OCR read, translation, cleaning, the inputs typesetting needs) with a status per stage.
+A page holds its images (as differences from the source file) and its regions, in reading order. A
+region is one piece of text, a speech bubble or text on the art, with a stable id that is never
+reused: its place in the reading order may change while the region underneath stays the same.
 
-Images and masks are stored as blobs in the project file (mangatl.project.store); here they are
-references: content hashes, plus the placement of a mask crop on the page.
+The same Region is worked on and stored. While a page is worked on (mangatl.pipeline.work) its
+masks are arrays the size of the page (uint8, 0 / 255); in the project file they are references to
+blobs (`map_masks` swaps one for the other).
 """
 
 from __future__ import annotations
 
-from typing import Literal
+from collections.abc import Callable
+from dataclasses import dataclass, field, fields, is_dataclass, replace
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BeforeValidator, TypeAdapter
 
+from mangatl.settings import Settings
 from mangatl.typeset.style import LetterStyle
 
 Box = tuple[int, int, int, int]
-Color = tuple[int, ...]  # RGB / BGR, sometimes with alpha (cleaning works on BGRA pages)
-Status = Literal["pending", "done", "stale", "user", "error"]
+Color = tuple[int, ...]
 
 
-class _Doc(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-
-class MaskRef(_Doc):
-    """A binary mask stored as a 1-bit PNG of its bounding crop, placed at (x, y) on a page of
-    page_w x page_h. Rebuilt as an array of `dtype` holding 0 and `on`."""
+@dataclass(frozen=True)
+class MaskRef:
+    """A mask stored as a 1-bit PNG of its bounding crop, placed at (x, y) on a page of `size`."""
 
     blob: str  # sha256 of the PNG
     x: int
     y: int
-    w: int
-    h: int
-    page_w: int
-    page_h: int
-    dtype: Literal["uint8", "bool"] = "uint8"
-    on: int = 255
+    size: tuple[int, int]
 
 
-class ImageRef(_Doc):
-    blob: str  # sha256 of the PNG (or of the source file's bytes)
-    mode: str
-    w: int
-    h: int
+_REF = TypeAdapter(MaskRef)
+Mask = Annotated[Any, BeforeValidator(lambda v: _REF.validate_python(v) if isinstance(v, dict) else v)]
 
 
-class Patch(_Doc):
+@dataclass(frozen=True)
+class Patch:
     """Pixels that differ from a base image: a PNG crop pasted at (x, y) through `mask` (a 1-bit
     PNG of the pixels that changed; the crop's other pixels are blank, so they cost nothing)."""
 
@@ -60,139 +50,111 @@ class Patch(_Doc):
     mask: str | None = None  # None: the whole crop
 
 
-class OutsideText(_Doc):
-    """What text on the art (outside bubbles) carries beyond a bubble's fields."""
+@dataclass
+class Cleaning:
+    """How a speech bubble was cleaned; its text is drawn inside `mask`."""
 
-    original_bbox: Box  # the detection, before expansion for rendering
-    dark_text: bool
-    text_color: Color | None = None
-    aspect_ratio: float
-    needs_background: bool
-    tilt_deg: float
-    tilt_conf: float
-    tilt_axis: str
-    oriented_size: tuple[float, float]
-    detect_index: int  # position in detection order (pending fills are painted in this order)
-
-
-class PendingFill(_Doc):
-    """A solid fill for outside text, painted at the angle its translation is drawn at."""
-
-    color: Color
-    box: Box
-    tilt_deg: float
-    bubble_mask: MaskRef | None = None  # areas the fill must not cover (bubbles)
-
-
-class BubbleCleaning(_Doc):
-    """How a speech bubble was cleaned; typesetting draws inside `mask`."""
-
-    bbox: Box
-    mask: MaskRef | None = None
-    base_mask: MaskRef | None = None
-    art_mask: MaskRef | None = None
-    color: Color
-    is_colored: bool
-    text_bbox: Box | None = None
+    mask: Mask
+    color: Color  # what it was filled with (BGR)
+    is_colored: bool = False
     text_color_bgr: Color | None = None
-    is_seg: bool
-    inpainted: bool
 
 
-class OriginalCrop(_Doc):
-    """The original lettering under a region (restored when the text is kept as drawn): cut from
-    the work image in `mode`, or stored as `image` when it can't be (taken before cleaning)."""
+@dataclass
+class Fill:
+    """A solid fill over the source lettering, painted with the translation, at its angle."""
 
-    mode: str
-    image: ImageRef | None = None
+    color: Color
+    keep_out: Mask | None = None  # what it must not cover (bubbles)
 
 
-class Region(_Doc):
-    id: str  # stable, never reused within the page
-    order: int | None  # position in reading order; None: outside text that isn't translated
-    kind: Literal["bubble", "outside"]
+@dataclass
+class OnArt:
+    """What text on the art (outside the bubbles) carries beyond a bubble's fields."""
+
+    detected: Box  # the detection, before its box grew for rendering
+    text_color: Color  # the source lettering's (RGB)
+    tilt: float = 0.0  # degrees, clockwise
+    fill: Fill | None = None  # None: inpainted
+
+
+@dataclass
+class Region:
     bbox: Box
-    confidence: float
+    id: str = ""  # stable, never reused within the page
+    confidence: float = 1.0
     label: str | None = None  # detector class
     panel: int | None = None
-    seg_mask: MaskRef | None = None
-    neighbors: list[Box] | None = None  # conjoined bubbles next to this one
-    ocr: str | None = None
+    mask: Mask | None = None  # a bubble's outline, as detected
+    neighbors: list[Box] = field(default_factory=list)  # bubbles conjoined with this one
+    cleaning: Cleaning | None = None  # None: text on the art, or a bubble that couldn't be cleaned
+    art: OnArt | None = None  # None: a bubble
+    ocr: str = ""
     ocr_alt: str | None = None  # the other OCR pass's read, when the two disagree
-    translation: str | None = None
-    skip: bool = False  # erased, not translated (e.g. a Chinese block beside the Japanese)
-    outside: OutsideText | None = None
-    cleaning: BubbleCleaning | None = None
-    pending_fill: PendingFill | None = None
-    original: OriginalCrop | None = None
-    status: dict[str, Status] = Field(default_factory=dict)
-    locked: bool = False  # the pipeline never changes a locked region
+    glyph: tuple[float, int] | None = None  # the source lettering's size, and the parts it was read from
+    translation: str = ""
     style: LetterStyle | None = None  # lettering beyond the automatic fit (mangatl.typeset.style)
-    speaker: str | None = None  # who says it
+    speaker: str | None = None
     dismissed: str | None = None  # why it isn't text (a false detection): drawn as the original art
     link: str | None = None  # regions sharing a link are one sentence split across bubbles
-    flag: str | None = None  # "vanished": re-detection no longer finds it (kept for its edits)
+
+    @property
+    def kind(self) -> Literal["bubble", "outside"]:
+        return "outside" if self.art else "bubble"
+
+    @property
+    def inside(self) -> Mask:
+        """A bubble's inside: as cleaned, else as detected."""
+        return self.cleaning.mask if self.cleaning else self.mask
 
 
-class GlyphSize(_Doc):
-    bbox: Box
-    size: float
-    parts: int
-
-
-class Glyphs(_Doc):
-    """The source lettering's size: the page's typical size and each bubble's own."""
-
-    page: float | None
-    bubbles: list[GlyphSize] = Field(default_factory=list)
-
-
-Num = int | float
-
-
-class RenderState(_Doc):
-    """Page-level typesetting inputs, measured once (and later overridable by the user)."""
-
-    processing_scale: float
-    main_min_font: Num
-    main_max_font: Num
-    osb_min_font: Num
-    osb_max_font: Num
-    padding_pixels: Num
-    osb_padding_pixels: Num
-    osb_outline_ratio: Num
-    glyphs: Glyphs | None = None  # None: not measured (auto font size off)
-
-
-class SourceRef(_Doc):
-    path: str  # where it was read from
+@dataclass
+class Source:
+    path: str  # where the image was read from
     blob: str  # the file's bytes, as read
-    w: int
-    h: int
-    crop: Box | None = None  # a strip's section: this part of the file's image...
-    crop_mode: str | None = None  # ...decoded in this mode
+    crop: Box | None = None  # a strip's section: this part of the image
 
 
-class Page(_Doc):
-    id: str  # the source path relative to the run's input folder ("<id>#<n>": a strip's section)
-    source: SourceRef
-    work_mode: str  # the source converted to this mode is the base of the work image
-    work_patches: list[Patch] = Field(default_factory=list)  # ...plus these (text on the art erased)
-    work_image: ImageRef | None = None  # the whole work image, when it isn't the source's size
-    canvas_mode: str
-    cleaned: list[Patch] = Field(default_factory=list)  # the canvas text is drawn on, over the work image
-    target_mode: str  # mode of the saved result
-    regions: list[Region] = Field(default_factory=list)
+@dataclass
+class Page:
+    id: str  # the source path relative to the project's folder ("<id>#<n>": a strip's section)
+    source: Source
+    settings: Settings
+    erased: list[Patch] = field(default_factory=list)  # text on the art erased from the source
+    cleaned: list[Patch] = field(default_factory=list)  # ...and the bubbles: what text is drawn on
+    regions: list[Region] = field(default_factory=list)  # in reading order
     next_region: int = 1
-    panels: list[Box] | None = None  # comic panels (reading order); None: not detected
-    render: RenderState | None = None  # None: nothing typeset; the canvas is the result
-    sections: list[str] = Field(default_factory=list)  # a long strip: the pages of its sections
-    settings: str  # id of the settings document the page was made with
-    output: str | None = None  # where the translated page was written
-    version: int = 1
+    panels: list[Box] = field(default_factory=list)
+    dialogue_size: int | None = None  # the size cap of its bubbles' text (px)
+    glyph_size: float | None = None  # the source lettering's typical size (None: not measured)
+    sections: list[str] = field(default_factory=list)  # a long strip: the pages of its sections
+    output: str | None = None  # where the rendered page is written
 
     def region(self, region_id: str) -> Region:
-        for r in self.regions:
-            if r.id == region_id:
-                return r
-        raise KeyError(region_id)
+        return next(r for r in self.regions if r.id == region_id)
+
+
+_PAGE = TypeAdapter(Page)
+
+
+def to_json(page: Page, indent: int | None = None) -> str:
+    return _PAGE.dump_json(page, exclude_none=True, indent=indent).decode()
+
+
+def from_json(doc: str) -> Page:
+    return _PAGE.validate_json(doc)
+
+
+_MASKS = {"mask", "keep_out"}
+
+
+def map_masks[T](node: T, swap: Callable[[Any], Any]) -> T:
+    """A copy of a region with `swap` applied to every mask in it."""
+    changes = {}
+    for f in fields(node):  # type: ignore[arg-type]
+        value = getattr(node, f.name)
+        if f.name in _MASKS and value is not None:
+            changes[f.name] = swap(value)
+        elif is_dataclass(value):
+            changes[f.name] = map_masks(value, swap)
+    return replace(node, **changes)  # type: ignore[type-var]

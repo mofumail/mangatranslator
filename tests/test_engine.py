@@ -10,7 +10,7 @@ import pytest
 from mangatl.engine.engine import Engine
 from mangatl.engine.gpu import GpuSlot, Priority
 from mangatl.engine.jobs import JobQueue
-from mangatl.engine.models import Fetcher, Model, Spec
+from mangatl.engine.models import Fetcher, Model, ModelError, Spec
 
 
 # --------------------------------------------------------------------------- GPU slot
@@ -236,27 +236,39 @@ def test_cpu_models_skip_the_slot():
         assert done.wait(2)  # not blocked by the held slot
 
 
+def test_a_model_that_cant_be_downloaded_is_done_without(tmp_path):
+    """The gated outside-text model on a machine without a token: asked for once."""
+    asked = []
+
+    def load(ctx):
+        asked.append(1)
+        raise ModelError("gated")
+
+    specs = {Model.OUTSIDE_TEXT: Spec("w.pt", load, 100, 0, 5)}
+    engine = Engine(tmp_path, specs=specs, memory=FakeDevice())
+    assert not engine.has(Model.OUTSIDE_TEXT) and not engine.has(Model.OUTSIDE_TEXT) and len(asked) == 1
+    (tmp_path / "w.pt").write_text("x")
+    assert engine.has(Model.OUTSIDE_TEXT) and len(asked) == 1
+
+
 # --------------------------------------------------------------------------- jobs
-def test_batch_jobs_run_in_order_and_interactive_jobs_do_not_wait():
+def test_jobs_run_one_at_a_time_in_order():
     jobs = JobQueue()
-    started = threading.Event()
-    release = threading.Event()
+    started, release = threading.Event(), threading.Event()
     order: list[str] = []
 
-    def long_batch(cancel):
+    def long(cancel):
         started.set()
         release.wait(5)
-        order.append("batch1")
+        order.append("first")
 
-    first = jobs.submit(long_batch, label="chapter 1")
-    second = jobs.submit(lambda cancel: order.append("batch2"), label="chapter 2")
+    first = jobs.submit(long, "chapter 1")
+    second = jobs.submit(lambda cancel: order.append("second"), "chapter 2")
     started.wait(2)
-    click = jobs.submit(lambda cancel: "ocr done", Priority.INTERACTIVE)
-    assert click.result(2) == "ocr done"  # while chapter 1 still runs
     assert first.status == "running" and second.status == "queued"
     release.set()
-    second.result(5)
-    assert order == ["batch1", "batch2"]
+    second.future.result(5)
+    assert order == ["first", "second"] and first.status == "done"
     jobs.close()
 
 
@@ -266,8 +278,7 @@ def test_cancelling_jobs():
 
     def batch(cancel):
         started.set()
-        while not cancel.is_cancelled():
-            time.sleep(0.01)
+        assert cancel.wait(5)
         return "stopped"
 
     running = jobs.submit(batch)
@@ -275,8 +286,8 @@ def test_cancelling_jobs():
     started.wait(2)
     queued.cancel()
     running.cancel()
-    assert running.result(2) == "stopped" and running.status == "cancelled"
-    assert queued.status == "cancelled"
+    assert running.future.result(2) == "stopped" and running.status == "cancelled"
+    assert queued.future.result(2) is None and queued.status == "cancelled"
     jobs.close()
 
 
@@ -303,7 +314,7 @@ def test_local_files_are_used_without_the_network(tmp_path, monkeypatch):
     single = tmp_path / "detection" / "w.pt"
     single.parent.mkdir(parents=True)
     single.write_text("x")
-    fetch = Fetcher(tmp_path, token=None, hf_cache=False, offline=False)
+    fetch = Fetcher(tmp_path, token=None, offline=False)
     assert fetch.hf_repo("o/r", repo, revision=rev, files=("model.safetensors", "config.json")) == repo
     assert fetch.hf_file("o/r", "model.pt", single) == single
 
@@ -318,14 +329,10 @@ def test_files_from_another_revision_are_downloaded_again(tmp_path, monkeypatch)
     meta.mkdir(parents=True)
     (repo / "model.safetensors").write_text("x")
     (meta / "model.safetensors.metadata").write_text("b" * 40 + "\n")
-    Fetcher(tmp_path, None, False, False).hf_repo(
-        "o/r", repo, revision="a" * 40, files=("model.safetensors",)
-    )
+    Fetcher(tmp_path, None, False).hf_repo("o/r", repo, revision="a" * 40, files=("model.safetensors",))
     assert calls == ["a" * 40]
 
 
 def test_offline_never_downloads(tmp_path):
-    from mangatl.common.exceptions import ModelError
-
     with pytest.raises(ModelError, match="offline"):
-        Fetcher(tmp_path, None, False, offline=True).hf_file("o/r", "m.pt", tmp_path / "m.pt")
+        Fetcher(tmp_path, None, offline=True).hf_file("o/r", "m.pt", tmp_path / "m.pt")

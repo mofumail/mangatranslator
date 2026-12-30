@@ -14,6 +14,6 @@ Modifications by this project: the code was reorganised into the packages under 
 (detect/, ocr/, clean/, typeset/, pipeline/, engine/, common/, ml/) and largely rewritten; the
 changes are recorded in this repository's git history.
 
-ml/hi_sam/ contains code vendored by MangaTranslator from Hi-SAM
+ml/hi_sam.py is reduced from code vendored by MangaTranslator from Hi-SAM
 (https://github.com/ymy-k/Hi-SAM, Apache-2.0), which in turn includes code from Meta's
-Segment Anything (Apache-2.0); see the headers of those files.
+Segment Anything (Apache-2.0).

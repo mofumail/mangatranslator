@@ -10,7 +10,7 @@ translations, and show exactly what changed against a saved run.
 
 A run drafts every page as the studio does (detect, clean, OCR, size the lettering), then sets
 each region's translation (style, dismissal) from the fixtures, eval/fixtures/<unit>.json, through the
-studio's set_translations, so the page is rendered the way an agent's edit renders it. Fixture
+studio, so the page is rendered the way an agent's edit renders it. Fixture
 regions are matched to the drafted regions by id and box, so a detection change shows up as
 moved or missing regions in the report rather than as translations in the wrong bubbles.
 
@@ -208,8 +208,8 @@ def cmd_fixtures(a) -> int:
             if page.sections:  # a strip: its sections carry the regions
                 continue
             regions = []
-            for r in sorted((r for r in page.regions if r.order is not None), key=lambda r: r.order or 0):
-                f: dict = {"id": r.id, "bbox": [int(v) for v in r.bbox], "text": r.translation or ""}
+            for r in page.regions:
+                f: dict = {"id": r.id, "bbox": list(r.bbox), "text": r.translation}
                 if r.style is not None:
                     f["style"] = r.style.model_dump(exclude_none=True)
                 if r.dismissed:
@@ -235,12 +235,12 @@ class Runner:
 
         start_fontconfig_quietly()
         self.fixtures = fixtures
-        settings = Settings().resolve_secrets().overridden(overrides)
-        self.engine = Engine.from_settings(settings, offline=True)
+        budget = Settings().overridden(overrides).runtime.vram_budget_mb
+        self.engine = Engine(ROOT / "models", offline=True, budget_mb=budget)
         self.studio = Studio(self.engine, run_dir / "_studio", [*PLAIN, *overrides])
 
     def close(self) -> None:
-        from mangatl.project.capture import close_projects
+        from mangatl.project.store import close_projects
 
         self.engine.close()  # drafts stopped first: nothing writes after the checkpoint
         close_projects()
@@ -274,34 +274,22 @@ class Runner:
         return {"unit": unit.name, "pages": len(p.pages), "errors": errors, "seconds": round(secs, 1)}
 
     def _letter(self, p, page: str, fixed: list[dict], d: Path) -> None:
-        w = p.work(page)
-        items = {item["region_id"]: item for item in w.ordered}
-        drafted = [{"id": rid, "bbox": [int(v) for v in item["bbox"]]} for rid, item in items.items()]
-        taken, unmatched = match_fixtures(fixed, drafted)
-        dismissed = {rid: {"dismissed": f["dismissed"]} for rid, f in taken.items() if f.get("dismissed")}
-        if dismissed:
-            p.annotate(page, dismissed, "harness")
-        styles = {rid: f["style"] for rid, f in taken.items() if f.get("style")}
-        translations = {rid: f["text"] for rid, f in taken.items()}
-        if translations or styles:
-            p.set_translations(page, translations, "harness", styles=styles)
+        taken, unmatched = match_fixtures(fixed, p.page_info(page)["regions"])
+        if taken:
+            p.edit(
+                page,
+                "harness",
+                regions={rid: {"dismissed": f["dismissed"]} for rid, f in taken.items() if "dismissed" in f},
+                translations={rid: f["text"] for rid, f in taken.items()},
+                styles={rid: f["style"] for rid, f in taken.items() if "style" in f},
+            )
         stem = Path(page).with_suffix("").as_posix().replace("/", "__")
-        (d / "cleaned").mkdir(exist_ok=True)
+        for folder in ("cleaned", "text"):
+            (d / folder).mkdir(exist_ok=True)
         p.image(page, "cleaned").save(d / "cleaned" / f"{stem}.png")
-        info = p.page_info(page)
-        regions = [
-            {
-                "id": r["id"],
-                "kind": r["kind"],
-                "bbox": r["bbox"],
-                "ocr": r.get("ocr", ""),
-                "tl": r.get("translation", ""),
-                "outcome": r.get("outcome"),
-                "font_size": r.get("font_size"),
-            }
-            for r in info["regions"]
-        ]
-        (d / "text").mkdir(exist_ok=True)
+        kept = {"id": "id", "kind": "kind", "bbox": "bbox", "ocr": "ocr", "tl": "translation"}
+        kept |= {"outcome": "outcome", "font_size": "font_size"}
+        regions = [{k: r[key] for k, key in kept.items()} for r in p.page_info(page)["regions"]]
         dump = {"regions": regions, "unmatched_fixtures": unmatched}
         (d / "text" / f"{stem}.json").write_text(json.dumps(dump, ensure_ascii=False, indent=1))
 

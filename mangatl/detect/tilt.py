@@ -1,3 +1,5 @@
+"""The angle text on the art is written at, measured on its ink."""
+
 from __future__ import annotations
 
 import math
@@ -6,517 +8,306 @@ from typing import NamedTuple
 import cv2
 import numpy as np
 
-DEFAULT_ESTIMATION_MAX_SIDE: int = 256
-MIN_INK_ELONGATION_RATIO: float = 1.25
+MAX_SIDE = 256  # px: bigger crops are measured scaled down to it
+MIN_TILT, MAX_TILT = 3.0, 20.0  # degrees: under it the text counts as upright; over it, clamped
+MIN_ELONGATION = 1.25  # rounder ink has no direction to measure
 
 
 class _Ink(NamedTuple):
-    """Ink kept for angle estimation, with the stats of its connected components."""
+    """The ink kept for the estimate, with the stats of its connected components."""
 
     mask: np.ndarray  # uint8, 255 on ink
     stats: np.ndarray  # cv2 component stats rows of the kept components
     centroids: np.ndarray
 
 
-def _heuristic_ink_mask(crop: np.ndarray, is_dark_text: bool) -> np.ndarray:
-    """Guess the ink of a BGR crop from its colors: whichever polarity looks more like text."""
+def _guessed_ink(crop: np.ndarray, dark_text: bool) -> np.ndarray:
+    """The ink of a BGR crop guessed from its colors: whichever polarity looks more like text."""
     h, w = crop.shape[:2]
+    edge = np.ones((h, w), dtype=bool)
+    edge[1:-1, 1:-1] = False
+    bg = np.median(crop[edge], axis=0).astype(np.uint8)
+    bg_lum = 0.299 * float(bg[2]) + 0.587 * float(bg[1]) + 0.114 * float(bg[0])
 
-    border_mask = np.zeros((h, w), dtype=bool)
-    border_mask[0, :] = True
-    border_mask[-1, :] = True
-    border_mask[:, 0] = True
-    border_mask[:, -1] = True
-
-    border_pixels = crop[border_mask]
-    bg_bgr = np.median(border_pixels, axis=0).astype(np.uint8)
-    bg_lum = 0.299 * float(bg_bgr[2]) + 0.587 * float(bg_bgr[1]) + 0.114 * float(bg_bgr[0])
-
-    # Blurring attenuates screentone
-    blurred = cv2.GaussianBlur(crop, (3, 3), 1.0)
+    blurred = cv2.GaussianBlur(crop, (3, 3), 1.0)  # attenuates screentone
     gray = cv2.cvtColor(blurred, cv2.COLOR_BGR2GRAY)
-
-    lab = cv2.cvtColor(blurred, cv2.COLOR_BGR2LAB)
-    bg_lab = cv2.cvtColor(np.uint8([[bg_bgr]]), cv2.COLOR_BGR2LAB)[0, 0].astype(np.float32)
-    delta_e = np.sqrt(np.sum((lab.astype(np.float32) - bg_lab) ** 2, axis=2))
-    p95_de = float(np.percentile(delta_e, 95))
-
-    if p95_de < 15.0:
-        p22 = float(np.percentile(gray, 22))
-        p78 = float(np.percentile(gray, 78))
-        dark_raw = (gray <= min(135.0, p22)).astype(np.uint8) * 255
-        bright_raw = (gray >= max(130.0, p78)).astype(np.uint8) * 255
+    lab = cv2.cvtColor(blurred, cv2.COLOR_BGR2LAB).astype(np.float32)
+    bg_lab = cv2.cvtColor(bg[None, None], cv2.COLOR_BGR2LAB)[0, 0].astype(np.float32)
+    contrast = np.sqrt(np.sum((lab - bg_lab) ** 2, axis=2))
+    strongest = float(np.percentile(contrast, 95))
+    if strongest < 15.0:
+        dark = gray <= min(135.0, float(np.percentile(gray, 22)))
+        light = gray >= max(130.0, float(np.percentile(gray, 78)))
     else:
-        tau = max(25.0, 0.40 * p95_de)
-        fg = delta_e >= tau
-        dark_raw = (fg & (gray < bg_lum)).astype(np.uint8) * 255
-        bright_raw = (fg & (gray >= bg_lum)).astype(np.uint8) * 255
+        ink = contrast >= max(25.0, 0.40 * strongest)
+        dark, light = ink & (gray < bg_lum), ink & (gray >= bg_lum)
 
-    k2 = cv2.getStructuringElement(cv2.MORPH_RECT, (2, 2))
-    k3 = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+    def cleaned(mask: np.ndarray) -> np.ndarray:
+        opened = cv2.morphologyEx(mask.astype(np.uint8) * 255, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
+        return cv2.morphologyEx(opened, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
 
-    def clean_mask(m: np.ndarray) -> np.ndarray:
-        opened = cv2.morphologyEx(m, cv2.MORPH_OPEN, k2)
-        return cv2.morphologyEx(opened, cv2.MORPH_CLOSE, k3)
-
-    dark_mask = clean_mask(dark_raw)
-    bright_mask = clean_mask(bright_raw)
-
-    def score_mask(m: np.ndarray, is_prior: bool) -> float:
-        ys, xs = np.where(m > 0)
-        num_fg = len(xs)
-        if num_fg < 15:
+    def score(mask: np.ndarray, expected: bool) -> float:
+        ys, xs = np.where(mask > 0)
+        n = len(xs)
+        if n < 15:
             return -1.0
-        span_x = (np.max(xs) - np.min(xs) + 1) / float(w)
-        span_y = (np.max(ys) - np.min(ys) + 1) / float(h)
-        span_ratio = span_x * span_y
-        box_area = (np.max(xs) - np.min(xs) + 1) * (np.max(ys) - np.min(ys) + 1)
-        pixel_density = num_fg / float(box_area)
-        row_consistency = len(np.unique(ys)) / float(h)
-        edge_touch_count = np.count_nonzero(m[border_mask] > 0)
-        edge_touch_penalty = edge_touch_count / float(num_fg)
+        span_x, span_y = np.ptp(xs) + 1, np.ptp(ys) + 1
+        span = (span_x / float(w)) * (span_y / float(h))
+        rows = len(np.unique(ys)) / float(h)
+        on_edge = np.count_nonzero(mask[edge] > 0) / float(n)
+        value = span * (n / float(span_x * span_y)) * rows - 1.5 * on_edge
+        return value * 1.2 if expected else value
 
-        score = (span_ratio * pixel_density * row_consistency) - (1.5 * edge_touch_penalty)
-        if is_prior:
-            score *= 1.2
-        return score
-
-    score_dark = score_mask(dark_mask, is_dark_text)
-    score_bright = score_mask(bright_mask, not is_dark_text)
-
-    if score_dark <= 0.0 and score_bright <= 0.0:
-        return dark_mask if is_dark_text else bright_mask
-    return dark_mask if score_dark >= score_bright else bright_mask
+    dark, light = cleaned(dark), cleaned(light)
+    dark_score, light_score = score(dark, dark_text), score(light, not dark_text)
+    if dark_score <= 0.0 and light_score <= 0.0:
+        return dark if dark_text else light
+    return dark if dark_score >= light_score else light
 
 
-def _filter_ink_components(mask: np.ndarray, from_text_model: bool) -> _Ink | None:
-    """Drop noise, speed lines and (for heuristic masks) background-like components.
+def _background(x: int, y: int, cw: int, ch: int, ink: int, w: int, h: int) -> bool:
+    """Whether a component of guessed ink is the art around the text (beams, walls, frames)."""
+    area = float(w * h)
+    left_right, top_bottom = (x == 0) + (x + cw >= w), (y == 0) + (y + ch >= h)
+    big = ink > 0.12 * area
+    return (
+        ink > 0.35 * area
+        or left_right + top_bottom >= 2
+        or (left_right > 0 and (ch / float(h) > 0.30 or big))
+        or (top_bottom > 0 and (cw / float(w) > 0.30 or big))
+    )
 
-    Returns None when too little ink is left to estimate an angle."""
+
+def _text_components(mask: np.ndarray, guessed: bool) -> _Ink | None:
+    """Without noise and speed lines (and, in guessed ink, what looks like background); None when
+    too little is left to measure."""
     h, w = mask.shape
-    num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(mask, connectivity=8)
-    crop_area = float(w * h)
-    kept: list[int] = []
-
-    for i in range(1, num_labels):
-        area = stats[i, cv2.CC_STAT_AREA]
-        cw = stats[i, cv2.CC_STAT_WIDTH]
-        ch = stats[i, cv2.CC_STAT_HEIGHT]
-        cx = stats[i, cv2.CC_STAT_LEFT]
-        cy = stats[i, cv2.CC_STAT_TOP]
-
-        if area < max(10, 0.00008 * crop_area):
-            continue
-
-        # The text model already leaves out the art, and its letters often fill the
-        # tight OCR box, so these background gates would only drop real glyphs
-        if not from_text_model:
-            if area > (0.35 * crop_area):
-                continue
-
-            touches = 0
-            if cx == 0:
-                touches += 1
-            if cy == 0:
-                touches += 1
-            if cx + cw >= w:
-                touches += 1
-            if cy + ch >= h:
-                touches += 1
-            if touches >= 2:
-                continue
-            # Discard border-attached background framing (ceiling beams, wall pillars, panel frames)
-            if touches >= 1:
-                if (cx == 0 or cx + cw >= w) and (ch / float(h) > 0.30 or area > 0.12 * crop_area):
-                    continue
-                if (cy == 0 or cy + ch >= h) and (cw / float(w) > 0.30 or area > 0.12 * crop_area):
-                    continue
-
-        # Speed line filter: high aspect streak with small thickness
-        aspect = max(cw, ch) / max(1.0, float(min(cw, ch)))
-        thickness = min(cw, ch)
-        if aspect > 20.0 and thickness < 2.5:
-            continue
-
-        kept.append(i)
-
-    filtered_mask = (np.isin(labels, kept) * 255).astype(np.uint8)
-    valid_pixels = np.count_nonzero(filtered_mask)
-    if valid_pixels < 20 or valid_pixels < (0.005 * crop_area):
+    area = float(w * h)
+    count, labels, stats, centroids = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    kept = []
+    for i in range(1, count):
+        x, y, cw, ch, ink = stats[i]
+        speed_line = max(cw, ch) / float(min(cw, ch)) > 20.0 and min(cw, ch) < 2.5
+        if ink >= max(10, 0.00008 * area) and not speed_line:
+            # The text model already leaves out the art, and its letters often fill the box
+            if not guessed or not _background(x, y, cw, ch, ink, w, h):
+                kept.append(i)
+    text = (np.isin(labels, kept) * 255).astype(np.uint8)
+    if np.count_nonzero(text) < max(20, 0.005 * area):
         return None
-    return _Ink(filtered_mask, stats[kept], centroids[kept])
+    return _Ink(text, stats[kept], centroids[kept])
 
 
-def _scaled_ink_mask(ink_mask: np.ndarray, size: tuple[int, int]) -> np.ndarray:
-    """`ink_mask` as a uint8 mask of (width, height) `size`."""
-    mask = np.asarray(ink_mask).astype(np.float32)
-    if mask.shape[1::-1] != size:
-        mask = cv2.resize(mask, size, interpolation=cv2.INTER_AREA)
-    return (mask >= 0.5).astype(np.uint8) * 255
+def tilt(crop: np.ndarray, letters: np.ndarray, dark_text: bool) -> float:
+    """Degrees the text of a BGR crop is turned clockwise (0 when upright, or not clear).
 
-
-Tilt = tuple[float, float, tuple[float, float], str]  # angle, confidence, oriented size, axis
-
-
-def detect_crop_tilt_angle(
-    crop_cv: np.ndarray,
-    is_dark_text: bool = True,
-    max_side: int = DEFAULT_ESTIMATION_MAX_SIDE,
-    deadband_deg: float = 3.0,
-    max_tilt_deg: float = 45.0,
-    min_ink_elongation: float = MIN_INK_ELONGATION_RATIO,
-    ink_mask: np.ndarray | None = None,
-) -> Tilt:
-    """Estimate tilt angle and oriented dimensions from an original raw crop.
-
-    Args:
-        crop_cv: Raw BGR or grayscale image crop from original_bbox.
-        is_dark_text: Prior indication of text polarity (True if ink is dark).
-        max_side: Longest edge downscale cap for performance budget.
-        deadband_deg: Threshold below which tilt snaps to 0.0 degrees.
-        max_tilt_deg: Hard clamp limit on estimated angle.
-        min_ink_elongation: Minimum ink elongation (r_pca / r_obb) required to detect tilt.
-        ink_mask: Text pixels of the crop (same height and width), e.g. from a text
-            segmentation model. It replaces the color heuristics that guess the ink;
-            when it holds too little text to measure, the heuristics are used instead.
-
-    Returns:
-        (angle_deg, confidence, (obb_length, obb_thickness), tilt_axis)
-        - angle_deg: Skia rotation angle in degrees.
-          Horizontal: +angle slopes down-and-right, -angle slopes up-and-right.
-          Vertical: +angle slopes down-and-left, -angle slopes down-and-right.
-        - confidence: Float in [0.0, 1.0].
-        - (obb_length, obb_thickness): Oriented dimensions in unscaled crop pixels.
-        - tilt_axis: 'horizontal', 'vertical', or 'none'.
-    """
-    if crop_cv is None or crop_cv.size == 0:
-        return 0.0, 0.0, (0.0, 0.0), "none"
-    if len(crop_cv.shape) == 2:
-        crop_cv = cv2.cvtColor(crop_cv, cv2.COLOR_GRAY2BGR)
-    orig_h, orig_w = crop_cv.shape[:2]
-    if min(orig_h, orig_w) < 8:
-        return 0.0, 0.0, (float(max(orig_w, orig_h)), float(min(orig_w, orig_h))), "none"
-
-    if max(orig_h, orig_w) > max_side:
-        scale = float(max_side) / float(max(orig_h, orig_w))
-        size = (max(1, round(orig_w * scale)), max(1, round(orig_h * scale)))
-        crop = cv2.resize(crop_cv, size, interpolation=cv2.INTER_LINEAR)
-    else:
-        scale, crop = 1.0, crop_cv.copy()
+    `letters`: its text pixels, from the segmentation model; its colors are used when that holds
+    too little. A line's angle is positive when it slopes down to the right, a column's when it
+    slopes down to the left."""
     h, w = crop.shape[:2]
-
-    ink = None
-    if ink_mask is not None:
-        ink = _filter_ink_components(_scaled_ink_mask(ink_mask, (w, h)), from_text_model=True)
-    from_text_model = ink is not None
+    if min(h, w) < 8:
+        return 0.0
+    marked = letters.astype(np.float32)
+    if max(h, w) > MAX_SIDE:
+        scale = float(MAX_SIDE) / float(max(h, w))
+        w, h = max(1, round(w * scale)), max(1, round(h * scale))
+        crop = cv2.resize(crop, (w, h), interpolation=cv2.INTER_LINEAR)
+        marked = cv2.resize(marked, (w, h), interpolation=cv2.INTER_AREA)
+    ink = _text_components((marked >= 0.5).astype(np.uint8) * 255, guessed=False)
+    guessed = ink is None
     if ink is None:
-        ink = _filter_ink_components(_heuristic_ink_mask(crop, is_dark_text), from_text_model=False)
+        ink = _text_components(_guessed_ink(crop, dark_text), guessed=True)
     if ink is None:
-        return 0.0, 0.0, (float(max(orig_w, orig_h)), float(min(orig_w, orig_h))), "none"
+        return 0.0
 
-    e = _Estimate.of(ink, scale, deadband_deg, max_tilt_deg)
-    if e.r_pca < min_ink_elongation and e.r_obb < min_ink_elongation:
-        return 0.0, 0.0, e.dims, "none"
+    shape = _Shape.of(ink)
+    if shape.elongation < MIN_ELONGATION:
+        return 0.0
     aspect = float(h) / float(w)
-    is_vertical = aspect > 1.3
+    vertical = aspect > 1.3
     # A near-square box can't tell a column from a line, but the text model's ink can,
-    # e.g. a staircase SFX that runs diagonally. Heuristic ink includes art, and there
+    # e.g. a staircase SFX that runs diagonally. Guessed ink includes art, and there
     # its main direction broke about as many regions as it fixed
-    if from_text_model and 1 / 1.3 <= aspect <= 1.3:
-        is_vertical = abs(e.axes[0][1]) > abs(e.axes[0][0])
-    return _vertical_tilt(e) if is_vertical else _horizontal_tilt(e)
+    if not guessed and 1 / 1.3 <= aspect <= 1.3:
+        vertical = abs(shape.main[1]) > abs(shape.main[0])
+    angle = _column_tilt(shape) if vertical else _line_tilt(shape)
+    angle = max(-MAX_TILT, min(MAX_TILT, angle))
+    return 0.0 if abs(angle) < MIN_TILT else float(angle)
 
 
-class _Estimate(NamedTuple):
-    """A crop's ink and its overall shape, with the limits the estimate keeps to."""
-
+class _Shape(NamedTuple):
     ink: _Ink
     xs: np.ndarray  # the ink pixels
     ys: np.ndarray
-    axes: np.ndarray  # principal directions of the ink, the main one first
-    r_pca: float  # elongation along the main direction
-    r_obb: float  # elongation of the tightest rotated box
-    dims: tuple[float, float]  # that box's length and thickness, in crop pixels before scaling
-    deadband: float
-    max_tilt: float
+    main: np.ndarray  # the ink's main direction
+    elongation: float
 
     @classmethod
-    def of(cls, ink: _Ink, scale: float, deadband: float, max_tilt: float) -> _Estimate:
+    def of(cls, ink: _Ink) -> _Shape:
         ys, xs = np.where(ink.mask > 0)
-        pts = np.column_stack((xs, ys)).astype(np.float32)
-        _, axes, eigenvalues = cv2.PCACompute2(pts, mean=None)
-        r_pca = math.sqrt(float(eigenvalues[0, 0]) / max(float(eigenvalues[1, 0]), 1e-4))
-        _, (rect_w, rect_h), _ = cv2.minAreaRect(pts)
-        r_obb = max(rect_w, rect_h) / max(1.0, min(rect_w, rect_h))
-        scale_inv = 1.0 / scale
-        dims = (float(max(rect_w, rect_h) * scale_inv), float(min(rect_w, rect_h) * scale_inv))
-        return cls(ink, xs, ys, axes, r_pca, r_obb, dims, deadband, max_tilt)
+        points = np.column_stack((xs, ys)).astype(np.float32)
+        _, axes, spread = cv2.PCACompute2(points, mean=None)  # type: ignore[call-overload]
+        along = math.sqrt(float(spread[0, 0]) / max(float(spread[1, 0]), 1e-4))
+        _, sides, _ = cv2.minAreaRect(points)
+        return cls(ink, xs, ys, axes[0], max(along, max(sides) / max(1.0, min(sides))))
 
     @property
-    def w(self) -> int:
-        return self.ink.mask.shape[1]
-
-    @property
-    def h(self) -> int:
-        return self.ink.mask.shape[0]
-
-    def clamped(self, angle: float) -> float:
-        """The angle within the limit, 0 inside the deadband."""
-        clamped = max(-self.max_tilt, min(self.max_tilt, angle))
-        return 0.0 if abs(clamped) < self.deadband else clamped
+    def size(self) -> tuple[int, int]:
+        return self.ink.mask.shape[1], self.ink.mask.shape[0]
 
 
-def _down_angle(v: np.ndarray) -> float:
-    """A direction's lean from straight down (degrees, Skia's sign for a column)."""
+def _lean(v: np.ndarray) -> float:
+    """A direction's lean from straight down (degrees)."""
     if v[1] < 0:
         v = -v
     return -math.degrees(math.atan2(v[0], v[1]))
 
 
-# --- vertical text ----------------------------------------------------------------------------------
-def _vertical_tilt(e: _Estimate) -> Tilt:
+def _slope(xs, ys, weights=None) -> float:
+    """The angle (degrees) of the line of best fit."""
+    return math.degrees(math.atan(np.polyfit(xs, ys, 1, w=weights)[0]))
+
+
+def _middles(along: np.ndarray, across: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Each row's (or column's) median ink pixel."""
+    at = np.unique(along)
+    return at, np.array([np.median(across[along == v]) for v in at])
+
+
+# ------------------------------------------------------------------ columns
+def _column_tilt(s: _Shape) -> float:
     """Columns: parallel full-height columns agree on their lean; else the turn that
     concentrates the ink most into columns; else one column's line of best fit."""
-    cols = _column_runs(e)
-    tall, text_cols = _tall_columns(e, cols)
+    h = s.size[1]
+    columns = _columns(s)
+    tall, texts = [], 0  # (lean, pixels) of the columns spanning 40% of the height; how many span 25%
+    for x1, x2 in columns:
+        inside = (s.xs >= x1) & (s.xs < x2)
+        xs, ys = s.xs[inside], s.ys[inside]
+        if len(xs) < 20:
+            continue
+        texts += np.ptp(ys) >= 0.25 * h
+        if np.ptp(ys) >= 0.40 * h:
+            points = np.column_stack((xs, ys)).astype(np.float32)
+            tall.append((_lean(cv2.PCACompute2(points, mean=None)[1][0]), len(xs)))  # type: ignore[call-overload]
     if len(tall) >= 2:
-        spread = max(a for a, _ in tall) - min(a for a, _ in tall)
-        avg_angle = float(np.average([a for a, _ in tall], weights=[wt for _, wt in tall]))
-        if spread <= 7.0 and abs(avg_angle) < 4.0:
-            return 0.0, 1.0, e.dims, "vertical"
-        if spread <= 7.0:
-            return float(e.clamped(avg_angle)), 0.85, e.dims, "vertical"
-        return 0.0, 0.0, e.dims, "vertical"
-    swept = _column_sweep(e, text_cols)
+        leans, weights = zip(*tall, strict=True)
+        average = float(np.average(leans, weights=weights))
+        return average if max(leans) - min(leans) <= 7.0 and abs(average) >= 4.0 else 0.0
+    swept = _column_sweep(s, texts)
     if swept is not None:
         return swept
     # Staggered columns and mask fragments fake a lean, so require one full-height column
-    if len(cols) != 1 or len(tall) != 1:
-        return 0.0, 0.0, e.dims, "vertical"
-    return _single_column_fit(e)
+    rows, middles = _middles(s.ys, s.xs)
+    if len(columns) != 1 or len(tall) != 1 or len(rows) < 8:
+        return 0.0
+    fitted = -_slope(rows, middles)
+    lean = _lean(s.main) if abs(s.main[1]) > 1e-4 else fitted
+    if min(abs(fitted), abs(lean)) < MIN_TILT or abs(fitted - lean) > 8.0:
+        return 0.0
+    return (fitted + lean) / 2.0
 
 
-def _column_runs(e: _Estimate) -> list[tuple[int, int]]:
+def _columns(s: _Shape) -> list[tuple[int, int]]:
     """The x spans of the ink's columns (small gaps inside a column closed)."""
-    w = e.w
-    col_counts = np.sum(e.ink.mask > 0, axis=0).astype(np.float32)
-    threshold = max(3.0, 0.40 * float(np.mean(col_counts[col_counts > 0])))
-    col_binary = (col_counts > threshold).astype(np.uint8)
-    k_col = np.ones((1, max(2, round(0.045 * w))), dtype=np.uint8)
-    col_merged = cv2.morphologyEx(col_binary.reshape(1, -1), cv2.MORPH_CLOSE, k_col)[0]
-    min_width = max(3, int(0.05 * w))
-    cols = []
-    start_x = None
-    for x_idx, val in enumerate(col_merged):
-        if val and start_x is None:
-            start_x = x_idx
-        elif not val and start_x is not None:
-            if x_idx - start_x >= min_width:
-                cols.append((start_x, x_idx))
-            start_x = None
-    if start_x is not None and w - start_x >= min_width:
-        cols.append((start_x, w))
-    return cols
+    w = s.size[0]
+    counts = np.sum(s.ink.mask > 0, axis=0).astype(np.float32)
+    inked = (counts > max(3.0, 0.40 * float(np.mean(counts[counts > 0])))).astype(np.uint8)
+    closed = cv2.morphologyEx(
+        inked.reshape(1, -1), cv2.MORPH_CLOSE, np.ones((1, max(2, round(0.045 * w))), np.uint8)
+    )[0]
+    edges = np.flatnonzero(np.diff(np.concatenate(([0], closed, [0]))))
+    spans = zip(edges[::2].tolist(), edges[1::2].tolist(), strict=True)
+    return [(x1, x2) for x1, x2 in spans if x2 - x1 >= max(3, int(0.05 * w))]
 
 
-def _tall_columns(e: _Estimate, cols: list[tuple[int, int]]) -> tuple[list[tuple[float, int]], int]:
-    """(lean, pixels) of each column spanning 40% of the height, and how many span 25%."""
-    tall, text_cols = [], 0
-    for c_x1, c_x2 in cols:
-        c_mask = (e.xs >= c_x1) & (e.xs < c_x2)
-        c_xs, c_ys = e.xs[c_mask], e.ys[c_mask]
-        c_span = np.max(c_ys) - np.min(c_ys)
-        if len(c_xs) >= 20 and c_span >= 0.25 * e.h:
-            text_cols += 1
-        if len(c_xs) >= 20 and c_span >= (0.40 * e.h):
-            _, c_evecs, _ = cv2.PCACompute2(np.column_stack((c_xs, c_ys)).astype(np.float32), mean=None)
-            tall.append((_down_angle(c_evecs[0]), len(c_xs)))
-    return tall, text_cols
+def _concentration(counts: np.ndarray) -> float:
+    total = np.sum(counts)
+    return float(np.sum(counts**2) / (total**2)) if total > 0 else 0.0
 
 
-def _column_sweep(e: _Estimate, text_cols: int) -> Tilt | None:
+def _column_sweep(s: _Shape, texts: int) -> float | None:
     """The turn (whole degrees) that concentrates the ink most into columns, when it gains
     enough and the ink's layout leans with it; None to try the next method."""
-    w, h = e.w, e.h
-    # Prevent boundary clipping from falsely spiking column concentration on narrow crops
-    diag = int(np.ceil(np.hypot(w, h)))
-    pad_x, pad_y = (diag - w) // 2, (diag - h) // 2
-    padded = cv2.copyMakeBorder(
-        e.ink.mask, pad_y, diag - h - pad_y, pad_x, diag - w - pad_x, cv2.BORDER_CONSTANT, value=0
-    )
-    c_0 = np.sum(padded > 0, axis=0).astype(np.float64)
-    base_total = np.sum(c_0)
-    base_conc = (np.sum(c_0**2) / (base_total**2)) if base_total > 0 else 0.0
-    scores = []
-    # Positive OpenCV rotation deskews Skia counter-clockwise tilt
-    rot_center = (pad_x + w / 2.0, pad_y + h / 2.0)
-    for s_deg in range(-int(e.max_tilt), int(e.max_tilt) + 1):
-        m = cv2.getRotationMatrix2D(rot_center, float(s_deg), 1.0)
-        rot = cv2.warpAffine(padded, m, (diag, diag), flags=cv2.INTER_NEAREST)
-        col_counts = np.sum(rot > 0, axis=0).astype(np.float64)
-        total = np.sum(col_counts)
-        if total < 0.85 * base_total or total <= 0:
-            continue
-        scores.append((float(s_deg), np.sum(col_counts**2) / (total**2)))
-    if not scores or base_conc <= 0:
+    w, h = s.size
+    # Room to turn: ink clipped at the edge would falsely concentrate the columns of a narrow crop
+    side = int(np.ceil(np.hypot(w, h)))
+    left, top = (side - w) // 2, (side - h) // 2
+    padded = np.zeros((side, side), np.uint8)
+    padded[top : top + h, left : left + w] = s.ink.mask
+    upright = np.sum(padded > 0, axis=0).astype(np.float64)
+    turned = []
+    for degrees in range(-int(MAX_TILT), int(MAX_TILT) + 1):  # turned back by as much
+        m = cv2.getRotationMatrix2D((left + w / 2.0, top + h / 2.0), float(degrees), 1.0)
+        counts = np.sum(cv2.warpAffine(padded, m, (side, side), flags=cv2.INTER_NEAREST) > 0, axis=0)
+        if np.sum(counts) >= 0.85 * np.sum(upright):
+            turned.append((_concentration(counts.astype(np.float64)), float(degrees)))
+    if not turned:
         return None
-    best_s, best_conc = max(scores, key=lambda sc: sc[1])
-    gain = best_conc / max(base_conc, 1e-6)
-    if gain < 1.03 or abs(best_s) < e.deadband:
+    best, degrees = max(turned, key=lambda t: t[0])
+    if best / max(_concentration(upright), 1e-6) < 1.03 or abs(degrees) < MIN_TILT:
         return None
     # Stroke slant (italics) can win the sweep, but a turned column also moves its glyphs, so
     # the ink layout must lean most of the way with it. Staggered columns lean the ink the way
     # they step, so it only holds with one column
-    layout_deg = _down_angle(e.axes[0])
-    if text_cols < 2 and layout_deg * best_s < 0.6 * best_s**2:
-        return 0.0, 0.0, e.dims, "vertical"
-    return float(best_s), min(1.0, max(0.60, (gain - 1.0) / 0.12)), e.dims, "vertical"
+    if texts < 2 and _lean(s.main) * degrees < 0.6 * degrees**2:
+        return 0.0
+    return degrees
 
 
-def _single_column_fit(e: _Estimate) -> Tilt:
-    """One column's lean: the line through its rows' middles, agreeing with its main direction."""
-    unique_y = np.unique(e.ys)
-    if len(unique_y) < 8:
-        return 0.0, 0.0, e.dims, "vertical"
-    med_x = np.array([np.median(e.xs[e.ys == y_val]) for y_val in unique_y])
-    theta_row = -math.degrees(math.atan(np.polyfit(unique_y, med_x, 1)[0]))
-    v1 = e.axes[0] if e.axes[0][1] >= 0 else -e.axes[0]
-    theta_pca = -math.degrees(math.atan2(v1[0], v1[1])) if abs(v1[1]) > 1e-4 else theta_row
-    if min(abs(theta_row), abs(theta_pca)) < e.deadband:
-        return 0.0, 0.75, e.dims, "vertical"
-    if abs(theta_row - theta_pca) <= 8.0:
-        return float(e.clamped((theta_row + theta_pca) / 2.0)), 0.75, e.dims, "vertical"
-    return 0.0, 0.0, e.dims, "vertical"
-
-
-# --- horizontal text --------------------------------------------------------------------------------
-def _horizontal_tilt(e: _Estimate) -> Tilt:
+# ------------------------------------------------------------------ lines
+def _line_tilt(s: _Shape) -> float:
     """A line: the angle its glyphs, its columns' middles and its main direction agree on,
-    if the glyphs' tops and bottoms lean with it and deskewing it concentrates the rows."""
-    valid_comp = e.ink.stats[:, cv2.CC_STAT_AREA] >= max(8, int(float(e.w * e.h) * 0.0005))
-    cand_angle = _line_angle(e, valid_comp)
-    if cand_angle is None:
-        return 0.0, 0.0, e.dims, "horizontal"
-    if abs(cand_angle) < e.deadband:
-        return 0.0, 0.9, e.dims, "horizontal"
+    if the glyphs' tops and bottoms lean with it and turning it back concentrates the rows."""
+    w, h = s.size
+    areas = s.ink.stats[:, cv2.CC_STAT_AREA]
+    glyphs = areas >= max(8, int(float(w * h) * 0.0005))
+    stats, weights = s.ink.stats[glyphs], np.sqrt(areas[glyphs].astype(np.float32))
+    angle = _line_angle(s, s.ink.centroids[glyphs], weights)
     # Past 45 deg the ink runs along the other axis; clamping it would invent a tilt
-    if abs(cand_angle) > 45.0:
-        return 0.0, 0.0, e.dims, "horizontal"
-    if _edges_disagree(e, valid_comp, cand_angle):
-        return 0.0, 0.0, e.dims, "horizontal"
-    return _verified_by_rows(e, cand_angle)
+    if angle is None or not MIN_TILT <= abs(angle) <= 45.0:
+        return 0.0
+    # Glyphs of mixed size slope the line through their centers, e.g. a small kana on the
+    # baseline of a big one, but a turned line also moves their tops and bottoms
+    xs = stats[:, cv2.CC_STAT_LEFT] + stats[:, cv2.CC_STAT_WIDTH] / 2.0
+    if len(stats) >= 2 and np.ptp(xs) > 0:
+        tops = stats[:, cv2.CC_STAT_TOP].astype(np.float64)
+        for edge in (tops, tops + stats[:, cv2.CC_STAT_HEIGHT]):
+            if _slope(xs, edge, weights) * angle < 0.6 * angle**2:
+                return 0.0
+
+    def rows(degrees: float) -> tuple[float, float]:
+        """How much the ink gathers into rows, turned back by `degrees`: (concentration, peak)."""
+        m = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), degrees, 1.0)
+        mask = cv2.warpAffine(s.ink.mask, m, (w, h), flags=cv2.INTER_NEAREST) if degrees else s.ink.mask
+        counts = np.sum(mask > 0, axis=1).astype(np.float64)
+        return _concentration(counts), float(np.max(counts) / (np.mean(counts) + 1e-4))
+
+    (as_is, peak_as_is), (back, peak_back), (away, _) = rows(0), rows(angle), rows(-angle)
+    if away > back * 1.30 and abs(angle) > 5.0:
+        return 0.0
+    if back / max(as_is, 1e-6) < 1.05 and peak_back / max(peak_as_is, 1e-6) < 1.03:
+        return 0.0
+    return angle
 
 
-def _line_angle(e: _Estimate, valid_comp: np.ndarray) -> float | None:
-    """The line's angle from (a) the glyph centers, (b) the middle of each pixel column and
-    (c) the ink's main direction; None when they disagree."""
-    theta_a = None
-    if np.count_nonzero(valid_comp) >= 3:
-        weights = np.sqrt(e.ink.stats[valid_comp, cv2.CC_STAT_AREA].astype(np.float32))
-        try:
-            slope_a = np.polyfit(
-                e.ink.centroids[valid_comp, 0], e.ink.centroids[valid_comp, 1], 1, w=weights
-            )[0]
-            theta_a = math.degrees(math.atan(slope_a))
-        except Exception:
-            theta_a = None
-    unique_xs = np.unique(e.xs)
-    theta_b = None
-    if len(unique_xs) >= 8:
-        med_ys = np.array([np.median(e.ys[e.xs == x_val]) for x_val in unique_xs])
-        try:
-            theta_b = math.degrees(math.atan(np.polyfit(unique_xs, med_ys, 1)[0]))
-        except Exception:
-            theta_b = None
-    v1 = e.axes[0] if e.axes[0][0] >= 0 else -e.axes[0]
-    theta_c = math.degrees(math.atan2(v1[1], v1[0]))
-    cands = [t for t in (theta_a, theta_b, theta_c) if t is not None]
-    spread = max(cands) - min(cands)
+def _line_angle(s: _Shape, centroids: np.ndarray, weights: np.ndarray) -> float | None:
+    """The line's angle from the glyph centers, the middle of each pixel column and the ink's
+    main direction; None when they disagree."""
+    by_glyphs = _slope(centroids[:, 0], centroids[:, 1], weights) if len(centroids) >= 3 else None
+    columns, middles = _middles(s.xs, s.ys)
+    by_columns = _slope(columns, middles) if len(columns) >= 8 else None
+    main = s.main if s.main[0] >= 0 else -s.main
+    by_direction = math.degrees(math.atan2(main[1], main[0]))
+    angles = [a for a in (by_glyphs, by_columns, by_direction) if a is not None]
+    spread = max(angles) - min(angles)
     if spread <= 8.0:
-        return float(np.median(cands))
-    if theta_a is not None and (
-        abs(theta_a - theta_c) <= 6.0 or (theta_b is not None and abs(theta_a - theta_b) <= 6.0)
+        return float(np.median(angles))
+    if by_glyphs is not None and (
+        abs(by_glyphs - by_direction) <= 6.0
+        or (by_columns is not None and abs(by_glyphs - by_columns) <= 6.0)
     ):
-        return float(theta_a)
-    if spread > 15.0 or (max(cands) > 4.0 and min(cands) < -4.0):
+        return by_glyphs
+    if spread > 15.0 or (max(angles) > 4.0 and min(angles) < -4.0):
         return None
-    return float(np.median(cands))
-
-
-def _edges_disagree(e: _Estimate, valid_comp: np.ndarray, cand_angle: float) -> bool:
-    """Glyphs of mixed size slope the line through their centers, e.g. a small kana on the
-    baseline of a big one, but a turned line also moves their tops and bottoms."""
-    if np.count_nonzero(valid_comp) < 2:
-        return False
-    comp_stats = e.ink.stats[valid_comp]
-    comp_xs = comp_stats[:, cv2.CC_STAT_LEFT] + comp_stats[:, cv2.CC_STAT_WIDTH] / 2.0
-    if np.ptp(comp_xs) <= 0:
-        return False
-    comp_weights = np.sqrt(comp_stats[:, cv2.CC_STAT_AREA].astype(np.float32))
-    tops = comp_stats[:, cv2.CC_STAT_TOP].astype(np.float64)
-    for edge in (tops, tops + comp_stats[:, cv2.CC_STAT_HEIGHT]):
-        edge_deg = math.degrees(math.atan(np.polyfit(comp_xs, edge, 1, w=comp_weights)[0]))
-        if edge_deg * cand_angle < 0.6 * cand_angle**2:
-            return True
-    return False
-
-
-def _row_concentration(img_bin: np.ndarray) -> tuple[float, float]:
-    """How much the ink gathers into rows: (sum of squared row shares, peak row / mean row)."""
-    row_counts = np.sum(img_bin > 0, axis=1).astype(np.float64)
-    total = np.sum(row_counts)
-    if total <= 0:
-        return 0.0, 0.0
-    c = float(np.sum(row_counts**2) / (total**2))
-    peak_ratio = float(np.max(row_counts) / (np.mean(row_counts) + 1e-4))
-    return c, peak_ratio
-
-
-def _verified_by_rows(e: _Estimate, cand_angle: float) -> Tilt:
-    """Verify the angle and its sign by how much deskewing concentrates the rows."""
-    w, h, mask = e.w, e.h, e.ink.mask
-    c_orig, peak_orig = _row_concentration(mask)
-    abs_cand = abs(cand_angle)
-    # In OpenCV getRotationMatrix2D, positive angle rotates counter-clockwise.
-    # To deskew a clockwise (+theta) tilt, rotate counter-clockwise (+abs_cand).
-    # To deskew a counter-clockwise (-theta) tilt, rotate clockwise (-abs_cand).
-    m_cw_deskew = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), abs_cand, 1.0)
-    m_ccw_deskew = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), -abs_cand, 1.0)
-    c_cw, peak_cw = _row_concentration(cv2.warpAffine(mask, m_cw_deskew, (w, h), flags=cv2.INTER_NEAREST))
-    c_ccw, peak_ccw = _row_concentration(cv2.warpAffine(mask, m_ccw_deskew, (w, h), flags=cv2.INTER_NEAREST))
-    if cand_angle >= 0:
-        c_deskew, peak_deskew, c_opp = c_cw, peak_cw, c_ccw
-    else:
-        c_deskew, peak_deskew, c_opp = c_ccw, peak_ccw, c_cw
-    # Fail safe when deskewing the other way concentrates the rows 1.3x more
-    if c_opp > (c_deskew * 1.30) and abs(cand_angle) > 5.0:
-        return 0.0, 0.0, e.dims, "horizontal"
-    c_gain = c_deskew / max(c_orig, 1e-6)
-    peak_gain = peak_deskew / max(peak_orig, 1e-6)
-    if c_gain < 1.05 and peak_gain < 1.03:
-        return 0.0, 0.35, e.dims, "horizontal"
-    final_angle = max(-e.max_tilt, min(e.max_tilt, cand_angle))
-    return float(final_angle), float(min(1.0, max(0.5, (c_gain - 1.0) / 0.15))), e.dims, "horizontal"
-
-
-def compute_effective_tilt_angle(
-    tilt_deg: float,
-    tilt_conf: float,
-    follow_tilt: bool = True,
-    confidence_threshold: float = 0.5,
-    min_tilt_deg: float = 3.0,
-    max_tilt_deg: float = 20.0,
-) -> float:
-    """Compute clamped and deadband-filtered tilt angle for rendering/filling.
-
-    Returns:
-        float: Effective rotation angle in degrees (0.0 if disabled, unconfident, or below deadband).
-    """
-    if not follow_tilt:
-        return 0.0
-    if float(tilt_conf) < float(confidence_threshold):
-        return 0.0
-    clamped = max(-float(max_tilt_deg), min(float(max_tilt_deg), float(tilt_deg)))
-    if abs(clamped) < float(min_tilt_deg):
-        return 0.0
-    return float(clamped)
+    return float(np.median(angles))

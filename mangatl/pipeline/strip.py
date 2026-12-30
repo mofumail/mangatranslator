@@ -1,13 +1,9 @@
 """Long strips (webtoons): where to cut them into sections (mangatl.pipeline.draft drafts each)."""
 
-from collections.abc import Callable
-from pathlib import Path
+from collections.abc import Callable, Iterable
 
 import numpy as np
 from PIL import Image
-
-from mangatl.detect.bubbles import detect_speech_bubbles
-from mangatl.settings import Settings
 
 # Section heights are multiples of the width: bubble detection recall peaks around 4-6x,
 # dropping for whole strips (small bubbles lost) and page-shaped sections (large ones lost).
@@ -21,27 +17,22 @@ def _pick_gap(free: np.ndarray, min_gap: int, prefer: int) -> int | None:
     """Middle row of the run of free rows (>= min_gap long) nearest to `prefer`."""
     padded = np.concatenate(([False], free, [False]))
     edges = np.flatnonzero(padded[1:] != padded[:-1])
-    middles = [
-        int(start + end) // 2
-        for start, end in zip(edges[::2], edges[1::2], strict=False)
-        if end - start >= min_gap
-    ]
+    runs = zip(edges[::2], edges[1::2], strict=True)
+    middles = [int(start + end) // 2 for start, end in runs if end - start >= min_gap]
     return min(middles, key=lambda row: abs(row - prefer), default=None)
 
 
 def find_cut_rows(
-    image: Image.Image,
-    detect_rows: Callable[[Image.Image], list[tuple[int, int]]] | None = None,
+    image: Image.Image, text_rows: Callable[[Image.Image], Iterable[tuple[int, int]]]
 ) -> list[int]:
     """Rows at which to split a long strip into sections, or [] if it should stay whole.
 
-    Cuts go through blank gutters when one is in range. Otherwise `detect_rows` (returning
-    the (top, bottom) row ranges occupied by text in a crop) picks a row between text.
+    Cuts go through blank gutters when one is in range. Otherwise `text_rows` (the (top, bottom)
+    row ranges text takes up in a crop) picks a row between text.
     """
     w, h = image.size
     if h <= SPLIT_RATIO * w:
         return []
-
     blank = np.ptp(np.asarray(image.convert("L")), axis=1) <= BLANK_TOLERANCE
     min_gap = max(8, int(w * MIN_GAP_RATIO))
     last = int(h - MIN_RATIO * w)
@@ -54,33 +45,16 @@ def find_cut_rows(
             hi = min(lo + int((MAX_RATIO - MIN_RATIO) * w), last)
             prefer = int(pos + TARGET_RATIO * w) - lo
             cut = _pick_gap(blank[lo:hi], min_gap, prefer)
-            if cut is None and detect_rows is not None:
+            if cut is None:
                 free = np.ones(hi - lo, dtype=bool)
-                for top, bottom in detect_rows(image.crop((0, lo, w, hi))):
-                    free[max(0, int(top)) : max(0, int(bottom))] = False
+                for top, bottom in text_rows(image.crop((0, lo, w, hi))):
+                    free[max(0, top) : max(0, bottom)] = False
                 cut = _pick_gap(free, min_gap, prefer)
             if cut is not None:
                 cut += lo
             lo = hi
-        if cut is None:
-            # Never cut through text: the rest of the strip stays one section.
+        if cut is None:  # never cut through text: the rest of the strip stays one section
             break
         cuts.append(cut)
         pos = cut
     return cuts
-
-
-def detect_strip_text_rows(crop: Image.Image, image_path: Path, config: Settings) -> list[tuple[int, int]]:
-    """Row ranges occupied by bubbles and text in a strip crop, for choosing cut rows."""
-    bubbles, text_free_boxes = detect_speech_bubbles(
-        image_path,
-        config.models,
-        config.detection.confidence,
-        verbose=config.verbose,
-        conjoined_detection=config.detection.conjoined,
-        conjoined_confidence=config.detection.conjoined_confidence,
-        image_override=crop,
-        bubble_detector_model=config.detection.bubble_model,
-    )
-    boxes = [bubble["bbox"] for bubble in bubbles] + list(text_free_boxes)
-    return [(int(box[1]), int(box[3])) for box in boxes]

@@ -6,7 +6,6 @@ license = "AGPL-3.0-only"
 license-files = ["LICENSE", "mangatl/LICENSE-MangaTranslator", "mangatl/NOTICE"]
 requires-python = ">=3.13,<3.14"
 dependencies = [
-    # pipeline (mangatl/, from MangaTranslator's requirements.txt; gradio UI not vendored)
     "fonttools>=4.56.0",
     "manga-ocr>=0.1.15",
     "numpy>=1.24.0",
@@ -15,7 +14,6 @@ dependencies = [
     "pydantic>=2.7",
     "pyoxipng>=9.1.1",
     "pyphen>=0.18.1",
-    "pythainlp>=5.3.4",
     "safetensors>=0.4.0",
     "scikit-learn>=1.3.0",
     "scipy>=1.10.0",
@@ -63,29 +61,6 @@ testpaths = ["tests"]
 
 [tool.pyright]
 include = ["mangatl", "studio.py", "eval/harness.py", "eval/rebuild_check.py", "tests"]
-# Code derived from MangaTranslator with basic-mode findings still open (missing stubs for skia /
-# cv2 / harfbuzz, unchecked Optionals): checked as the rest once fixed (#25)
-ignore = [
-    "mangatl/clean/bubbles.py",
-    "mangatl/clean/glyph_mask.py",
-    "mangatl/clean/inpainting.py",
-    "mangatl/clean/outside_text.py",
-    "mangatl/common/image_utils.py",
-    "mangatl/detect/bubbles.py",
-    "mangatl/detect/outside_text.py",
-    "mangatl/detect/outside_text_detector.py",
-    "mangatl/detect/text_lines.py",
-    "mangatl/detect/tilt.py",
-    "mangatl/ml/hi_sam/__init__.py",
-    "mangatl/ml/hi_sam/prompt_encoder.py",
-    "mangatl/ocr/hayai.py",
-    "mangatl/ocr/page.py",
-    "mangatl/typeset/drawing.py",
-    "mangatl/typeset/fonts.py",
-    "mangatl/typeset/layout.py",
-    "mangatl/typeset/page.py",
-    "mangatl/typeset/renderer.py",
-]
 typeCheckingMode = "basic"
 pythonVersion = "3.13"
 reportMissingImports = "warning"

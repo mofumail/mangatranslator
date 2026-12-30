@@ -8,7 +8,9 @@ It reads the chapter(s), keeps a glossary of terms and character notes,
 hands pages to sub-agents, writes the target language, figures out the lettering per speech bubble, 
 reviews the rendered page and can send weak pages back for more rounds.
 
-This is an early MVP version, and as such guzzles tokens like crazy right now. Improvements pending on that regard.
+A run costs about **350k tokens per page**, 91% of them cache reads (the latest measured run: 36 pages from
+opening the folder to the export, 12.7M tokens over all agents, December 2026;
+[`eval/usage.py`](eval/usage.py) measures yours).
 
 ```bash
 uv run python studio.py                                                  # UI: http://127.0.0.1:7870
@@ -164,7 +166,7 @@ bigger.
   every tool call.
 
 Projects live in `studio_data/<folder>-<hash>/`:
-- `project.mtl`: SQLite, holding the page documents and the full edit history;
+- `project.mtl`: SQLite, holding the page documents and the history of every edit;
 - `out/`: the rendered pages;
 - `notes.md`, `script.md`, `activity.jsonl`.
 
@@ -172,7 +174,7 @@ Projects live in `studio_data/<folder>-<hash>/`:
 
 | Stage | Models |
 |---|---|
-| Detection | YOLOv8 manga109 bubble segmentation, RT-DETR conjoined-bubble detector, manga109 panel YOLO (reading order), AnimeText YOLO + comic-text-detector for text on the art |
+| Detection | YOLOv8 manga109 bubble segmentation, RT-DETR conjoined-bubble detector, manga109 panel YOLO (reading order), AnimeText YOLO for text on the art, comic-text-detector (its lines) |
 | OCR | Hayai OCR v2.5 Nova (line by line for text blocks on the art), cross-checked with manga-ocr in bubbles |
 | Cleaning | flat fill in bubbles, Koharu SAM-TS-L glyph masks, LaMa-manga inpainting |
 | Typesetting | Skia / HarfBuzz: fitting to the bubble, hyphenation, per-page size matching, real and synthetic bold and italic, ♥ ♪ ★ from a symbol font |
@@ -225,8 +227,8 @@ through any open-source MCP agent.
 ```bash
 uv run ruff check . && uv run ruff format --check .
 uv run --group dev pyright
-uv run python -m pytest -q --ignore=tests/test_engine_gpu.py --ignore=tests/test_stages_gpu.py --ignore=tests/test_studio_gpu.py
-uv run python -m pytest -q tests/test_studio_gpu.py tests/test_stages_gpu.py   # GPU: a full MCP session end to end
+uv run python -m pytest -q --ignore=tests/test_pipeline_gpu.py --ignore=tests/test_studio_gpu.py
+uv run python -m pytest -q tests/test_pipeline_gpu.py tests/test_studio_gpu.py   # GPU: a full MCP session end to end
 uv run python eval/harness.py check --against ref --name x --force               # GPU: drafts + lettering vs the reference
 ```
 
@@ -239,16 +241,20 @@ meant to alter output.
 
 ```
 studio.py             entry point: MCP server + inspector UI
-mangatl/studio/       workspace.py (projects, drafts, renders with outcomes, claims, reviews,
-                      glossary, script, export), tools.py (MCP tools), web.py + static/ (UI),
-                      playbook.md (the agent's workflow)
-mangatl/pipeline/     stages.py (detect, clean, prepare, ocr, typeset, render), draft.py (a file
-                      drafted: the stages composed, long strips cut into sections), stored.py
-                      (stages on a stored page)
+mangatl/settings.py   the settings (`--set`) and the default style sheet
+mangatl/studio/       tools.py (MCP tools), workspace.py (projects: drafts, edits, renders), book.py
+                      (a project's files, claims, reviews, notes, glossary), report.py (what agents
+                      are told), images.py (what they are shown), web.py + static/ (UI), playbook.md
+mangatl/pipeline/     draft.py (a file drafted, long strips cut into sections), work.py (a stored
+                      page loaded to work on), regions.py (regions edited by hand)
+mangatl/detect/       bubbles, text on the art, tilt, panels and reading order
+mangatl/clean/        bubbles, text on the art, inpainting
+mangatl/ocr/          reading the regions, choosing between two reads
+mangatl/typeset/      page.py (a page's lettering), layout.py (fitting a text), draw.py, style.py
+                      (a region's lettering), fonts
+mangatl/project/      the page document and the SQLite project file
 mangatl/engine/       models (local-first download), VRAM budget, priority GPU slot, jobs
-mangatl/project/      page document, operation log, the SQLite project file
-mangatl/typeset/      layout, fonts, renderer, style.py (per-region lettering)
-mangatl/detect/, ocr/, clean/, ml/
+mangatl/ml/           the networks that aren't in a library
 fonts/                Comic Neue, Bangers (OFL); add licensed fonts as fonts/<Name>/
 eval/                 benchmark pages (OpenMantra), the regression harness and its fixtures
 tests/

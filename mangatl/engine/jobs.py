@@ -1,123 +1,82 @@
-"""The engine's job queue.
+"""The engine's job queue: batch jobs (drafting a chapter) run one at a time, in submission order.
 
-Batch jobs (drafting a chapter) run one at a time in submission order; interactive jobs (an
-agent's request on one page) start at once on their own thread. Both share the GPU through
-the engine's slot, where an interactive job's model calls go ahead of the batch's, so a
-request waits for at most one model call of the batch, never for its page. Every job carries a
-CancellationManager its function checks between steps; a cancelled draft is resumed by
-submitting it again (the studio drafts only pages not drafted yet).
+An agent's request on one page runs on its own thread meanwhile. Both share the GPU through the
+engine's slot, where the request's model calls go ahead of the batch's, so it waits for at most
+one model call, never for a page. A job checks its `cancel` event between steps; a cancelled draft
+is resumed by submitting it again (the studio drafts only the pages not drafted yet).
 """
 
 from __future__ import annotations
 
-import itertools
-import queue
 import threading
 import time
 from collections.abc import Callable
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 
-from mangatl.common.cancellation import CancellationManager
-from mangatl.common.exceptions import CancellationError
-from mangatl.engine.gpu import Priority
 
-_ids = itertools.count(1)
+class Cancelled(Exception):
+    """A job stopped at its cancel event."""
+
+
+def check(cancel: threading.Event | None) -> None:
+    if cancel is not None and cancel.is_set():
+        raise Cancelled("cancelled")
 
 
 @dataclass
 class Job:
-    fn: Callable[[CancellationManager], Any]
-    priority: Priority
+    fn: Callable[[threading.Event], Any]
     label: str = ""
-    id: int = field(default_factory=lambda: next(_ids))
     status: str = "queued"  # queued, running, done, failed, cancelled
-    cancel_manager: CancellationManager = field(default_factory=CancellationManager)
-    future: Future = field(default_factory=Future)
+    cancelled: threading.Event = field(default_factory=threading.Event)
     submitted: float = field(default_factory=time.time)
     started: float | None = None
     finished: float | None = None
+    future: Future = field(default_factory=Future)
+
+    def run(self) -> Any:
+        if self.status == "cancelled":
+            return None
+        self.status, self.started = "running", time.time()
+        try:
+            result = self.fn(self.cancelled)
+            self.status = "cancelled" if self.cancelled.is_set() else "done"
+            return result
+        except BaseException:
+            self.status = "cancelled" if self.cancelled.is_set() else "failed"
+            raise
+        finally:
+            self.finished = time.time()
+
+    @property
+    def active(self) -> bool:
+        return self.status in ("queued", "running")
 
     def cancel(self) -> None:
-        self.cancel_manager.cancel()
+        self.cancelled.set()
         if self.status == "queued":
             self.status = "cancelled"
 
-    def result(self, timeout: float | None = None) -> Any:
-        return self.future.result(timeout)
-
     def info(self) -> dict:
-        return {
-            "id": self.id,
-            "label": self.label,
-            "priority": self.priority.name.lower(),
-            "status": self.status,
-            "submitted": self.submitted,
-            "started": self.started,
-            "finished": self.finished,
-        }
+        return {k: getattr(self, k) for k in ("label", "status", "submitted", "started", "finished")}
 
 
 class JobQueue:
     def __init__(self) -> None:
-        self._batch: queue.Queue[Job | None] = queue.Queue()
         self._jobs: list[Job] = []
-        self._lock = threading.Lock()
-        self._worker: threading.Thread | None = None
+        self._pool = ThreadPoolExecutor(1, thread_name_prefix="batch-jobs")
 
-    def submit(
-        self,
-        fn: Callable[[CancellationManager], Any],
-        priority: Priority = Priority.BATCH,
-        label: str = "",
-    ) -> Job:
-        job = Job(fn, priority, label)
-        with self._lock:
-            self._jobs.append(job)
-            if priority == Priority.BATCH:
-                if self._worker is None:
-                    self._worker = threading.Thread(target=self._run_batches, name="batch-jobs", daemon=True)
-                    self._worker.start()
-                self._batch.put(job)
-            else:
-                threading.Thread(target=self._run, args=(job,), name=f"job-{job.id}", daemon=True).start()
+    def submit(self, fn: Callable[[threading.Event], Any], label: str = "") -> Job:
+        job = Job(fn, label)
+        self._jobs.append(job)
+        job.future = self._pool.submit(job.run)
         return job
 
-    def _run_batches(self) -> None:
-        while (job := self._batch.get()) is not None:
-            self._run(job)
-
-    def _run(self, job: Job) -> None:
-        if job.status == "cancelled" or not job.future.set_running_or_notify_cancel():
-            job.future.cancel()
-            return
-        job.status, job.started = "running", time.time()
-        try:
-            result = job.fn(job.cancel_manager)
-        except CancellationError as e:
-            job.status = "cancelled"
-            job.future.set_exception(e)
-        except BaseException as e:
-            job.status = "cancelled" if job.cancel_manager.is_cancelled() else "failed"
-            job.future.set_exception(e)
-        else:
-            job.status = "cancelled" if job.cancel_manager.is_cancelled() else "done"
-            job.future.set_result(result)
-        finally:
-            job.finished = time.time()
-
-    def jobs(self) -> list[Job]:
-        with self._lock:
-            return list(self._jobs)
-
     def close(self) -> None:
-        """Cancel every job and stop the batch worker (running jobs stop at their next check)."""
-        with self._lock:
-            for job in self._jobs:
-                if job.status in ("queued", "running"):
-                    job.cancel()
-            worker, self._worker = self._worker, None
-        if worker is not None:
-            self._batch.put(None)
-            worker.join(timeout=30)
+        """Cancel every job; a running one stops at its next check."""
+        for job in self._jobs:
+            if job.active:
+                job.cancel()
+        self._pool.shutdown()

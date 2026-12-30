@@ -12,18 +12,18 @@ PRESETS = {
 
 def test_a_region_without_style_takes_the_kind_default():
     assert resolve(None, PRESETS, "bubble") == PRESETS["dialogue"]
-    assert resolve(None, PRESETS, "outside") is None  # no "outside" preset: automatic lettering
-    assert resolve(None, {}, "bubble") is None  # no sheet, no style: exactly as before
+    assert resolve(None, PRESETS, "outside") == LetterStyle()  # no "outside" preset: automatic lettering
+    assert resolve(None, {}, "bubble") == LetterStyle()
 
 
 def test_own_fields_win_over_the_preset():
-    s = resolve({"preset": "shout", "scale": 1.5, "align": "left"}, PRESETS, "bubble")
-    assert s is not None and (s.font, s.bold, s.scale, s.align) == ("CC Wild Words", True, 1.5, "left")
+    s = resolve(LetterStyle(preset="shout", scale=1.5, align="left"), PRESETS, "bubble")
+    assert (s.font, s.bold, s.scale, s.align) == ("CC Wild Words", True, 1.5, "left")
 
 
 def test_styled_text():
-    assert styled_text("Wait--", None, em_dash=True) == "Wait—"
-    assert styled_text("a---b", None, em_dash=True) == "a---b"  # not a pair of dashes
+    assert styled_text("Wait--", LetterStyle(), em_dash=True) == "Wait—"
+    assert styled_text("a---b", LetterStyle(), em_dash=True) == "a---b"  # not a pair of dashes
     assert styled_text("No way!", LetterStyle(caps=True, bold=True), em_dash=False) == "**NO WAY!**"
     assert styled_text("Two\nlines", LetterStyle(italic=True), em_dash=False) == "*Two*\n*lines*"
     assert styled_text("a **word**", LetterStyle(italic=True), em_dash=False) == "a **word**"  # own spans

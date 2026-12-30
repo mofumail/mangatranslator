@@ -20,8 +20,8 @@ Claude Code instance with the MCP added) translates and letters them. The agent-
 ```bash
 uv run ruff check . && uv run ruff format --check .
 uv run --group dev pyright
-uv run python -m pytest -q --ignore=tests/test_engine_gpu.py --ignore=tests/test_stages_gpu.py --ignore=tests/test_studio_gpu.py
-uv run python -m pytest -q tests/test_studio_gpu.py tests/test_stages_gpu.py   # GPU, ~2 min
+uv run python -m pytest -q --ignore=tests/test_pipeline_gpu.py --ignore=tests/test_studio_gpu.py
+uv run python -m pytest -q tests/test_pipeline_gpu.py tests/test_studio_gpu.py   # GPU, ~2 min
 uv run python eval/harness.py check --against ref --name X --force --only om10   # then all sets for pipeline changes
 uv run python eval/rebuild_check.py eval/runs/X                                 # every page rebuilt from project.mtl
 ```
@@ -51,23 +51,23 @@ uv run python eval/rebuild_check.py eval/runs/X                                 
   its turns (now only letterers and the coordinator see it), and the coordinator lettering pages
   itself was an eighth of the run (the playbook now routes lettering fixes to a letterer).
   `eval/usage.py` lists Claude Code's advisor calls apart; they aren't the studio's.
-- `tests/roundtrip.py` `READ_KEYS`: every region key typesetting reads must be listed there
-  (and carried by capture `_region` / `_item`); `tests/test_project.py` enforces the list and
-  `test_studio_gpu` checks every capture of a page against the live values (capture doesn't
-  check itself at runtime; `eval/rebuild_check.py` proves the pixels). Keys the renderer writes
-  (`mt_outcome`, `mt_font_size`, `mt_max_font`, `mt_layout`) are listed in the test.
-- Project files: capture and edits put their blobs inside `Project.batch()`, written with the
+- The page document is the working page: `pipeline/work.py` `load` turns its blobs into arrays and
+  `save` turns them back, so a new `Region` field is stored by being declared (`project/model.py`);
+  `tests/test_project.py` fails until its round-trip test sets it. `eval/rebuild_check.py` proves
+  that every page renders the same from its project file alone.
+- Project files: a draft and an edit put their blobs inside `Project.batch()`, written with the
   page in one commit (a commit per blob, each a sync to disk, was most of a draft's time). Blobs
   are PNGs encoded by Pillow: pyoxipng holds the GIL while it works (seconds on a big page),
   stalling every other thread; an edit re-encodes only what changed (`Project.encoded`). Output
   pages are optimised by oxipng in a child process, on a temp file beside the page then moved
-  over it (`image_utils._oxipng`): no bytes through pipes, whose 4 KB writes each wait for the
-  GIL while other threads are busy.
-- Region fields the agent sets (`style`, `speaker`, `dismissed`, `link`) and the OCR's doubt
-  (`ocr_alt`) live in the page document (`mangatl/project/model.py` Region) and in
-  `stages.TEXT_STAGE_KEYS`, so they survive re-preparation.
+  over it (`common/images.py` `_oxipng`): no bytes through pipes, whose 4 KB writes each wait for
+  the GIL while other threads are busy.
+- What an agent sets on a region (`store.HISTORY`) is kept in the page's history, by comparing the
+  page with the one stored: every save with a label is an entry (`Project.region_history`).
+- A page follows its project's current settings, not those it was drafted with (`WorkPage` is given
+  them on every load).
 - Editing a drafted page never re-sorts its reading order (the translator's fixes stand): new
-  regions are inserted where they belong (`regions._insert`).
+  regions are inserted where they belong (`pipeline/regions.py` `add_text`).
 - Fonts `fonts/CC Wild Words` and `fonts/Anime Ace` are licensed, user-supplied and gitignored; the
   studio's default style sheet uses them. Comic Neue and Bangers are bundled (OFL).
 - The studio's lettering defaults (presets, em dash, synthetic styles, `grow_short_text`,
@@ -76,24 +76,24 @@ uv run python eval/rebuild_check.py eval/runs/X                                 
   `grow_short_text`.
 - Narrow bubbles: text that would come out under `SMALL_TEXT` (0.75) of its cap gets a word of 6+
   letters broken with a hyphen when each break makes it 1.2x bigger, and its trailing marks on their
-  own line for the same gain ("AHH/...") (`hyphenate_narrow`, `find_optimal_layout`); everything else
+  own line for the same gain ("AHH/...") (`hyphenate_narrow`, `typeset/layout.py`); everything else
   lays out as without it. Kept `\n` lines aren't hyphenated;
   a hint names the size it would get without its breaks (`without line breaks: 28px`). Names the
-  English dictionary can't break go by romaji syllables (`_romaji_syllable_breaks`). A style's
+  English dictionary can't break go by romaji syllables (`typeset/text.py` `_romaji_breaks`). A style's
   `hyphenate: false` wins.
 - Problems and hints are short codes with their numbers (`small text: 11px of 22px`, `crosses the
   outline`, `touches the edge`): what to do about each is the playbook's, not the result's.
   `crosses the outline` is measured on the ink as drawn (box, offset, rotation) against the
-  detected bubble, with ~3 px of tolerance (`renderer._crosses_outline`).
+  detected bubble, with ~3 px of tolerance (`typeset/draw.py` `_crosses`).
 - Lettering decisions belong to the agent, as to a professional letterer: the studio measures and
   fits sizes, it doesn't choose presets or stack letters on its own (`LetterStyle.layout`). A
-  bubble keeps the agent's `\n` lines as written (`RenderingConfig.keep_line_breaks`) and only
+  bubble keeps the agent's `\n` lines as written (`Setting.keep_breaks`) and only
   wraps them further when they don't fit at the minimum size, reported as `line breaks re-wrapped`;
   text on the art wraps inside long lines (run 5's one-utterance-per-line blocks).
 - Prose quality (#37): the playbook treats `~N` as room, not a cap, and puts
   rebreaking and room before cutting words (cuts made run 6 stiff). An editor reads the English
   alone (`get_script(source=false)`). `release_pages` refuses a page the worker hasn't viewed
-  since its last change (activity log, `StudioProject._checked`).
+  since its last change (activity log, `Book.checked`).
 - skia's bundled fontconfig prints "Fontconfig error" lines at start; entry points call
   `mangatl.typeset.fontconfig.start_fontconfig_quietly()` first. Never pipe fd 2 through a Python
   thread (it deadlocks on the GIL).
@@ -103,15 +103,21 @@ uv run python eval/rebuild_check.py eval/runs/X                                 
 - The MCP SDK is v2 (`mcp.server.mcpserver.MCPServer`, not FastMCP); sync tools run in worker threads.
 
 ## Layout
-- `mangatl/studio/`: workspace.py (projects, drafts, renders with outcomes, batch claims, reviews,
-  glossary, chapter and page notes, script, export, the agent's images), tools.py (MCP tools),
-  web.py + static/ (inspector UI), playbook.md (split by role: coordinator, translator, editor,
-  letterer); `docs/agents/` (Claude Code agent definitions for the translator, editor and
-  letterers)
-- `mangatl/pipeline/stages.py` (the stage API), `draft.py` (drafting a file, long strips cut into
-  sections), `stored.py` (stages on a stored page), `regions.py` (regions edited by hand: text on
-  the art added, split or merged as drafting would have found it; cleaning touch-ups)
-- `mangatl/engine/`: models, VRAM budget, priority GPU slot, jobs
-- `mangatl/project/`: page document, op log (region history), the SQLite project file
-- `mangatl/typeset/`: layout, rendering, `style.py` (per-region lettering)
-- `mangatl/detect/`, `ocr/`, `clean/`
+- `mangatl/studio/`: tools.py (MCP tools: names, checks, what a result shows), workspace.py (projects:
+  drafts, edits, renders with outcomes, export), book.py (a project's files without its pages:
+  state, claims, reviews, notes, glossary, activity), report.py (what agents are told about a
+  page), images.py (what they are shown), web.py + static/ (inspector UI), playbook.md (split by
+  role: coordinator, translator, editor, letterer); `docs/agents/` (Claude Code agent definitions
+  for the translator, editor and letterers)
+- `mangatl/pipeline/`: draft.py (drafting a file, long strips cut into sections by strip.py),
+  work.py (`WorkPage`: a page being worked on, loaded and saved), regions.py (regions edited by hand:
+  text on the art added, split or merged as drafting would have found it; cleaning touch-ups)
+- `mangatl/typeset/`: page.py (a page measured and rendered: caps, areas, frames), layout.py
+  (`Setting` -> `Layout`: fitting one text), draw.py (drawing and measuring it), text.py (lines
+  and hyphens), shaping.py, fonts.py, style.py (per-region lettering), sfx_labels.py
+- `mangatl/engine/`: models, VRAM budget, priority GPU slot, jobs; `mangatl/ml/`: the networks
+  that aren't in a library
+- `mangatl/project/`: page document, blobs, the SQLite project file
+- `mangatl/detect/`, `ocr/` (reads.py: rules without models), `clean/`
+- Options nobody used were removed: what isn't in `mangatl/settings.py` is a constant beside its
+  use. The studio translates Japanese to English only.

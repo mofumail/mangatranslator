@@ -1,7 +1,7 @@
 """The engine: one per process. Owns the loaded models, the GPU slot and the job queue; the
 pipeline reaches models only through it.
 
-    engine = Engine(models_dir="models")
+    engine = Engine("models")
     models = engine.models(Priority.INTERACTIVE)      # what a job's pipeline calls carry
     with models.use(Model.HAYAI) as ocr:              # the slot is held inside the block only
         texts = ocr.read(crops)
@@ -15,17 +15,21 @@ still holds it) and is never unloaded while it runs.
 
 from __future__ import annotations
 
+import gc
+import os
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 from typing import Any
 
 from mangatl.common.log import log_message
 from mangatl.engine.gpu import GpuSlot, Priority
-from mangatl.engine.models import SPECS, Fetcher, LoadContext, Model, Spec, path_of
+from mangatl.engine.jobs import JobQueue
+from mangatl.engine.models import SPECS, Fetcher, LoadContext, Model, Spec
 
 MB = 1024 * 1024
 RESERVE_MB = 512  # kept free beyond a call's estimate (fragmentation, CUDA context growth)
@@ -41,45 +45,45 @@ class _Loaded:
 
 
 class _Device:
-    """Memory figures of the torch device (the engine's tests substitute their own)."""
+    """The torch device's memory figures (the engine's tests substitute their own)."""
 
-    def __init__(self, device):
-        self.device = device
-        self.gpu = device.type == "cuda"
+    def __init__(self) -> None:
+        import torch
+
+        self.cuda = torch.cuda
+        self.gpu = torch.cuda.is_available()
+        self.device = torch.device("cuda" if self.gpu else "cpu")
 
     def free_mb(self) -> float:
         """Free for this process: unused device memory plus torch's reserved-but-unused cache."""
-        import torch
-
-        free, _ = torch.cuda.mem_get_info(self.device)
-        unused_cache = torch.cuda.memory_reserved(self.device) - torch.cuda.memory_allocated(self.device)
-        return (free + unused_cache) / MB
+        unused_cache = self.cuda.memory_reserved() - self.cuda.memory_allocated()
+        return (self.cuda.mem_get_info()[0] + unused_cache) / MB
 
     def total_mb(self) -> float:
-        import torch
-
-        return torch.cuda.mem_get_info(self.device)[1] / MB
+        return self.cuda.mem_get_info()[1] / MB
 
     def allocated_mb(self) -> float:
-        import torch
-
-        return torch.cuda.memory_allocated(self.device) / MB
+        return self.cuda.memory_allocated() / MB
 
     def start_peak(self) -> float:
-        import torch
-
-        torch.cuda.reset_peak_memory_stats(self.device)
+        self.cuda.reset_peak_memory_stats()
         return self.allocated_mb()
 
     def peak_mb(self) -> float:
-        import torch
-
-        return torch.cuda.max_memory_allocated(self.device) / MB
+        return self.cuda.max_memory_allocated() / MB
 
     def release(self) -> None:
-        from mangatl.common.device import empty_cache
+        gc.collect()
+        if self.gpu:
+            self.cuda.empty_cache()
 
-        empty_cache(self.device)
+
+def _hf_token() -> str | None:
+    """The Hugging Face token for gated downloads: HF_TOKEN, or the one `hf auth login` stored."""
+    if token := os.environ.get("HF_TOKEN"):
+        return token
+    file = Path(os.environ.get("HF_HOME", Path.home() / ".cache" / "huggingface")) / "token"
+    return file.read_text().strip() if file.is_file() else None
 
 
 class Engine:
@@ -87,32 +91,18 @@ class Engine:
         self,
         models_dir: Path | str = "models",
         *,
-        device: str = "auto",
-        hf_token: str | None = None,
-        hf_cache: bool = False,
         offline: bool = False,
         reserve_mb: float = RESERVE_MB,
         budget_mb: float | None = None,
         specs: dict[Model, Spec] | None = None,
         memory: Any = None,
     ):
-        """device: "auto" (the best available) or "cpu". budget_mb caps the VRAM this engine's
-        models may hold (default: whatever is free). specs / memory: substitutes for tests."""
-        self.models_dir = Path(models_dir).resolve()
-        self.fetch = Fetcher(self.models_dir, hf_token, hf_cache, offline)
+        """budget_mb caps the VRAM this engine's models may hold (default: whatever is free).
+        specs / memory: substitutes for tests."""
+        self.fetch = Fetcher(Path(models_dir), _hf_token(), offline)
         self.specs = specs or SPECS
-        if memory is None:
-            import torch
-
-            from mangatl.common.device import get_best_device, get_best_dtype
-
-            torch_device = torch.device("cpu") if device == "cpu" else get_best_device()
-            memory = _Device(torch_device)
-            self.dtype = get_best_dtype(torch_device)
-        else:
-            self.dtype = None
-        self.memory = memory
-        self.device = memory.device
+        self.memory = memory or _Device()
+        self.device = self.memory.device
         self.reserve_mb = reserve_mb
         self.budget_mb = budget_mb
         self.slot = GpuSlot()
@@ -120,29 +110,28 @@ class Engine:
         self._loaded: dict[Model, _Loaded] = {}
         self._measured: dict[Model, tuple[float, float]] = {}  # survives unloads
         self._warned: set[Model] = set()
+        self._missing: set[Model] = set()  # what couldn't be downloaded
         self.loads = 0  # counters for status / tests
         self.unloads = 0
-        self._jobs = None
-        log_message(f"Engine on {self.device}", always_print=True)
-
-    @classmethod
-    def from_settings(cls, config, **kwargs) -> Engine:
-        rt = config.runtime
-        return cls(
-            rt.models_dir,
-            device=rt.device,
-            hf_token=rt.hf_token,
-            hf_cache=rt.hf_cache,
-            budget_mb=rt.vram_budget_mb,
-            **kwargs,
-        )
+        log_message(f"Engine on {self.device}", show=True)
 
     # ------------------------------------------------------------------ model access
     def models(self, priority: Priority = Priority.BATCH) -> Models:
         return Models(self, priority)
 
-    def path(self, model: Model) -> Path:
-        return path_of(self.models_dir, model)
+    def has(self, model: Model) -> bool:
+        """Whether a model can be used: its weights are here, or can be downloaded (a gated one
+        needs a token whose account accepted its terms)."""
+        if (self.fetch.models_dir / self.specs[model].path).exists():
+            return True
+        if model not in self._missing:
+            try:
+                with self.use(model):
+                    return True
+            except Exception as e:
+                self._missing.add(model)
+                log_message(f"{model.value} can't be downloaded, going on without it: {e}", show=True)
+        return False
 
     @contextmanager
     def use(self, model: Model, priority: Priority = Priority.BATCH) -> Iterator[Any]:
@@ -162,7 +151,7 @@ class Engine:
             try:
                 yield entry.obj
             except Exception as e:
-                if _is_oom(e):  # give the retry (the page is retried once) the whole device
+                if "out of memory" in str(e).lower():  # give a retry the whole device
                     self._evict(model, need_mb=float("inf"))
                 raise
             finally:
@@ -180,19 +169,16 @@ class Engine:
             entry = self._loaded.get(model)
             if entry is not None:
                 return entry
-            log_message(f"Loading {model.value}...")
             t0 = time.monotonic()
-            before = self.memory.allocated_mb() if spec.gpu and self.memory.gpu else 0.0
-            obj = spec.load(LoadContext(self.device, self.dtype, self.fetch))
-            weights = self.memory.allocated_mb() - before if spec.gpu and self.memory.gpu else 0.0
+            measured = spec.gpu and self.memory.gpu
+            before = self.memory.allocated_mb() if measured else 0.0
+            obj = spec.load(LoadContext(self.device, self.fetch))
+            weights = self.memory.allocated_mb() - before if measured else 0.0
             _, work = self._estimate(model, spec)
             entry = self._loaded[model] = _Loaded(obj, weights or spec.weights_mb, work)
             self._measured[model] = (entry.weights_mb, entry.work_mb)
             self.loads += 1
-            log_message(
-                f"Loaded {model.value} in {time.monotonic() - t0:.1f}s"
-                + (f" ({weights:.0f} MB)" if weights else "")
-            )
+            log_message(f"Loaded {model.value} in {time.monotonic() - t0:.1f}s ({weights:.0f} MB of VRAM)")
             return entry
 
     def _fit(self, model: Model, spec: Spec) -> None:
@@ -209,21 +195,18 @@ class Engine:
         with self._lock:
             while self.memory.free_mb() < need_mb or self._over_budget(budget_mb):
                 idle = [
-                    (m, e)
-                    for m, e in self._loaded.items()
-                    if m != keep and e.users == 0 and self.specs[m].gpu
+                    m for m, e in self._loaded.items() if m != keep and e.users == 0 and self.specs[m].gpu
                 ]
                 if not idle:
                     if need_mb != float("inf") and keep not in self._warned:
                         self._warned.add(keep)
+                        free = self.memory.free_mb()
                         log_message(
-                            f"VRAM tight: {self.memory.free_mb():.0f} MB free for {keep.value} "
-                            f"(wants {need_mb:.0f} MB)",
-                            always_print=True,
+                            f"VRAM tight: {free:.0f} MB free for {keep.value} (wants {need_mb:.0f} MB)",
+                            show=True,
                         )
                     return
-                victim, _ = min(idle, key=lambda me: (self.specs[me[0]].keep, me[1].last_used))
-                self._unload(victim)
+                self._unload(min(idle, key=lambda m: (self.specs[m].keep, self._loaded[m].last_used)))
 
     def _over_budget(self, more_mb: float) -> bool:
         if self.budget_mb is None:
@@ -232,83 +215,50 @@ class Engine:
         return held + more_mb > self.budget_mb
 
     def _unload(self, model: Model) -> None:
-        entry = self._loaded.pop(model)
-        del entry.obj
+        del self._loaded[model].obj
+        del self._loaded[model]
         self.unloads += 1
         self.memory.release()
-        log_message(f"Unloaded {model.value} (VRAM)", always_print=True)
-
-    def unload(self, model: Model | None = None) -> None:
-        """Unload one idle model (None: every idle model)."""
-        with self._lock:
-            for m in [model] if model is not None else list(self._loaded):
-                if m in self._loaded and self._loaded[m].users == 0:
-                    self._unload(m)
+        log_message(f"Unloaded {model.value} (VRAM)", show=True)
 
     def status(self) -> dict:
-        """What is loaded and how much memory it holds (for logs and the API)."""
+        """What is loaded and how much memory it holds (for the UI and the tests)."""
         with self._lock:
-            loaded = {
-                m.value: {
-                    "weights_mb": round(e.weights_mb),
-                    "work_mb": round(e.work_mb),
-                    "idle_s": round(time.monotonic() - e.last_used, 1),
-                    "in_use": e.users > 0,
-                }
+            models = {
+                m.value: {"weights_mb": round(e.weights_mb), "work_mb": round(e.work_mb)}
                 for m, e in self._loaded.items()
             }
-        out: dict[str, Any] = {
-            "device": str(self.device),
-            "models": loaded,
-            "loads": self.loads,
-            "unloads": self.unloads,
-        }
+        out = {"device": str(self.device), "models": models, "loads": self.loads, "unloads": self.unloads}
         if self.memory.gpu:
             out.update(
                 free_mb=round(self.memory.free_mb()),
                 total_mb=round(self.memory.total_mb()),
                 allocated_mb=round(self.memory.allocated_mb()),
             )
-        out["waiting"] = self.slot.waiting()
         return out
 
     # ------------------------------------------------------------------ jobs
-    @property
-    def jobs(self):
-        from mangatl.engine.jobs import JobQueue
-
-        with self._lock:
-            if self._jobs is None:
-                self._jobs = JobQueue()
-            return self._jobs
+    @cached_property
+    def jobs(self) -> JobQueue:
+        return JobQueue()
 
     def close(self) -> None:
-        if self._jobs is not None:
-            self._jobs.close()
-        self.unload()
+        """Stop the jobs, then unload every model."""
+        self.jobs.close()
+        with self._lock:
+            for m in [m for m, e in self._loaded.items() if e.users == 0]:
+                self._unload(m)
 
 
-def _is_oom(e: BaseException) -> bool:
-    return type(e).__name__ in ("OutOfMemoryError", "OutOfMemoryError_") or "out of memory" in str(e).lower()
-
-
+@dataclass(frozen=True)
 class Models:
     """An engine's models, called at one priority: what a job's pipeline calls carry."""
 
-    def __init__(self, engine: Engine, priority: Priority):
-        self.engine = engine
-        self.priority = priority
-
-    @property
-    def device(self):
-        return self.engine.device
+    engine: Engine
+    priority: Priority
 
     def use(self, model: Model):
         return self.engine.use(model, self.priority)
 
-    def path(self, model: Model) -> Path:
-        return self.engine.path(model)
-
-    def call(self, model: Model, fn: Callable[[Any], Any]) -> Any:
-        with self.use(model) as m:
-            return fn(m)
+    def has(self, model: Model) -> bool:
+        return self.engine.has(model)

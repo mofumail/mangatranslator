@@ -1,41 +1,47 @@
-"""Lettering the agent chooses: a stacked layout (LetterStyle.layout), and nothing stacked
-unless it asks. Needs skia and the bundled fonts, no models."""
+"""Lettering a text into its area, bubble or column. Needs skia, cv2 and the bundled fonts, no
+models."""
+
+import math
 
 import pytest
 
 pytest.importorskip("skia")
+cv2 = pytest.importorskip("cv2")
 
-from PIL import Image  # noqa: E402
+import numpy as np  # noqa: E402
 
-from mangatl.settings import FONTS_DIR  # noqa: E402
-from mangatl.typeset.renderer import RenderingConfig, render_text_skia  # noqa: E402
+from mangatl.project.model import Cleaning, Page, Region, Source  # noqa: E402
+from mangatl.settings import Settings  # noqa: E402
+from mangatl.typeset.draw import measure  # noqa: E402
+from mangatl.typeset.layout import Setting, lay_out, safe_area, stack_units, without_breaks  # noqa: E402
+from mangatl.typeset.page import _outline, rotated_frames, size_cap  # noqa: E402
+from mangatl.typeset.shaping import font_pack  # noqa: E402
+from mangatl.typeset.style import LetterStyle  # noqa: E402
+from mangatl.typeset.text import break_pairs  # noqa: E402
 
-PAGE = Image.new("RGB", (400, 1300), "white")
 COLUMN = (50, 20, 350, 1280)  # a tall column on the art, as a brush word is drawn (run 3: DETOX)
 
 
-def layout(text: str, stacked: bool, box=COLUMN, **config) -> dict:
-    rc = RenderingConfig(**{"min_font_size": 8, "max_font_size": 80, **config})
-    out = render_text_skia(
-        PAGE, text, box, str(FONTS_DIR / "Bangers"), None, None, rc, vertical_stack=stacked
-    )
-    return {"font_size": out.info["font_size"], **out.info["layout"]}
+def on_art(text: str, box=COLUMN, **setting) -> dict:
+    x1, y1, x2, y2 = box
+    place = {"center": ((x1 + x2) / 2, (y1 + y2) / 2), "width": x2 - x1, "height": y2 - y1}
+    s = Setting(text, font_pack("Bangers"), box, **{"min_size": 8, "max_size": 80, **place, **setting})
+    layout = lay_out(s)
+    assert layout is not None
+    return {"font_size": layout.size, **measure(s, layout, None, None)}
 
 
 def test_a_stacked_word_is_lettered_as_big_as_its_column():
-    stack = layout("DETOX", stacked=True, vertical_max_font_size=1260)
+    stack = on_art("DETOX", stacked=True, max_size=1260)
     assert stack["font_size"] > 160 and stack["lines"] == 5
 
 
 def test_stacked_words_keep_a_gap_between_them():
     """Run 5: "Gonna cum" stacked read as GONNACUM: a space or line break leaves a gap."""
-    from mangatl.typeset.layout import _iter_vertical_units
-
-    units = _iter_vertical_units("GO ON\nUP")
+    units = stack_units("GO ON\nUP")
     assert [u[0] for u in units] == list("GOONUP")
     assert [u[2] for u in units] == [False, False, True, False, True, False]
-    one = layout("GOON", stacked=True, vertical_max_font_size=120)
-    two = layout("GO ON", stacked=True, vertical_max_font_size=120)
+    one, two = (on_art(text, stacked=True, max_size=120) for text in ("GOON", "GO ON"))
     height = lambda out: out["text_box"][3] - out["text_box"][1]  # noqa: E731
     assert two["lines"] == one["lines"] == 4 and height(two) > height(one)
 
@@ -45,36 +51,36 @@ def test_a_bubble_keeps_the_line_breaks_written_in_it():
     bubble keeps them and is set smaller; text on the art still wraps inside long lines."""
     text = "TRAINING WITH\nMY MASTER MADE\nME IMMUNE TO\nALL POISONS."
     box = (50, 100, 345, 412)  # its size: 295 x 312
-    kept = layout(text, stacked=False, box=box, max_font_size=60, keep_line_breaks=True)
+    kept = on_art(text, box, max_size=60, keep_breaks=True)
     assert kept["lines"] == 4 and "rewrapped" not in kept
-    wrapped = layout(text, stacked=False, box=box, max_font_size=60)
+    wrapped = on_art(text, box, max_size=60)
     assert wrapped["lines"] > 4 and wrapped["font_size"] > kept["font_size"]
 
 
 def test_a_line_too_wide_even_at_the_minimum_size_is_wrapped_and_said():
     text = "SHORT\nA LINE MUCH TOO WIDE FOR THIS BUBBLE"
-    box = (0, 0, 220, 600)
-    out = layout(text, stacked=False, box=box, max_font_size=60, keep_line_breaks=True, min_font_size=20)
+    out = on_art(text, (0, 0, 220, 600), max_size=60, min_size=20, keep_breaks=True)
     assert out["lines"] > 2 and out["rewrapped"] is True
 
 
 def test_nothing_is_stacked_unless_asked():
     # a short word in a tall column stays one line at the page's cap: stacking is the agent's call
-    line = layout("DETOX", stacked=False)
+    line = on_art("DETOX")
     assert line["font_size"] <= 80 and line["lines"] == 1
 
 
-def test_a_bubbles_budget_before_its_first_render_uses_the_renderers_size_cap():
-    """The translator writes to `~N` before anything is rendered: a loud bubble's cap grows with
-    its source lettering, as the renderer letters it (run 3: 2-3x too generous otherwise)."""
-    from mangatl.studio.workspace import _size_cap
-    from mangatl.typeset.style import LetterStyle
+def test_a_loud_bubbles_size_cap_grows_with_its_source_lettering():
+    """The translator writes to `~N` before anything is rendered, at the renderer's cap (run 3: 2-3x
+    too generous otherwise)."""
+    page = Page("1", Source("1", ""), Settings(), dialogue_size=20, glyph_size=30.0)
 
-    assert _size_cap(None, 20, None) == 20
-    assert _size_cap(None, 20, 1.2) == 20  # ordinary lettering
-    assert _size_cap(None, 20, 2.0) == pytest.approx(20 * 2.0**1.5)  # a shout
-    assert _size_cap(LetterStyle(scale=1.3), 20, 2.0) == pytest.approx(26)  # a style decides
-    assert _size_cap(LetterStyle(size=40), 20, None) == 40
+    def cap(ratio: float | None, **style) -> int:
+        glyph = (30.0 * ratio, 10) if ratio else None
+        return size_cap(page, Region((0, 0, 9, 9), glyph=glyph), LetterStyle(**style))
+
+    assert cap(None) == 20 and cap(1.2) == 20  # ordinary lettering
+    assert cap(2.0) == round(20 * 2.0**1.5)  # a shout
+    assert cap(2.0, scale=1.3) == 26 and cap(None, size=40) == 40  # a style decides
 
 
 @pytest.mark.parametrize("deg", [-40, -12, 7, 30, 45, 70])
@@ -82,68 +88,28 @@ def test_rotated_text_is_fitted_in_frames_inside_its_area(deg):
     """Text on the art rotated by its tilt or the letterer's angle is laid out in rectangles that
     stay inside the area once rotated (run 3: a diagonal sound effect got the upright box), the
     flatter ones longer: a diagonal effect can run along the diagonal."""
-    import math
-
-    from mangatl.typeset.page import _rotated_frames
-
-    area = (100, 50, 400, 250)
-    frames = _rotated_frames(area, deg, padding=5)
+    frames = rotated_frames((100, 50, 400, 250), deg, padding=5)
     c, s = abs(math.cos(math.radians(deg))), abs(math.sin(math.radians(deg)))
     for fw, fh in frames:
         assert fw * c + fh * s <= 290 + 1e-6 and fw * s + fh * c <= 190 + 1e-6
     assert frames[0][0] > frames[-1][0]  # the flatter frames are longer
 
 
-BUBBLES = str(FONTS_DIR / "Comic Neue")
-
-
-def bubble(w: int, h: int, text: str, page=(400, 600), **kw) -> tuple[dict, str]:
-    """Text set in an oval bubble `w` x `h` in the middle of a page: its outcome and font size, and
-    the lines it was broken into."""
-    import cv2
-    import numpy as np
-
-    import mangatl.typeset.renderer as renderer
-
-    mask = np.zeros((page[1], page[0]), np.uint8)
-    cx, cy = page[0] // 2, page[1] // 2
-    cv2.ellipse(mask, (cx, cy), (w // 2, h // 2), 0, 0, 360, 255, -1)
-    box = kw.pop("box", None)
-    place = {k: kw.pop(k) for k in ("rotation_deg", "offset") if k in kw}
-    rc = RenderingConfig(
-        **{
-            "min_font_size": 8,
-            "max_font_size": 30,
-            "keep_line_breaks": True,
-            "hyphenate_before_scaling": False,
-            "hyphenate_narrow": True,
-            "hyphenation_language": "English",
-            "supersampling_factor": 1,
-            **kw,
-        }
-    )
-    drawn = []
-    real = renderer.draw_layout
-
-    def draw_layout(surface, layout_data, *args, **kwargs):
-        drawn.append([line["text_with_markers"] for line in layout_data["lines"]])
-        return real(surface, layout_data, *args, **kwargs)
-
-    renderer.draw_layout = draw_layout
-    try:
-        out = render_text_skia(
-            Image.new("RGB", page, "white"),
-            text,
-            box or (cx - w // 2, cy - h // 2, cx + w // 2, cy + h // 2),
-            BUBBLES,
-            None if box else mask,
-            config=rc,
-            bubble_mask=mask,
-            **place,
-        )
-    finally:
-        renderer.draw_layout = real
-    return {"font_size": out.info["font_size"], **out.info["layout"]}, "/".join(drawn[0])
+def bubble(w: int, h: int, text: str, box=None, **setting) -> tuple[dict, str]:
+    """Text set in an oval bubble `w` x `h` in the middle of a page (or in `box`): its outcome and
+    font size, and the lines it was broken into."""
+    mask = np.zeros((600, 400), np.uint8)
+    cv2.ellipse(mask, (200, 300), (w // 2, h // 2), 0, 0, 360, 255, -1)
+    x1, y1, x2, y2 = area = box or (200 - w // 2, 300 - h // 2, 200 + w // 2, 300 + h // 2)
+    room = None if box else safe_area(mask, 5.0)
+    if room is None:
+        room = ((x1 + x2) / 2, (y1 + y2) / 2), x2 - x1 - 10, y2 - y1 - 10, None
+    asked = {"min_size": 8, "max_size": 30, "keep_breaks": True, "hyphenate_narrow": True, **setting}
+    s = Setting(text, font_pack("Comic Neue"), area, *room[:3], safe=room[3], **asked)
+    layout = lay_out(s)
+    assert layout is not None
+    lines = "/".join("".join(run for run, _ in line.runs) for line in layout.lines)
+    return {"font_size": layout.size, **measure(s, layout, None if box else mask, mask)}, lines
 
 
 @pytest.mark.parametrize(
@@ -186,18 +152,14 @@ def test_written_line_breaks_stay_and_say_what_they_cost():
 
 
 def test_a_word_broken_by_hand_is_whole_without_its_breaks():
-    from mangatl.typeset.layout import _without_breaks
-
-    assert _without_breaks("AN APOTHE-\nCARY\nHERE") == "AN APOTHECARY HERE"
-    assert _without_breaks("*APOTHE-*\n*CARY*") == "*APOTHECARY*"
-    assert _without_breaks("WAIT--\nWHAT") == "WAIT-- WHAT"
+    assert without_breaks("AN APOTHE-\nCARY\nHERE") == "AN APOTHECARY HERE"
+    assert without_breaks("*APOTHE-*\n*CARY*") == "*APOTHECARY*"
+    assert without_breaks("WAIT--\nWHAT") == "WAIT-- WHAT"
 
 
 def test_words_break_where_a_reader_would_break_them():
-    from mangatl.typeset.text import _break_pairs
-
     def first(word):
-        return "-".join(next(iter(_break_pairs(word, "english")), ("none",)))
+        return "-".join(next(iter(break_pairs(word)), ("none",)))
 
     assert [first(w) for w in ("REALLY", "HOPELESS", "GAOSHUN", "SATOSHI")] == [
         "REAL-LY",
@@ -213,7 +175,7 @@ def test_text_past_the_bubbles_outline_is_reported():
     """Letterers widened a box past its bubble to get bigger text, and were told it fits."""
     inside, _ = bubble(120, 300, "SENSEI!!", box=(150, 200, 250, 400))
     assert "crosses" not in inside and inside["margin"] > 0
-    wide, _ = bubble(120, 300, "SENSEI!!", box=(100, 200, 300, 400), max_font_size=50)
+    wide, _ = bubble(120, 300, "SENSEI!!", box=(100, 200, 300, 400), max_size=50)
     assert wide["crosses"] is True and wide["margin"] == 0
     # a box past the outline is fine as long as the lettering stays in
     roomy, _ = bubble(120, 300, "NO.", box=(100, 200, 300, 400))
@@ -222,22 +184,21 @@ def test_text_past_the_bubbles_outline_is_reported():
 
 def test_moved_or_rotated_text_is_checked_where_it_is_drawn():
     # drawn down a tall bubble it fits, across it doesn't
-    long = {"box": (60, 270, 340, 330), "max_font_size": 30}
-    assert bubble(100, 400, "SO LONG A LINE", **long)[0]["crosses"] is True
-    assert "crosses" not in bubble(100, 400, "SO LONG A LINE", rotation_deg=90, **long)[0]
+    across = (60, 270, 340, 330)
+    assert bubble(100, 400, "SO LONG A LINE", across)[0]["crosses"] is True
+    assert "crosses" not in bubble(100, 400, "SO LONG A LINE", across, rotation=90)[0]
     assert "crosses" not in bubble(200, 200, "HEY")[0]
     assert bubble(200, 200, "HEY", offset=(90, 0))[0]["crosses"] is True
 
 
 def test_a_mask_that_doesnt_show_the_bubble_isnt_used():
-    import numpy as np
-
-    from mangatl.typeset.page import _outline_mask
-
-    box, page = (100, 100, 200, 300), (400, 600)
     full, scrap = np.zeros((600, 400), np.uint8), np.zeros((600, 400), np.uint8)
     full[100:300, 100:200], scrap[100:140, 100:140] = 255, 255
-    assert _outline_mask(None, None, box, page) is None
-    assert _outline_mask(scrap, None, box, page) is None
-    outline = _outline_mask(scrap, full, box, page)
-    assert outline is not None and np.array_equal(outline, full)
+
+    def outline(detected):
+        cleaning = Cleaning(scrap, (255, 255, 255))
+        return _outline(Region((100, 100, 200, 300), mask=detected, cleaning=cleaning), scrap)
+
+    assert outline(None) is None and outline(scrap) is None
+    shown = outline(full)
+    assert shown is not None and np.array_equal(shown, full)

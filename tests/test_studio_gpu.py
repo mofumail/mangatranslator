@@ -2,12 +2,14 @@
 translations through set_translations, and get exactly the harness run's page (with the studio's
 lettering defaults off); then letter regions with styles and previews.
 
-Needs the models, a GPU and a local harness run of om10 (see test_stages_gpu); skipped otherwise.
+Needs the models, a GPU and a local harness run of om10 (see test_pipeline_gpu); skipped otherwise.
 """
 
 import asyncio
 import json
 import re
+import shutil
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -16,43 +18,43 @@ pytest.importorskip("cv2")
 torch = pytest.importorskip("torch")
 pytest.importorskip("mcp")
 
-from tests.roundtrip import checking_captures  # noqa: E402
-from tests.test_stages_gpu import _source_project  # noqa: E402
+import numpy as np  # noqa: E402
+from mcp import Client  # noqa: E402
+from PIL import Image  # noqa: E402
 
-ROOT = Path(__file__).resolve().parent.parent
-PAGE = "002.jpg"
+from eval.harness import PLAIN  # noqa: E402
+from mangatl.engine import Engine  # noqa: E402
+from mangatl.pipeline.work import load  # noqa: E402
+from mangatl.project.store import Project  # noqa: E402
+from mangatl.studio import tools  # noqa: E402
+from mangatl.studio.book import StudioError  # noqa: E402
+from mangatl.studio.workspace import Studio  # noqa: E402
+from mangatl.typeset.page import render  # noqa: E402
+from tests.test_pipeline_gpu import PAGE, ROOT, source_project  # noqa: E402
 
 
-def test_an_agent_translates_a_page_over_mcp(tmp_path, monkeypatch):
-    import numpy as np
-    from mcp import Client
-    from PIL import Image
-
-    from mangatl.engine import Engine
-    from mangatl.project.store import Project
-    from mangatl.studio import tools
-    from mangatl.studio.workspace import Studio
-
+@pytest.fixture
+def engine():
     if not torch.cuda.is_available():
         pytest.skip("no GPU")
-    src = _source_project()
-    if src is None:
-        pytest.skip("no stored om10 project (run eval/harness.py run --sets om10)")
-        raise AssertionError
-    stored = Project(src, create=False).load_page(PAGE)
-    expected = np.asarray(Image.open(stored.output or ""))
-    translations = {r.id: r.translation or "" for r in stored.regions if r.order is not None}
-    engine = Engine()
-    # the pipeline's lettering, so the page can match the harness run
-    plain = [
-        "typesetting.presets={}",
-        "typesetting.em_dash=false",
-        "typesetting.synthetic_styles=false",
-        "typesetting.grow_short_text=false",
-        "typesetting.hyphenate_before_scaling=true",
-        "typesetting.hyphenate_narrow=false",
-    ]
-    studio = Studio(engine, tmp_path / "ws", plain)
+    engine = Engine(ROOT / "models")
+    yield engine
+    engine.close()
+
+
+def written(project, page: str) -> np.ndarray:
+    """The page's render, which the project file alone gives again."""
+    out = np.asarray(Image.open(project.output_path(page)).convert("RGBA"))
+    rebuilt, _ = render(load(project.store, page, project.engine.models()))
+    assert np.array_equal(np.asarray(rebuilt), out)
+    return out
+
+
+def test_an_agent_translates_a_page_over_mcp(engine, tmp_path):
+    stored = Project(source_project(), create=False).load_page(PAGE)
+    expected = np.asarray(Image.open(stored.output or "").convert("RGBA"))
+    translations = {r.id: r.translation for r in stored.regions}
+    studio = Studio(engine, tmp_path / "ws", PLAIN)  # the harness's lettering, so the page can match
     server = tools.build(studio)
 
     async def run() -> dict:
@@ -135,7 +137,8 @@ def test_an_agent_translates_a_page_over_mcp(tmp_path, monkeypatch):
             result, _ = await call("view_pages", project=pid)
             assert [x.type for x in result.content] == ["image"]
             out = Path(json.loads((await call("project_status", project=pid))[1])["output"])
-            same = np.array_equal(np.asarray(Image.open(out / "002_translated.png")), expected)
+            page = Image.open(out / "002_translated.png").convert("RGBA")
+            same = np.array_equal(np.asarray(page), expected)
 
             # lettering: a sheet, a style, a preview
             _, text = await call(
@@ -269,35 +272,19 @@ def test_an_agent_translates_a_page_over_mcp(tmp_path, monkeypatch):
         assert Path(out["script"]).exists() and Path(out["cbz"]).exists()
         assert any("not approved" in u for u in out["unresolved"])
 
-    try:
-        with checking_captures(monkeypatch) as checked:  # the draft's capture and every edit's
-            info = asyncio.run(run())
-    finally:
-        engine.close()
-    assert checked.count(PAGE) >= 3, checked
+    info = asyncio.run(run())
     assert info["translated"] == f"{len(translations)}/{len(translations)}"
     assert all(r["outcome"] in ("fit", "kept_original") for r in info["regions"]), info["regions"]
     project = next(iter(studio.projects.values()))
+    written(project, PAGE)
     assert [r["text"] for r in project.meta["pages"][PAGE]["reports"]] == ["done", "rougher now"]
     assert [a["tool"] for a in project.activity][:2] == ["open_project", "get_page"]
     assert info["same_as_harness"]
 
 
-def test_a_long_strip_is_worked_section_by_section(tmp_path):
+def test_a_long_strip_is_worked_section_by_section(engine, tmp_path):
     """A webtoon-like strip (six om10 pages stacked) is drafted as sections; each is a page to
     the agent, its edits re-stitch the strip's page, and the export has the strip once."""
-    import zipfile
-
-    import numpy as np
-    from mcp import Client
-    from PIL import Image
-
-    from mangatl.engine import Engine
-    from mangatl.studio import tools
-    from mangatl.studio.workspace import Studio
-
-    if not torch.cuda.is_available():
-        pytest.skip("no GPU")
     pages = [ROOT / f"eval/in/balloon_dream/00{n}.jpg" for n in (3, 4, 5)]
     pages += [ROOT / f"eval/in/tojime_no_siora/00{n}.jpg" for n in (2, 3, 4)]
     images = [Image.open(p).convert("RGB") for p in pages]
@@ -310,7 +297,6 @@ def test_a_long_strip_is_worked_section_by_section(tmp_path):
     folder.mkdir()
     strip.save(folder / "strip.png")
 
-    engine = Engine()
     studio = Studio(engine, tmp_path / "ws")
     server = tools.build(studio)
 
@@ -333,7 +319,7 @@ def test_a_long_strip_is_worked_section_by_section(tmp_path):
             assert all(p["draft"] == "drafted" for p in status["pages"])
             out = Path(status["output"])
             stitched = out / "strip_translated.png"
-            before = np.asarray(Image.open(stitched))
+            before = np.asarray(Image.open(stitched).convert("RGBA"))
             assert before.shape[:2] == (strip.height, strip.width)
 
             # a section reads, renders and is viewed like a page
@@ -342,10 +328,10 @@ def test_a_long_strip_is_worked_section_by_section(tmp_path):
             await call(
                 "set_translations", project=pid, page="strip.png#2", translations={region: "Hey!"}, worker="w"
             )
-            after = np.asarray(Image.open(stitched))
+            after = np.asarray(Image.open(stitched).convert("RGBA"))
             assert not np.array_equal(before, after)  # the strip's page follows its sections
-            parts = [np.asarray(Image.open(out / "sections" / f"strip_{n}.png")) for n in (1, 2)]
-            assert np.array_equal(np.concatenate(parts, axis=0), after)
+            project = studio.projects[pid]
+            assert np.array_equal(np.concatenate([written(project, s) for s in sections]), after)
             result, _ = await call(
                 "view_regions", project=pid, page="strip.png#2", regions=[region], layers=["original"]
             )
@@ -361,123 +347,93 @@ def test_a_long_strip_is_worked_section_by_section(tmp_path):
             with zipfile.ZipFile(json.loads(text)["cbz"]) as z:
                 assert z.namelist() == ["0001_strip.png"]
 
-    try:
-        asyncio.run(run())
-    finally:
-        engine.close()
+    asyncio.run(run())
 
 
-def test_regions_on_the_art_are_added_split_merged_and_cleaned(tmp_path):
+def test_regions_on_the_art_are_added_split_merged_and_cleaned(engine, tmp_path):
     """ch6 015 (run 3/4): the detector caught only ュウ of the sound effect シュゥゥ. A box over
     the whole effect replaces the fragment with a region read and erased like a detection;
     splitting and merging regions on the art, and a cleaning touch-up, keep the page rebuildable
     from the project file. The translator's reading order is left as it was."""
-    import shutil
-
-    import numpy as np
-    from PIL import Image
-
-    from mangatl.engine import Engine
-    from mangatl.project.rebuild import rebuild_page
-    from mangatl.studio.workspace import Studio, StudioError
-
-    if not torch.cuda.is_available():
-        pytest.skip("no GPU")
     src = ROOT / "eval/ch6/jp/015.jpg"
     if not src.exists():
         pytest.skip("no local ch6 chapter")
     folder = tmp_path / "ch6"
     folder.mkdir()
     shutil.copy(src, folder / "015.jpg")
-    engine = Engine()
-    try:
-        studio = Studio(engine, tmp_path / "ws")
-        p = studio.open(folder)
-        p.start_draft(None, False)
-        p.wait_draft(600)
-        page = "015.jpg"
-        info = p.page_info(page)
-        regions = {r["id"]: r for r in info["regions"]}
-        fragment = next(
-            r
-            for r in info["regions"]
-            if r["kind"] == "outside" and 700 < r["bbox"][0] < 780 and r["bbox"][1] > 600
-        )
-        order = [r["id"] for r in info["regions"]][::-1]  # a translator's order (not the automatic one)
-        p.edit(page, "translator", order=order, translations={order[0]: "Fixed."})
+    studio = Studio(engine, tmp_path / "ws")
+    p = studio.open(folder)
+    p.start_draft(None, False)
+    p.wait_draft(600)
+    page = "015.jpg"
+    info = p.page_info(page)
+    regions = {r["id"]: r for r in info["regions"]}
+    fragment = next(
+        r
+        for r in info["regions"]
+        if r["kind"] == "outside" and 700 < r["bbox"][0] < 780 and r["bbox"][1] > 600
+    )
+    order = [r["id"] for r in info["regions"]][::-1]  # a translator's order (not the automatic one)
+    p.edit(page, "translator", order=order, translations={order[0]: "Fixed."})
 
-        def written() -> np.ndarray:
-            return np.asarray(Image.open(p.output_path(page)))
+    # add: the whole effect, over the fragment
+    before = written(p, page)
+    out = p.fix_regions(page, "letterer", add=[[640, 580, 835, 805]])
+    (new,) = out["regions"]
+    assert new["kind"] == "outside" and "シュ" in new["ocr"], new
+    assert list(out["replaced"]) == [fragment["id"]]
+    ids = [r["id"] for r in p.page_info(page)["regions"]]
+    assert fragment["id"] not in ids and ids.index(new["id"]) == order.index(fragment["id"])
+    assert [r for r in ids if r != new["id"]] == [r for r in order if r != fragment["id"]]
+    x1, y1, x2, y2 = new["bbox"]
+    after = written(p, page)
+    assert not np.array_equal(before[y1:y2, x1:x2], after[y1:y2, x1:x2])  # the effect erased
 
-        def rebuilt() -> np.ndarray:
-            image = rebuild_page(p.store, page)
-            return np.asarray(image.convert(Image.open(p.output_path(page)).mode))
+    # split it in two, merge them back
+    mid = (y1 + y2) // 2
+    out = p.fix_regions(page, "letterer", split={new["id"]: [[x1, y1, x2, mid], [x1, mid, x2, y2]]})
+    top, bottom = (r["id"] for r in out["regions"])
+    written(p, page)
+    out = p.fix_regions(page, "letterer", merge=[[top, bottom]])
+    assert len(out["regions"]) == 1 and set(out["replaced"]) == {top, bottom}
+    written(p, page)
 
-        # add: the whole effect, over the fragment
-        before = written()
-        out = p.fix_regions(page, "letterer", add=[[640, 580, 835, 805]])
-        (new,) = out["regions"]
-        assert new["kind"] == "outside" and "シュ" in new["ocr"], new
-        assert list(out["replaced"]) == [fragment["id"]]
-        ids = [r["id"] for r in p.page_info(page)["regions"]]
-        assert fragment["id"] not in ids and ids.index(new["id"]) == order.index(fragment["id"])
-        assert [r for r in ids if r != new["id"]] == [r for r in order if r != fragment["id"]]
-        x1, y1, x2, y2 = new["bbox"]
-        after = written()
-        assert not np.array_equal(before[y1:y2, x1:x2], after[y1:y2, x1:x2])  # the effect erased
-        assert np.array_equal(rebuilt(), after)
+    # clean: a touch-up changes the page inside its box only
+    bubble = next(r for r in regions.values() if r["kind"] == "bubble")
+    bx1, by1, bx2, by2 = bubble["bbox"]
+    box = [bx1 + 4, by1 + 4, bx1 + 40, by1 + 40]
+    before = written(p, page)
+    (cleaned_box,) = p.fix_regions(page, "letterer", clean=[box])["cleaned"]
+    assert cleaned_box["box"] == box
+    after = written(p, page)
+    # what has nothing left to erase says so, on the box it is true of
+    (again,) = p.fix_regions(page, "letterer", clean=[box])["cleaned"]
+    assert again == {"box": box, "changed": 0, "problem": "nothing changed"}
+    assert np.array_equal(after, written(p, page))
+    outside_box = np.ones(after.shape[:2], bool)
+    outside_box[box[1] : box[3], box[0] : box[2]] = False
+    assert np.array_equal(before[outside_box], after[outside_box])
 
-        # split it in two, merge them back
-        mid = (y1 + y2) // 2
-        out = p.fix_regions(page, "letterer", split={new["id"]: [[x1, y1, x2, mid], [x1, mid, x2, y2]]})
-        top, bottom = (r["id"] for r in out["regions"])
-        assert np.array_equal(rebuilt(), written())
-        out = p.fix_regions(page, "letterer", merge=[[top, bottom]])
-        assert len(out["regions"]) == 1 and set(out["replaced"]) == {top, bottom}
-        assert np.array_equal(rebuilt(), written())
+    # a box moves the English off the art's column: it lands inside the box, and the original
+    # lettering stays erased (run 3: the text stayed in the original column)
+    column = next(r for r in p.page_info(page)["regions"] if r["kind"] == "outside" and r["id"] != new["id"])
+    cx1, cy1, cx2, cy2 = column["bbox"]
+    target = [max(0, cx1 - 330), cy1, max(60, cx1 - 30), cy1 + 160]
+    original = np.asarray(Image.open(src).convert("RGB"))
+    p.edit(
+        page,
+        "letterer",
+        translations={column["id"]: "SO GOOD"},
+        styles={column["id"]: {"box": target, "rotation": 0}},
+    )
+    text_box = p.page(page)["outcomes"][column["id"]]["text_box"]
+    assert target[0] - 2 <= text_box[0] and text_box[2] <= target[2] + 2, (text_box, target)
+    assert target[1] - 2 <= text_box[1] and text_box[3] <= target[3] + 2, (text_box, target)
+    after = written(p, page)
+    cleaned = np.asarray(p.image(page, "cleaned"))
+    column_area = (slice(cy1, cy2), slice(cx1, cx2))
+    assert not np.array_equal(cleaned[column_area], original[column_area])  # the lettering erased...
+    assert np.array_equal(after[column_area][..., :3], cleaned[column_area])  # ...and nothing drawn there
 
-        # clean: a touch-up changes the page inside its box only
-        bubble = next(r for r in regions.values() if r["kind"] == "bubble")
-        bx1, by1, bx2, by2 = bubble["bbox"]
-        box = [bx1 + 4, by1 + 4, bx1 + 40, by1 + 40]
-        before = written()
-        (cleaned_box,) = p.fix_regions(page, "letterer", clean=[box])["cleaned"]
-        assert cleaned_box["box"] == box
-        after = written()
-        # what has nothing left to erase says so, on the box it is true of
-        (again,) = p.fix_regions(page, "letterer", clean=[box])["cleaned"]
-        assert again == {"box": box, "changed": 0, "problem": "nothing changed"}
-        assert np.array_equal(after, written())
-        outside_box = np.ones(after.shape[:2], bool)
-        outside_box[box[1] : box[3], box[0] : box[2]] = False
-        assert np.array_equal(before[outside_box], after[outside_box])
-        assert np.array_equal(rebuilt(), after)
-
-        # a box moves the English off the art's column: it lands inside the box, and the original
-        # lettering stays erased (run 3: the text stayed in the original column)
-        column = next(
-            r for r in p.page_info(page)["regions"] if r["kind"] == "outside" and r["id"] != new["id"]
-        )
-        cx1, cy1, cx2, cy2 = column["bbox"]
-        target = [max(0, cx1 - 330), cy1, max(60, cx1 - 30), cy1 + 160]
-        original = np.asarray(Image.open(src).convert("RGB"))
-        p.edit(
-            page,
-            "letterer",
-            translations={column["id"]: "SO GOOD"},
-            styles={column["id"]: {"box": target, "rotation": 0}},
-        )
-        text_box = p.page(page)["outcomes"][column["id"]]["text_box"]
-        assert target[0] - 2 <= text_box[0] and text_box[2] <= target[2] + 2, (text_box, target)
-        assert target[1] - 2 <= text_box[1] and text_box[3] <= target[3] + 2, (text_box, target)
-        after = written()
-        cleaned = np.asarray(p.image(page, "cleaned"))
-        column_area = (slice(cy1, cy2), slice(cx1, cx2))
-        assert not np.array_equal(cleaned[column_area], original[column_area])  # the lettering erased...
-        assert np.array_equal(after[column_area][..., :3], cleaned[column_area])  # ...and nothing drawn there
-        assert np.array_equal(rebuilt(), after)
-
-        with pytest.raises(StudioError, match="only text on the art"):
-            p.fix_regions(page, "letterer", split={bubble["id"]: [box, box]})
-    finally:
-        engine.close()
+    with pytest.raises(StudioError, match="only text on the art"):
+        p.fix_regions(page, "letterer", split={bubble["id"]: [box, box]})

@@ -21,31 +21,28 @@ SCORE_THRESHOLD = 0.6
 UNCLIP_RATIO = 1.5
 
 
-@dataclass
+@dataclass(frozen=True)
 class TextLine:
     x1: int
     y1: int
     x2: int
     y2: int
-    vertical: bool
-    score: float
 
     @property
-    def cx(self) -> float:
-        return (self.x1 + self.x2) / 2
+    def vertical(self) -> bool:
+        return self.y2 - self.y1 > self.x2 - self.x1
 
     @property
-    def cy(self) -> float:
-        return (self.y1 + self.y2) / 2
+    def center(self) -> tuple[float, float]:
+        return (self.x1 + self.x2) / 2, (self.y1 + self.y2) / 2
 
     @property
     def thickness(self) -> int:
-        return (self.x2 - self.x1) if self.vertical else (self.y2 - self.y1)
+        return min(self.x2 - self.x1, self.y2 - self.y1)
 
 
 class LineDetector:
     def __init__(self, path: Path):
-        """path: the ONNX export (mangatl.engine.models fetches and checks it)."""
         import onnxruntime as ort
 
         opts = ort.SessionOptions()
@@ -53,6 +50,7 @@ class LineDetector:
         self.session = ort.InferenceSession(str(path), opts, providers=["CPUExecutionProvider"])
 
     def detect(self, image: Image.Image) -> list[TextLine]:
+        """A whole page's lines (what the detector was trained on, at 1024 px)."""
         rgb = np.asarray(image.convert("RGB"))
         h, w = rgb.shape[:2]
         scale = INPUT / max(h, w)
@@ -60,8 +58,7 @@ class LineDetector:
         canvas = np.full((INPUT, INPUT, 3), 114, np.uint8)  # YOLO letterbox grey, padded right/bottom
         canvas[:nh, :nw] = cv2.resize(rgb, (nw, nh), interpolation=cv2.INTER_LINEAR)
         blob = canvas.transpose(2, 0, 1)[None].astype(np.float32) / 255.0
-        _, _, det = self.session.run(None, {"images": blob})
-        prob = det[0, 0, :nh, :nw]
+        prob = np.asarray(self.session.run(None, {"images": blob})[2])[0, 0, :nh, :nw]
 
         bitmap = (prob > BINARY_THRESHOLD).astype(np.uint8)
         contours, _ = cv2.findContours(bitmap, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
@@ -75,36 +72,12 @@ class LineDetector:
             x, y, bw, bh = cv2.boundingRect(c)
             local = np.zeros((bh, bw), np.uint8)
             cv2.fillPoly(local, [c - [x, y]], 1)
-            score = float(prob[y : y + bh, x : x + bw][local > 0].mean()) if local.any() else 0.0
-            if score < SCORE_THRESHOLD:
+            if not local.any() or prob[y : y + bh, x : x + bw][local > 0].mean() < SCORE_THRESHOLD:
                 continue
             d = rw * rh * UNCLIP_RATIO / (2 * (rw + rh))
             box = cv2.boxPoints(((cx, cy), (rw + 2 * d, rh + 2 * d), angle)) / scale
             x1, y1 = np.clip(box.min(0), 0, [w, h]).astype(int)
             x2, y2 = np.clip(box.max(0), 0, [w, h]).astype(int)
-            if x2 - x1 < 2 or y2 - y1 < 2:
-                continue
-            lines.append(TextLine(int(x1), int(y1), int(x2), int(y2), (y2 - y1) > (x2 - x1), score))
+            if x2 - x1 >= 2 and y2 - y1 >= 2:
+                lines.append(TextLine(int(x1), int(y1), int(x2), int(y2)))
         return lines
-
-
-def reading_order(lines: list[TextLine], rtl: bool = True) -> list[TextLine]:
-    """Order lines in one block: columns right-to-left (vertical) or rows top-to-bottom.
-
-    Lines are clustered into columns/rows first, so a column split in two by a gap is still
-    read top-to-bottom before moving to the next column.
-    """
-    if not lines:
-        return []
-    vertical = sum(l.vertical for l in lines) * 2 >= len(lines)
-    tol = 0.5 * float(np.median([l.thickness for l in lines]))
-    across = (lambda l: l.cx) if vertical else (lambda l: l.cy)
-    along = (lambda l: l.cy) if vertical else (lambda l: l.cx)
-    ordered = sorted(lines, key=across, reverse=vertical and rtl)
-    groups: list[list[TextLine]] = []
-    for line in ordered:
-        if groups and abs(across(line) - np.mean([across(g) for g in groups[-1]])) <= tol:
-            groups[-1].append(line)
-        else:
-            groups.append([line])
-    return [l for g in groups for l in sorted(g, key=along)]

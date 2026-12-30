@@ -1,1182 +1,330 @@
+"""Fitting a text into its area: the biggest size it fits at, and its lines, the way a letterer
+would set it.
+
+- A bubble keeps the agent's line breaks as written and is set at the size they fit (run 6: four
+  lines wrapped again into eight choppy ones at a bigger size). Only when they don't fit even at the
+  smallest size is each line wrapped, and the layout says so (`rewrapped`), for the agent to rebreak;
+  when the text without its breaks would be clearly bigger, it carries that size (`auto_size`).
+- Two tricks let text grow: hyphenating long words ("NEUROTOX-/IN") and moving trailing marks to a
+  line of their own ("MOTHER/!!"). They are only used when they allow clearly bigger text, as in a
+  short "Fu..." in a narrow bubble.
+"""
+
+from __future__ import annotations
+
 import math
 import re
-import unicodedata
+from dataclasses import dataclass, field, replace
 
+import cv2
 import numpy as np
 import skia
-import uharfbuzz as hb
 
-from mangatl.common.exceptions import RenderingError
-from mangatl.common.log import log_message
+from mangatl.common.boxes import Box, clip
+from mangatl.typeset.shaping import UNIT, FontPack
 from mangatl.typeset.style import SMALL_TEXT
-from mangatl.typeset.text import (
-    NO_SPACE_BEFORE_MARKER,
-    STYLE_PATTERN,
-    WORD_CORE_PATTERN,
-    find_optimal_breaks_dp,
-    is_detached_trailing_punctuation,
-    is_rtl_script,
-    parse_styled_segments,
-    split_hangul_word_for_wrapping,
-    split_thai_word_for_wrapping,
-    strip_no_space_before_marker,
-    tokenize_styled_text,
-    try_hyphenate_word,
-)
-
-# Epsilon to guard rounding when converting from HarfBuzz 26.6 fixed-point.
-VISUAL_WIDTH_EPSILON = 0.0
-HB_26_6_SCALE_FACTOR = 64.0
-VERTICAL_ADVANCE_TRACKING = 0.90
-VERTICAL_WORD_GAP = 0.5  # stacked words are set apart by this share of the font size
-VERTICAL_GROUPED_PUNCTUATION = set(".,;:!?…。．！？｡")
-
-
-def shape_line(
-    text_line: str, hb_font: hb.Font, features: dict[str, bool]
-) -> tuple[list[hb.GlyphInfo], list[hb.GlyphPosition], str]:
-    """Shapes a line of text with HarfBuzz.
-
-    Returns:
-        Tuple of (glyph_infos, glyph_positions, direction) where direction
-        is "ltr" or "rtl" as detected by HarfBuzz.
-
-    Raises:
-        RenderingError: If HarfBuzz shaping fails
-    """
-    hb_buffer = hb.Buffer()
-    hb_buffer.add_str(text_line)
-    hb_buffer.guess_segment_properties()
-    direction = str(hb_buffer.direction)
-    try:
-        hb.shape(hb_font, hb_buffer, features)
-        return hb_buffer.glyph_infos, hb_buffer.glyph_positions, direction
-    except Exception as e:
-        log_message(f"HarfBuzz shaping failed: {e}", always_print=True)
-        raise RenderingError("HarfBuzz text shaping failed") from e
-
-
-def calculate_styled_line_width(
-    line_with_markers: str,
-    font_size: int,
-    loaded_hb_faces: dict[str, hb.Face | None],
-    features: dict[str, bool],
-) -> float:
-    """Calculate the width of a line that may contain style markers.
-
-    Uses the appropriate HarfBuzz faces per style segment, falling back to
-    the 'regular' face if a style-specific face is missing.
-    """
-    if not line_with_markers:
-        return 0.0
-
-    segments = parse_styled_segments(line_with_markers)
-    if not segments:
-        return 0.0
-
-    regular_face = loaded_hb_faces.get("regular")
-    if regular_face is None:
-        return 0.0
-
-    total_advance_fixed_all = 0
-    first_offset_fixed_global: int | None = None
-    last_offset_fixed_global: int | None = None
-
-    for segment_text, style_name in segments:
-        hb_face_to_use = (
-            loaded_hb_faces.get(style_name)
-            if style_name in ("regular", "italic", "bold", "bold_italic", "symbol")
-            else None
-        ) or regular_face
-
-        hb_font_segment = hb.Font(hb_face_to_use)
-        hb_font_segment.ptem = float(font_size)
-        # Standard HarfBuzz scaling: font_size * 64 (for 26.6 fixed point coordinates)
-        hb_scale = int(font_size * 64)
-        hb_font_segment.scale = (hb_scale, hb_scale)
-
-        _, positions, _ = shape_line(segment_text, hb_font_segment, features)
-        if not positions:
-            continue
-
-        total_advance_fixed_all += sum(pos.x_advance for pos in positions)
-        if first_offset_fixed_global is None:
-            first_offset_fixed_global = positions[0].x_offset
-        last_offset_fixed_global = positions[-1].x_offset
-
-    if total_advance_fixed_all == 0 and first_offset_fixed_global is None:
-        return 0.0
-
-    HB_26_6_SCALE_FACTOR = 64.0
-    offset_delta_fixed = 0
-    if first_offset_fixed_global is not None and last_offset_fixed_global is not None:
-        offset_delta_fixed = last_offset_fixed_global - first_offset_fixed_global
-
-    visual_width_fixed_all = total_advance_fixed_all + offset_delta_fixed
-    visual_width_all = float(visual_width_fixed_all / HB_26_6_SCALE_FACTOR)
-    return visual_width_all + VISUAL_WIDTH_EPSILON
-
-
-class _SkiaPathPen:
-    """Pen for HarfBuzz glyph outlines that appends them to a skia.Path in pixels (y down)."""
-
-    def __init__(self, path: skia.Path, origin_x: float, origin_y: float):
-        self.path = path
-        self.origin_x = origin_x
-        self.origin_y = origin_y
-
-    def _point(self, point: tuple[float, float]) -> tuple[float, float]:
-        return (
-            self.origin_x + point[0] / HB_26_6_SCALE_FACTOR,
-            self.origin_y - point[1] / HB_26_6_SCALE_FACTOR,
-        )
-
-    def moveTo(self, point):
-        self.path.moveTo(*self._point(point))
-
-    def lineTo(self, point):
-        self.path.lineTo(*self._point(point))
-
-    def qCurveTo(self, control, point):
-        self.path.quadTo(*self._point(control), *self._point(point))
-
-    def curveTo(self, control_1, control_2, point):
-        self.path.cubicTo(*self._point(control_1), *self._point(control_2), *self._point(point))
-
-    def closePath(self):
-        self.path.close()
-
-
-def _styled_line_ink_path(
-    line_with_markers: str,
-    line_width: float,
-    font_size: int,
-    loaded_hb_faces: dict[str, hb.Face | None],
-    features: dict[str, bool],
-) -> skia.Path | None:
-    """Glyph outlines of a styled line, positioned as draw_layout positions its glyphs.
-
-    The path is in pixels relative to the line's start x and baseline (y down). Returns
-    None when no regular face is loaded, so the caller can fall back to the layout box.
-    """
-    regular_face = loaded_hb_faces.get("regular")
-    if regular_face is None:
-        return None
-
-    path = skia.Path()
-    is_rtl = is_rtl_script(line_with_markers)
-    cursor_x = line_width if is_rtl else 0.0
-
-    for segment_text, style_name in parse_styled_segments(line_with_markers):
-        hb_face_to_use = (
-            loaded_hb_faces.get(style_name)
-            if style_name in ("regular", "italic", "bold", "bold_italic", "symbol")
-            else None
-        ) or regular_face
-        hb_font = hb.Font(hb_face_to_use)
-        hb_font.ptem = float(font_size)
-        hb_scale = int(font_size * 64)
-        hb_font.scale = (hb_scale, hb_scale)
-
-        infos, positions, _ = shape_line(segment_text, hb_font, features)
-        if not infos:
-            continue
-        segment_width = sum(pos.x_advance for pos in positions) / HB_26_6_SCALE_FACTOR
-        if is_rtl:
-            cursor_x -= segment_width
-        glyph_cursor_x = cursor_x
-
-        for info, pos in zip(infos, positions, strict=False):
-            pen = _SkiaPathPen(
-                path,
-                glyph_cursor_x + pos.x_offset / HB_26_6_SCALE_FACTOR,
-                -pos.y_offset / HB_26_6_SCALE_FACTOR,
-            )
-            hb_font.draw_glyph_with_pen(info.codepoint, pen)
-            glyph_cursor_x += pos.x_advance / HB_26_6_SCALE_FACTOR
-
-        if not is_rtl:
-            cursor_x += segment_width
-
-    return path
-
-
-def _ink_leaves_safe_area(
-    ink_path: skia.Path,
-    origin_x: float,
-    origin_y: float,
-    safe_area_mask: np.ndarray,
-) -> bool:
-    """Rasterize a line's glyphs at (origin_x, origin_y) and test them against the mask."""
-    bounds = ink_path.computeTightBounds()
-    x1 = math.floor(origin_x + bounds.left())
-    y1 = math.floor(origin_y + bounds.top())
-    x2 = math.ceil(origin_x + bounds.right())
-    y2 = math.ceil(origin_y + bounds.bottom())
-    mask_h, mask_w = safe_area_mask.shape
-    if x1 < 0 or y1 < 0 or x2 > mask_w or y2 > mask_h:
-        return True
-
-    surface = skia.Surface(max(1, x2 - x1), max(1, y2 - y1))
-    with surface as canvas:
-        canvas.translate(origin_x - x1, origin_y - y1)
-        canvas.drawPath(ink_path, skia.Paint(AntiAlias=True))
-    # Pixels the ink covers by less than half are antialiasing fringe, not text
-    ink = surface.toarray()[: y2 - y1, : x2 - x1, 3] >= 128
-    return bool(np.any(ink & (safe_area_mask[y1:y2, x1:x2] == 0)))
-
-
-def _is_separator_or_space(ch: str) -> bool:
-    try:
-        category = unicodedata.category(ch)
-    except Exception:
-        return ch.isspace()
-    return ch.isspace() or (len(category) > 0 and category[0] == "Z")
-
-
-def _iter_vertical_units(text: str) -> list[tuple[str, str, bool]]:
-    """The letters of a stacked layout, one per line: (letter, style, whether a word break
-    comes before it). Spaces and line breaks aren't drawn; they leave a gap between words."""
-    units: list[tuple[str, str, bool]] = []
-    gap = False
-    for segment_text, style_name in parse_styled_segments(text):
-        current = ""
-        current_is_punctuation = False
-        for ch in segment_text:
-            if _is_separator_or_space(ch):
-                if current:
-                    units.append((current, style_name, gap))
-                    current = ""
-                    current_is_punctuation = False
-                gap = bool(units)
-                continue
-            if unicodedata.combining(ch) and current:
-                current += ch
-                continue
-            ch_is_punctuation = ch in VERTICAL_GROUPED_PUNCTUATION
-            if current and current_is_punctuation and ch_is_punctuation:
-                current += ch
-                continue
-            if current:
-                units.append((current, style_name, gap))
-                gap = False
-            current = ch
-            current_is_punctuation = ch_is_punctuation
-        if current:
-            units.append((current, style_name, gap))
-            gap = False
-    return units
-
-
-def _measure_vertical_unit(
-    text: str,
-    style_name: str,
-    font_size: int,
-    loaded_hb_faces: dict[str, hb.Face | None],
-    features: dict[str, bool],
-) -> dict | None:
-    hb_face = loaded_hb_faces.get(style_name) or loaded_hb_faces.get("regular")
-    if hb_face is None:
-        return None
-
-    hb_font = hb.Font(hb_face)
-    hb_font.ptem = float(font_size)
-    hb_scale = int(font_size * 64)
-    hb_font.scale = (hb_scale, hb_scale)
-
-    infos, positions, _ = shape_line(text, hb_font, features)
-    if not infos or not positions:
-        return None
-
-    cursor_x = 0
-    left = float("inf")
-    right = float("-inf")
-    top = float("inf")
-    bottom = float("-inf")
-    vertical_advances = []
-    first_vertical_origin_y: float | None = None
-
-    for info, pos in zip(infos, positions, strict=False):
-        extents = hb_font.get_glyph_extents(info.codepoint)
-        origin_x = cursor_x + pos.x_offset
-        origin_y = -pos.y_offset
-
-        if extents:
-            glyph_x1 = origin_x + extents.x_bearing
-            glyph_x2 = glyph_x1 + extents.width
-            glyph_y1 = origin_y - extents.y_bearing
-            glyph_y2 = origin_y - (extents.y_bearing + extents.height)
-        else:
-            glyph_x1 = origin_x
-            glyph_x2 = origin_x + pos.x_advance
-            glyph_y1 = origin_y - font_size * 64
-            glyph_y2 = origin_y
-
-        left = min(left, glyph_x1, glyph_x2)
-        right = max(right, glyph_x1, glyph_x2)
-        top = min(top, glyph_y1, glyph_y2)
-        bottom = max(bottom, glyph_y1, glyph_y2)
-        cursor_x += pos.x_advance
-
-        vertical_advance = hb_font.get_glyph_v_advance(info.codepoint)
-        if vertical_advance:
-            vertical_advances.append(abs(vertical_advance) / HB_26_6_SCALE_FACTOR)
-
-        if first_vertical_origin_y is None:
-            vertical_origin = hb_font.get_glyph_v_origin(info.codepoint)
-            if vertical_origin is not None:
-                _, vertical_origin_y = vertical_origin
-                first_vertical_origin_y = vertical_origin_y / HB_26_6_SCALE_FACTOR
-
-    if left == float("inf") or right == float("-inf"):
-        return None
-
-    visual_width = max(1.0, (right - left) / HB_26_6_SCALE_FACTOR)
-    visual_height = max(1.0, (bottom - top) / HB_26_6_SCALE_FACTOR)
-    advance_height = max(vertical_advances) if vertical_advances else 0.0
-    if advance_height <= 0:
-        advance_height = max(visual_height, float(font_size))
-
-    if first_vertical_origin_y is None:
-        first_vertical_origin_y = -top / HB_26_6_SCALE_FACTOR + max(
-            0.0, (advance_height - visual_height) / 2.0
-        )
-
-    return {
-        "text_with_markers": text,
-        "style": style_name,
-        "width": visual_width,
-        "height": visual_height,
-        "advance_height": advance_height,
-        "baseline_offset_y": first_vertical_origin_y,
-        "left": left / HB_26_6_SCALE_FACTOR,
-        "right": right / HB_26_6_SCALE_FACTOR,
-        "top": top / HB_26_6_SCALE_FACTOR,
-        "bottom": bottom / HB_26_6_SCALE_FACTOR,
-    }
-
-
-def _build_vertical_layout(
-    text: str,
-    font_size: int,
-    max_render_width: float,
-    max_render_height: float,
-    loaded_hb_faces: dict[str, hb.Face | None],
-    features_to_enable: dict[str, bool],
-    line_spacing_mult: float,
-    metrics,
-) -> dict | None:
-    lines_data_at_size = []
-    for unit_text, style_name, gap in _iter_vertical_units(text):
-        unit = _measure_vertical_unit(
-            unit_text,
-            style_name,
-            font_size,
-            loaded_hb_faces,
-            features_to_enable,
-        )
-        if unit is None:
-            continue
-        unit["gap_before"] = gap
-        lines_data_at_size.append(unit)
-
-    if not lines_data_at_size:
-        return None
-
-    current_y = 0.0
-    for index, unit in enumerate(lines_data_at_size):
-        advance_height = max(unit["height"], unit.get("advance_height", 0.0))
-        step_height = max(
-            unit["height"],
-            advance_height * line_spacing_mult * VERTICAL_ADVANCE_TRACKING,
-        )
-
-        unit["advance_height"] = advance_height
-        if unit["gap_before"] and index:
-            current_y += font_size * VERTICAL_WORD_GAP
-        unit["origin_y"] = current_y + unit.get("baseline_offset_y", 0.0)
-        if index == len(lines_data_at_size) - 1:
-            current_y += advance_height
-        else:
-            current_y += step_height
-
-    visual_top = min(unit["origin_y"] + unit["top"] for unit in lines_data_at_size)
-    visual_bottom = max(unit["origin_y"] + unit["bottom"] for unit in lines_data_at_size)
-    content_top = min(0.0, visual_top)
-    content_bottom = max(current_y, visual_bottom)
-    if content_top < 0.0:
-        for unit in lines_data_at_size:
-            unit["origin_y"] -= content_top
-        content_bottom -= content_top
-
-    block_height = max(1.0, content_bottom)
-    max_line_width = max(unit["width"] for unit in lines_data_at_size)
-
-    if max_line_width <= max_render_width and block_height <= max_render_height:
-        return {
-            "lines": lines_data_at_size,
-            "metrics": metrics,
-            "max_line_width": max_line_width,
-            "line_height": 0.0,
-            "block_height": block_height,
-            "orientation": "vertical",
-        }
-    return None
-
-
-def check_fit(
-    font_size: int,
-    text: str,
-    max_render_width: float,
-    max_render_height: float,
-    regular_hb_face: hb.Face,
-    regular_typeface: skia.Typeface,
-    loaded_hb_faces: dict[str, hb.Face | None],
-    features_to_enable: dict[str, bool],
-    line_spacing_mult: float,
-    hyphenate_before_scaling: bool,
-    hyphenation_min_word_length: int,
-    badness_exponent: float,
-    word_width_cache: dict[tuple[str, int], float] | None = None,
-    verbose: bool = False,
-    detach_trailing_punctuation: bool = True,
-    vertical_stack: bool = False,
-    hyphenation_language: str = "",
-    keep_breaks: bool = False,
-) -> dict | None:
-    """check_fit for text with explicit line breaks. keep_breaks (a bubble): the lines exactly
-    as written, at whatever size they fit. Otherwise (text on the art: long utterances, one per
-    line) wrap each paragraph at this font size (_check_fit_lines) and stack them, so one long
-    line doesn't shrink the whole block. (Vertical text with explicit breaks takes this path.)"""
-    rest = (
-        regular_hb_face,
-        regular_typeface,
-        loaded_hb_faces,
-        features_to_enable,
-        line_spacing_mult,
-        hyphenate_before_scaling,
-        hyphenation_min_word_length,
-        badness_exponent,
-        word_width_cache,
-        verbose,
-        detach_trailing_punctuation,
-        vertical_stack,
-        hyphenation_language,
-    )
-    if "\n" not in text or (keep_breaks and not vertical_stack):
-        return _check_fit_lines(font_size, text, max_render_width, max_render_height, *rest)
-    lines, metrics, line_height, widest = [], None, None, 0.0
-    for para in (p for p in text.split("\n") if p.strip()):
-        fit = _check_fit_lines(font_size, para, max_render_width, float("inf"), *rest)
-        if fit is None:
-            return None  # a word doesn't fit the width at this size
-        lines += fit["lines"]
-        metrics, line_height = fit["metrics"], fit["line_height"]
-        widest = max(widest, fit["max_line_width"])
-    if not lines:
-        return None
-    block_height = (-metrics.fAscent + metrics.fDescent) + (len(lines) - 1) * line_height
-    if block_height > max_render_height:
-        return None
-    return {
-        "lines": lines,
-        "metrics": metrics,
-        "max_line_width": widest,
-        "line_height": line_height,
-        "block_height": block_height,
-    }
-
-
-def _check_fit_lines(
-    font_size: int,
-    text: str,
-    max_render_width: float,
-    max_render_height: float,
-    regular_hb_face: hb.Face,
-    regular_typeface: skia.Typeface,
-    loaded_hb_faces: dict[str, hb.Face | None],
-    features_to_enable: dict[str, bool],
-    line_spacing_mult: float,
-    hyphenate_before_scaling: bool,
-    hyphenation_min_word_length: int,
-    badness_exponent: float,
-    word_width_cache: dict[tuple[str, int], float] | None = None,
-    verbose: bool = False,
-    detach_trailing_punctuation: bool = True,
-    vertical_stack: bool = False,
-    hyphenation_language: str = "",
-) -> dict | None:
-    """Check if text fits within the given dimensions at the specified font size.
-
-    Args:
-        font_size: Font size to test
-        text: Text to wrap and measure
-        max_render_width: Maximum allowed width
-        max_render_height: Maximum allowed height
-        regular_hb_face: HarfBuzz face for shaping
-        regular_typeface: Skia typeface for metrics
-        loaded_hb_faces: Dictionary of HarfBuzz faces for each style
-        features_to_enable: HarfBuzz features to enable
-        line_spacing_mult: Line spacing multiplier
-        hyphenate_before_scaling: Whether to hyphenate before scaling
-        hyphenation_min_word_length: Minimum word length for hyphenation
-        badness_exponent: Exponent for line breaking badness calculation
-        word_width_cache: Optional cache for word widths
-        verbose: Whether to print detailed logs
-        hyphenation_language: Target language name for syllable-aware hyphenation
-
-    Returns:
-        Dict containing fit data if successful, None if doesn't fit
-    """
-    try:
-        hb_font = hb.Font(regular_hb_face)
-        hb_font.ptem = float(font_size)
-
-        # Standard HarfBuzz scaling: font_size * 64 (for 26.6 fixed point coordinates)
-        hb_scale = int(font_size * 64)
-        hb_font.scale = (hb_scale, hb_scale)
-
-        skia_font_test = skia.Font(regular_typeface, font_size)
-        try:
-            metrics = skia_font_test.getMetrics()
-            single_line_height = (-metrics.fAscent + metrics.fDescent + metrics.fLeading) * line_spacing_mult
-            if single_line_height <= 0:
-                single_line_height = font_size * 1.2 * line_spacing_mult
-        except Exception as e:
-            log_message(
-                f"Font metrics unavailable at size {font_size}: {e}",
-                verbose=verbose,
-            )
-            single_line_height = font_size * 1.2 * line_spacing_mult
-
-        if vertical_stack:
-            return _build_vertical_layout(
-                text,
-                font_size,
-                max_render_width,
-                max_render_height,
-                loaded_hb_faces,
-                features_to_enable,
-                line_spacing_mult,
-                metrics,
-            )
-
-        # Respect explicit newlines as hard line breaks
-        if "\n" in text:
-            explicit_lines = text.split("\n")
-            current_max_line_width = 0.0
-            lines_data_at_size = []
-            for line_text in explicit_lines:
-                width = calculate_styled_line_width(line_text, font_size, loaded_hb_faces, features_to_enable)
-                lines_data_at_size.append({"text_with_markers": line_text, "width": width})
-                current_max_line_width = max(current_max_line_width, width)
-
-            total_block_height = (-metrics.fAscent + metrics.fDescent) + (
-                len(explicit_lines) - 1
-            ) * single_line_height
-
-            if current_max_line_width <= max_render_width and total_block_height <= max_render_height:
-                return {
-                    "lines": lines_data_at_size,
-                    "metrics": metrics,
-                    "max_line_width": current_max_line_width,
-                    "line_height": single_line_height,
-                    "block_height": total_block_height,
-                }
+from mangatl.typeset.text import break_lines, segments, words
+
+KEEP_SHARE = 0.6  # a less clean layout must allow 1/0.6 = 1.67x bigger text to win
+MIN_WORD = 8  # letters of the shortest word hyphenated (Setting.hyphenate)...
+NARROW_MIN_WORD = 6  # ...and in a narrow bubble (names: Sakura, Annette), where
+NARROW_GAIN = 1.2  # each word broken must make the text this much bigger
+AUTO_BREAKS_GAIN = 1.2  # text this much bigger without the agent's line breaks: worth telling
+# Lettering fonts disagree on their built-in line spacing (CC Wild Words is 0.86 em, so lines of
+# capitals nearly touch): tight ones are opened up to this many ems between baselines
+LINE_HEIGHT_EM = 1.0
+STACK_TRACKING = 0.90  # letters of a stack, closer than the font's vertical advance
+STACK_WORD_GAP = 0.5  # stacked words are set apart by this share of the font size
+CONSTRICTED = 0.70  # a bubble this much narrower at its centroid than at its widest is two in one
+
+
+@dataclass
+class Setting:
+    """One text, where it goes and how it is lettered."""
+
+    text: str  # in characters the font has
+    font: FontPack
+    area: Box  # the region's box, or its style's
+    center: tuple[float, float]  # of the text, before `offset`
+    width: float  # what its lines must fit in
+    height: float
+    min_size: int
+    max_size: int
+    safe: np.ndarray | None = None  # where a bubble's letters may be (its inside, off the outline)
+    line_spacing: float = 1.0
+    stacked: bool = False  # one letter per line
+    keep_breaks: bool = False
+    hyphenate: bool = False
+    hyphenate_narrow: bool = False  # break a word too wide for its bubble when the text comes out small
+    align: str = "center"  # lines within the block
+    rotation: float = 0.0  # degrees, clockwise
+    offset: tuple[float, float] = (0.0, 0.0)
+    color: tuple[int, int, int] = (0, 0, 0)
+    outline: float | None = None  # px; None: outline_ratio of the font size
+    outline_ratio: float = 0.0
+    outline_color: tuple[int, int, int] | None = None  # None: black or white by contrast
+    synthetic: bool = False  # bold / italic drawn from the regular face when the pack lacks them
+
+
+@dataclass
+class Line:
+    runs: list[tuple[str, str]]  # (text, style)
+    width: float
+    x: float  # where its baseline starts, from the block's centre, when lines are centred
+    y: float
+
+
+@dataclass
+class Layout:
+    size: int
+    lines: list[Line]
+    width: float  # of the block
+    height: float
+    ascent: float = 0.0  # of a line, from its baseline (negative: up)
+    descent: float = 0.0
+    rewrapped: bool = field(default=False)
+    auto_size: int | None = None
+
+    def x(self, line: Line, align: str) -> float:
+        """Where a line starts, from the block's centre."""
+        return {"left": -self.width / 2, "right": self.width / 2 - line.width}.get(align, line.x)
+
+
+def lay_out(s: Setting) -> Layout | None:
+    """The text at the biggest size it fits at; None when it doesn't fit at min_size."""
+    text = "\n".join(line for line in s.text.split("\n") if line.strip())
+    if not text or s.stacked:
+        return _biggest(s, text) if text else None
+    if not s.keep_breaks or "\n" not in text:
+        return _automatic(s, text)
+    layout = _biggest(s, text, keep=True)
+    if layout is None:
+        layout = _automatic(s, text)
+        if layout is None:
             return None
-
-        tokens: list[tuple[str, bool]] = tokenize_styled_text(text, detach_trailing_punctuation)
-        augmented_tokens: list[str] = []
-
-        if hyphenate_before_scaling:
-            for token_text, is_styled in tokens:
-                marker = ""
-                core_text = token_text
-
-                if is_styled:
-                    styled_match = STYLE_PATTERN.match(token_text)
-                    if not styled_match:
-                        augmented_tokens.append(token_text)
-                        continue
-                    marker = styled_match.group(1)
-                    core_text = styled_match.group(2)
-
-                match = WORD_CORE_PATTERN.match(core_text)
-                core_word_length = len(match.group(2)) if match else len(core_text)
-
-                if core_word_length >= hyphenation_min_word_length:
-                    word_width = calculate_styled_line_width(
-                        token_text, font_size, loaded_hb_faces, features_to_enable
-                    )
-
-                    if word_width > max_render_width:
-
-                        def wrap_part(part: str, m: str = marker) -> str:
-                            no_space_before = part.startswith(NO_SPACE_BEFORE_MARKER)
-                            clean_part = strip_no_space_before_marker(part)
-                            wrapped = f"{m}{clean_part}{m}" if m else clean_part
-                            if no_space_before:
-                                return f"{NO_SPACE_BEFORE_MARKER}{wrapped}"
-                            return wrapped
-
-                        def width_test_func(part: str) -> bool:
-                            wrapped = wrap_part(part)
-                            w = calculate_styled_line_width(
-                                wrapped, font_size, loaded_hb_faces, features_to_enable
-                            )
-                            return w <= max_render_width
-
-                        split_parts = split_hangul_word_for_wrapping(core_text)
-                        if split_parts is None:
-                            split_parts = split_thai_word_for_wrapping(core_text)
-                        if split_parts is None:
-                            split_parts = try_hyphenate_word(
-                                core_text,
-                                hyphenation_min_word_length,
-                                width_test_func,
-                                hyphenation_language,
-                            )
-
-                        if split_parts:
-                            augmented_tokens.extend(wrap_part(p) for p in split_parts)
-                        else:
-                            augmented_tokens.append(token_text)
-                    else:
-                        augmented_tokens.append(token_text)
-                else:
-                    augmented_tokens.append(token_text)
-        else:
-            augmented_tokens = [t for t, _ in tokens]
-
-        try:
-            GLUE_TRAILING_PUNCT_RE = re.compile(r"^[,.;:!?…]+$")
-            GLUE_CLOSERS_RE = re.compile(r"^[\)\]\}\u2019\u201D\'\"]+$")
-
-            def _glue_trailing_punctuation(tokens_list: list[str], _detach: bool = True) -> list[str]:
-                glued: list[str] = []
-                for tok in tokens_list:
-                    clean_tok = strip_no_space_before_marker(tok)
-                    match = STYLE_PATTERN.match(clean_tok)
-                    content = match.group(2) if match else clean_tok
-
-                    if _detach and is_detached_trailing_punctuation(content):
-                        glued.append(tok)
-                        continue
-
-                    if glued and (GLUE_TRAILING_PUNCT_RE.match(content) or GLUE_CLOSERS_RE.match(content)):
-                        glued[-1] = glued[-1] + clean_tok
-                    else:
-                        glued.append(tok)
-                return glued
-
-            augmented_tokens = _glue_trailing_punctuation(augmented_tokens, detach_trailing_punctuation)
-        except Exception:
-            pass
-
-        def word_width_func(word: str) -> float:
-            if word_width_cache is not None:
-                cached_key = (word, font_size)
-                if cached_key in word_width_cache:
-                    return word_width_cache[cached_key]
-
-            clean_word = strip_no_space_before_marker(word)
-            width_val = calculate_styled_line_width(
-                clean_word, font_size, loaded_hb_faces, features_to_enable
-            )
-
-            if word_width_cache is not None:
-                word_width_cache[(word, font_size)] = width_val
-
-            return width_val
-
-        space_width = calculate_styled_line_width(" ", font_size, loaded_hb_faces, features_to_enable)
-
-        wrapped_lines_text = find_optimal_breaks_dp(
-            augmented_tokens,
-            max_render_width,
-            word_width_func,
-            space_width,
-            badness_exponent,
-            detach_trailing_punctuation,
-        )
-
-        if not wrapped_lines_text:
-            return None
-
-        current_max_line_width = 0
-        lines_data_at_size = []
-        for line_text_with_markers in wrapped_lines_text:
-            width = calculate_styled_line_width(
-                line_text_with_markers, font_size, loaded_hb_faces, features_to_enable
-            )
-            lines_data_at_size.append({"text_with_markers": line_text_with_markers, "width": width})
-            current_max_line_width = max(current_max_line_width, width)
-
-        total_block_height = (-metrics.fAscent + metrics.fDescent) + (
-            len(wrapped_lines_text) - 1
-        ) * single_line_height
-
-        log_message(
-            f"Size {font_size}: {current_max_line_width:.0f}x{total_block_height:.0f} "
-            f"(max {max_render_width:.0f}x{max_render_height:.0f})",
-            verbose=verbose,
-        )
-
-        if current_max_line_width <= max_render_width and total_block_height <= max_render_height:
-            log_message(f"Size {font_size} fits", verbose=verbose)
-            return {
-                "lines": lines_data_at_size,
-                "metrics": metrics,
-                "max_line_width": current_max_line_width,
-                "line_height": single_line_height,
-                "block_height": total_block_height,
-            }
-
-        return None
-
-    except Exception as e:
-        log_message(f"Fit check failed at size {font_size}: {e}", verbose=verbose)
-        return None
+        layout.rewrapped = len(layout.lines) > text.count("\n") + 1
+    if layout.size < s.max_size:
+        free = _automatic(s, without_breaks(text))
+        if free is not None and free.size >= AUTO_BREAKS_GAIN * layout.size:
+            layout.auto_size = free.size
+    return layout
 
 
-def _check_collision(
-    lines_data: list[dict],
-    line_ink_paths: list[skia.Path | None],
-    box_top_left: tuple[int, int],
-    safe_area_mask: np.ndarray,
-    line_height: float,
-    metrics: skia.FontMetrics,
-    box_size: tuple[float, float],
-) -> bool:
-    """
-    Check whether any line's glyph ink leaves the padded safe area.
-
-    Lines are placed as draw_layout places them: each centered on the box's
-    center, with the block centered vertically on its visual height.
-
-    Args:
-        lines_data: List of dictionaries containing line width and text.
-        line_ink_paths: Per line glyph outlines relative to the line's start x and
-            baseline; None tests the line's full layout box instead.
-        box_top_left: (x, y) coordinates of the layout box top-left corner.
-        safe_area_mask: Bubble pixels far enough from the outline (255), else 0.
-        line_height: Distance between consecutive baselines.
-        metrics: Font metrics providing fAscent (negative) and fDescent.
-        box_size: (width, height) of the full layout box, not a squeezed width.
-
-    Returns:
-        True if collision detected, False otherwise.
-    """
-    box_x, box_y = box_top_left
-    mask_h, mask_w = safe_area_mask.shape
-    box_w, box_h = box_size
-    center_x = box_x + box_w / 2.0
-    center_y = box_y + box_h / 2.0
-
-    glyph_height = metrics.fDescent - metrics.fAscent
-    total_visual_height = (len(lines_data) - 1) * line_height + glyph_height
-    baseline_y = center_y - total_visual_height / 2.0 - metrics.fAscent
-
-    for line, ink_path in zip(lines_data, line_ink_paths, strict=True):
-        line_left = center_x - line["width"] / 2.0
-        if ink_path is None:
-            x1, x2 = round(line_left), round(line_left + line["width"])
-            y1 = round(baseline_y + metrics.fAscent)
-            y2 = round(baseline_y + metrics.fDescent)
-            if x1 < 0 or y1 < 0 or x2 > mask_w or y2 > mask_h:
-                return True
-            if not np.all(safe_area_mask[y1:y2, x1:x2]):
-                return True
-        elif not ink_path.isEmpty() and _ink_leaves_safe_area(
-            ink_path, line_left, baseline_y, safe_area_mask
-        ):
-            return True
-        baseline_y += line_height
-
-    return False
-
-
-def find_optimal_layout(
-    text: str,
-    max_render_width: float,
-    max_render_height: float,
-    regular_hb_face: hb.Face,
-    regular_typeface: skia.Typeface,
-    loaded_hb_faces: dict[str, hb.Face | None],
-    features_to_enable: dict[str, bool],
-    min_font_size: int = 8,
-    max_font_size: int = 16,
-    line_spacing_mult: float = 1.0,
-    hyphenate_before_scaling: bool = True,
-    hyphenation_min_word_length: int = 8,
-    badness_exponent: float = 3.0,
-    verbose: bool = False,
-    bubble_id: str | None = None,
-    safe_area_mask: np.ndarray | None = None,
-    box_top_left: tuple[int, int] | None = None,
-    detach_trailing_punctuation: bool = True,
-    vertical_stack: bool = False,
-    hyphenation_language: str = "",
-    keep_line_breaks: bool = False,
-    hyphenate_narrow: bool = False,
-) -> dict:
-    """Find the optimal font size and layout, the way a letterer would.
-
-    - Line breaks: with keep_line_breaks (bubbles) the agent's explicit lines are kept as
-      written and the text is set at the size they fit (run 6: four lines wrapped again into
-      eight choppy ones at a bigger size). Only when they don't fit even at the minimum size is
-      each line wrapped, and the layout says so (`rewrapped`), for the agent to rebreak. When the
-      text without its breaks would be clearly bigger, the layout carries that size (`auto_size`).
-
-    - Line spacing: lettering fonts disagree on built-in line spacing (CC Wild Words is 0.86 em,
-      so lines of capitals nearly touch; Comic Neue and Anime Ace are 1.15-1.25). Tight fonts
-      are opened up to LINE_HEIGHT_EM, for the airy leading of hand lettering.
-    - The size search (_search_layout) takes any trick that lets text grow: it hyphenates long
-      words ("NEUROTOX-/IN") and moves trailing punctuation to its own line ("MOTHER" / "!!").
-      Lay out without the tricks first and only accept them when they allow clearly bigger
-      text (by 1 / LAYOUT_KEEP_SHARE), as in a short "Fu..." in a narrow bubble.
-    - hyphenate_narrow: text that comes out small (under SMALL_TEXT of the cap) because a word is
-      wider than its bubble gets the word broken, from NARROW_MIN_WORD letters on (names are
-      short), when that makes it NARROW_HYPHEN_GAIN bigger per word broken. Its trailing
-      marks go on a line of their own for the same gain ("MUR-/DERED/...!?", "AHH/..."). Text that
-      fits well is left alone.
-    """
-    spacing = line_spacing_mult
-    if not vertical_stack and regular_typeface is not None:
-        spacing *= max(1.0, LINE_HEIGHT_EM / _line_em(regular_typeface))
-
-    def search(
-        content: str,
-        hyph: bool,
-        detach: bool,
-        min_word: int = hyphenation_min_word_length,
-        keep: bool = False,
-    ) -> dict:
-        return _search_layout(
-            content,
-            max_render_width,
-            max_render_height,
-            regular_hb_face,
-            regular_typeface,
-            loaded_hb_faces,
-            features_to_enable,
-            min_font_size,
-            max_font_size,
-            spacing,
-            hyph,
-            min_word,
-            badness_exponent,
-            verbose,
-            bubble_id,
-            safe_area_mask,
-            box_top_left,
-            detach,
-            vertical_stack,
-            hyphenation_language,
-            keep_breaks=keep,
-        )
-
-    if keep_line_breaks and not vertical_stack and "\n" in text:
-
-        def automatic(content: str) -> dict:
-            return find_optimal_layout(
-                content,
-                max_render_width,
-                max_render_height,
-                regular_hb_face,
-                regular_typeface,
-                loaded_hb_faces,
-                features_to_enable,
-                min_font_size,
-                max_font_size,
-                line_spacing_mult,
-                hyphenate_before_scaling,
-                hyphenation_min_word_length,
-                badness_exponent,
-                verbose,
-                bubble_id,
-                safe_area_mask,
-                box_top_left,
-                detach_trailing_punctuation,
-                vertical_stack,
-                hyphenation_language,
-                hyphenate_narrow=hyphenate_narrow,
-            )
-
-        as_written = "\n".join(line for line in text.split("\n") if line.strip())
-        try:
-            kept = search(as_written, False, False, keep=True)
-        except RenderingError:
-            kept = automatic(as_written)
-            kept["rewrapped"] = len(kept["lines"]) > as_written.count("\n") + 1
-        if "\n" in as_written and kept["font_size"] < max_font_size:
-            try:
-                auto_size = automatic(_without_breaks(as_written))["font_size"]
-            except RenderingError:
-                auto_size = 0
-            if auto_size >= AUTO_BREAKS_GAIN * kept["font_size"]:
-                kept["auto_size"] = auto_size
-        return kept
-
-    def run(hyph: bool, detach: bool, min_word: int = hyphenation_min_word_length) -> dict | None:
-        try:
-            return search(text, hyph, detach, min_word)
-        except Exception:
-            return None
-
-    clean = run(False, False)
-    if clean is not None and clean.get("font_size", 0) >= max_font_size:
-        return clean
-    options = [clean]
-    if hyphenate_before_scaling:
-        options.append(run(True, False))
-    if detach_trailing_punctuation:
-        options.append(run(False, True))
-    if hyphenate_before_scaling and detach_trailing_punctuation:
-        options.append(run(True, True))
-    best = _cleanest(options)
-    if (
-        hyphenate_narrow
-        and not vertical_stack
-        and (best is None or best["font_size"] < SMALL_TEXT * max_font_size)
-    ):
-        broken = [run(True, False, NARROW_MIN_WORD)]
-        if detach_trailing_punctuation:
-            broken.append(run(True, True, NARROW_MIN_WORD))
-        # not LAYOUT_KEEP_SHARE: the small layout that keeps the marks attached would win here, then
-        # lose to `best`, and the word would stay whole and tiny
-        hyphenated = _cleanest(broken, 1 / NARROW_HYPHEN_GAIN)
-        if hyphenated is not None and (
-            best is None
-            or hyphenated["font_size"] >= NARROW_HYPHEN_GAIN ** _broken_words(hyphenated) * best["font_size"]
-        ):
-            return hyphenated
-    if best is None:  # raises the search's own error
-        return search(text, hyphenate_before_scaling, detach_trailing_punctuation)
-    return best
-
-
-LAYOUT_KEEP_SHARE = 0.6  # a less clean layout must allow 1/0.6 = 1.67x bigger text to win
-
-
-def _cleanest(options: list[dict | None], share: float = LAYOUT_KEEP_SHARE) -> dict | None:
-    """The first of the layouts (in order of preference) that isn't clearly smaller than the
-    biggest (under `share` of its size); None when none fits."""
-    valid = [o for o in options if o is not None]
-    best = max((o.get("font_size", 0) for o in valid), default=0)
-    return next((o for o in valid if o.get("font_size", 0) >= share * best), None)
-
-
-def _broken_words(layout: dict) -> int:
-    """Lines ending in a hyphen (at least 1: a break without one, as in Korean or Thai)."""
-    return max(1, sum(line["text_with_markers"].rstrip("*").endswith("-") for line in layout["lines"]))
-
-
-def _without_breaks(text: str) -> str:
+def without_breaks(text: str) -> str:
     """The text with its line breaks as spaces, a word broken by hand ("APOTHE-/CARY") whole."""
     return re.sub(r"(?<=\w)-(\**)\n\1(?=\w)", "", text).replace("\n", " ")
 
 
-LINE_HEIGHT_EM = 1.0  # minimum baseline-to-baseline distance, in font sizes
-NARROW_MIN_WORD = 6  # letters of the shortest word broken in a narrow bubble (names: Sakura, Annette)
-NARROW_HYPHEN_GAIN = 1.2  # each word broken must make the text this much bigger
-AUTO_BREAKS_GAIN = 1.2  # text this much bigger without the agent's line breaks: worth telling
-_LINE_EM_CACHE: dict = {}
-
-
-def _line_em(typeface) -> float:
-    """The font's built-in line height, in em."""
-    key = id(typeface)
-    if key not in _LINE_EM_CACHE:
-        m = skia.Font(typeface, 100).getMetrics()
-        _LINE_EM_CACHE[key] = (-m.fAscent + m.fDescent + m.fLeading) / 100 or 1.0
-    return _LINE_EM_CACHE[key]
-
-
-def _search_layout(
-    text: str,
-    max_render_width: float,
-    max_render_height: float,
-    regular_hb_face: hb.Face,
-    regular_typeface: skia.Typeface,
-    loaded_hb_faces: dict[str, hb.Face | None],
-    features_to_enable: dict[str, bool],
-    min_font_size: int = 8,
-    max_font_size: int = 16,
-    line_spacing_mult: float = 1.0,
-    hyphenate_before_scaling: bool = True,
-    hyphenation_min_word_length: int = 8,
-    badness_exponent: float = 3.0,
-    verbose: bool = False,
-    bubble_id: str | None = None,
-    safe_area_mask: np.ndarray | None = None,
-    box_top_left: tuple[int, int] | None = None,
-    detach_trailing_punctuation: bool = True,
-    vertical_stack: bool = False,
-    hyphenation_language: str = "",
-    keep_breaks: bool = False,
-) -> dict:
-    """Find the optimal font size and layout for text within given dimensions.
-
-    Uses binary search to find the largest font size that fits.
-
-    Args:
-        text: Text to layout
-        max_render_width: Maximum allowed width
-        max_render_height: Maximum allowed height
-        regular_hb_face: HarfBuzz face for the regular font
-        regular_typeface: Skia typeface for the regular font
-        loaded_hb_faces: Dictionary of HarfBuzz faces for each style
-        features_to_enable: HarfBuzz features to enable
-        min_font_size: Minimum font size to try
-        max_font_size: Maximum font size to try
-        line_spacing_mult: Line spacing multiplier
-        hyphenate_before_scaling: Whether to hyphenate before reducing font size
-        hyphenation_min_word_length: Minimum word length for hyphenation
-        badness_exponent: Exponent for line breaking badness calculation
-        verbose: Whether to print detailed logs
-        bubble_id: Optional identifier for the bubble (for logging purposes)
-        safe_area_mask: Optional padded safe-area mask of the bubble for collision detection
-        box_top_left: Optional (x, y) coordinates of the bounding box top-left corner
-        hyphenation_language: Target language name for syllable-aware hyphenation
-
-    Returns:
-        Dictionary containing layout data (font_size, lines, metrics, etc.)
-
-    Raises:
-        RenderingError: If text doesn't fit at minimum font size or layout fails
-    """
-    # Preserve explicit newlines if present, otherwise collapse whitespace for
-    # normal paragraph layout. Vertical layout handles whitespace per segment.
-    if "\n" in text or "\r" in text:
-        clean_text = text.replace("\r\n", "\n").replace("\r", "\n")
+def _automatic(s: Setting, text: str) -> Layout | None:
+    clean = _biggest(s, text)
+    if clean is not None and clean.size >= s.max_size:
+        return clean
+    if s.hyphenate:
+        options = [clean, _biggest(s, text, MIN_WORD), _biggest(s, text, detach=True)]
+        options.append(_biggest(s, text, MIN_WORD, detach=True))
     else:
-        clean_text = " ".join(text.split())
-    if not clean_text:
-        raise RenderingError("Empty text cannot be laid out")
+        options = [clean, _biggest(s, text, detach=True)]
+    best = _cleanest(options, KEEP_SHARE)
+    if s.hyphenate_narrow and (best is None or best.size < SMALL_TEXT * s.max_size):
+        # not KEEP_SHARE: the small layout that keeps the marks attached would win here, then lose
+        # to `best`, and the word would stay whole and tiny
+        options = [_biggest(s, text, NARROW_MIN_WORD), _biggest(s, text, NARROW_MIN_WORD, detach=True)]
+        broken = _cleanest(options, 1 / NARROW_GAIN)
+        if broken is not None:
+            breaks = max(1, sum(line.runs[-1][0].endswith("-") for line in broken.lines))
+            if best is None or broken.size >= NARROW_GAIN**breaks * best.size:
+                return broken
+    return best
 
-    best_fit_size = -1
-    best_fit_lines_data = None
-    best_fit_metrics = None
-    best_fit_max_line_width = float("inf")
-    best_fit_line_height = 0.0
-    best_fit_block_height = 0.0
 
-    word_width_cache: dict[tuple[str, int], float] = {}
+def _cleanest(options: list[Layout | None], share: float) -> Layout | None:
+    """The first of the layouts (in order of preference) that isn't clearly smaller than the
+    biggest (under `share` of its size); None when none fits."""
+    valid = [o for o in options if o is not None]
+    best = max((o.size for o in valid), default=0)
+    return next((o for o in valid if o.size >= share * best), None)
 
-    low = min_font_size
-    high = max_font_size
 
+def _biggest(
+    s: Setting, text: str, min_word: int | None = None, detach: bool = False, keep: bool = False
+) -> Layout | None:
+    best, low, high = None, s.min_size, s.max_size
     while low <= high:
-        mid = (low + high) // 2
-        if mid == 0:
-            break
-
-        log_message(f"Testing size {mid}", verbose=verbose)
-
-        succeeded_at_current_size = False
-        current_width_attempt = max_render_width
-        max_squeezes = 3 if safe_area_mask is not None else 1
-
-        for _ in range(max_squeezes):
-            fit_data = check_fit(
-                mid,
-                clean_text,
-                current_width_attempt,
-                max_render_height,
-                regular_hb_face,
-                regular_typeface,
-                loaded_hb_faces,
-                features_to_enable,
-                line_spacing_mult,
-                hyphenate_before_scaling,
-                hyphenation_min_word_length,
-                badness_exponent,
-                word_width_cache,
-                verbose,
-                detach_trailing_punctuation,
-                vertical_stack,
-                hyphenation_language,
-                keep_breaks,
-            )
-
-            if fit_data is None:
-                # Squeezing narrower won't help (only makes it taller)
-                break
-
-            if safe_area_mask is not None and box_top_left is not None and not vertical_stack:
-                line_ink_paths = [
-                    _styled_line_ink_path(
-                        line.get("text_with_markers", ""),
-                        line["width"],
-                        mid,
-                        loaded_hb_faces,
-                        features_to_enable,
-                    )
-                    for line in fit_data["lines"]
-                ]
-                has_collision = _check_collision(
-                    fit_data["lines"],
-                    line_ink_paths,
-                    box_top_left,
-                    safe_area_mask,
-                    fit_data["line_height"],
-                    fit_data["metrics"],
-                    (max_render_width, max_render_height),
-                )
-
-                if not has_collision:
-                    best_fit_size = mid
-                    best_fit_lines_data = fit_data["lines"]
-                    best_fit_metrics = fit_data["metrics"]
-                    best_fit_max_line_width = fit_data["max_line_width"]
-                    best_fit_line_height = fit_data["line_height"]
-                    best_fit_block_height = fit_data.get("block_height", 0.0)
-
-                    succeeded_at_current_size = True
-                    break
-                else:
-                    log_message(
-                        f"Collision at size {mid} width {current_width_attempt:.0f}, squeezing...",
-                        verbose=verbose,
-                    )
-                    current_width_attempt *= 0.90
-                    continue
-            else:
-                best_fit_size = mid
-                best_fit_lines_data = fit_data["lines"]
-                best_fit_metrics = fit_data["metrics"]
-                best_fit_max_line_width = fit_data["max_line_width"]
-                best_fit_line_height = fit_data["line_height"]
-                best_fit_block_height = fit_data.get("block_height", 0.0)
-                succeeded_at_current_size = True
-                break
-
-        if succeeded_at_current_size:
-            low = mid + 1
+        size = (low + high) // 2
+        layout = _stack(s, text, size) if s.stacked else _fit(s, text, size, min_word, detach, keep)
+        if layout is None:
+            high = size - 1
         else:
-            high = mid - 1
+            best, low = layout, size + 1
+    return best
 
-    if best_fit_size == -1:
-        log_message(
-            f"Text too large for bubble at min size {min_font_size}: '{clean_text[:30]}'",
-            always_print=True,
+
+def _fit(s: Setting, text: str, size: int, min_word: int | None, detach: bool, keep: bool) -> Layout | None:
+    """The text at one size: in the whole width, else in a narrower block that clears the outline."""
+    width = s.width
+    for _ in range(1 if s.safe is None else 3):
+        layout = _block(s, text, size, width, min_word, detach, keep)
+        if layout is None or s.safe is None or not _leaves(s, layout, s.safe):
+            return layout
+        width *= 0.90
+    return None
+
+
+def _block(
+    s: Setting, text: str, size: int, width: float, min_word: int | None, detach: bool, keep: bool
+) -> Layout | None:
+    def measure(line: str) -> float:
+        return s.font.width(line, size)
+
+    lines = text.split("\n") if keep else []
+    for paragraph in [] if keep else text.split("\n"):
+        tokens = words(paragraph, detach, lambda word: measure(word) > width, min_word)
+        wrapped = break_lines(tokens, width, measure, detach)
+        if wrapped is None:
+            return None
+        lines += wrapped
+    ascent, descent, leading = s.font.metrics(size)
+    step = (-ascent + descent + leading) * s.line_spacing * max(1.0, LINE_HEIGHT_EM / s.font.line_em)
+    widths = [measure(line) for line in lines]
+    height = -ascent + descent + (len(lines) - 1) * step
+    if max(widths) > width or height > s.height:
+        return None
+    first = -height / 2 - ascent
+    placed = [
+        Line(segments(line), w, -w / 2, first + i * step)
+        for i, (line, w) in enumerate(zip(lines, widths, strict=True))
+    ]
+    return Layout(size, placed, max(widths), height, ascent, descent)
+
+
+def _leaves(s: Setting, layout: Layout, safe: np.ndarray) -> bool:
+    """Whether a letter comes out of where a bubble's letters may be."""
+    x, y = s.center
+    return any(
+        ink_past(_moved(s.font.ink(line.runs, layout.size), x + line.x, y + line.y), safe)
+        for line in layout.lines
+    )
+
+
+def _moved(path: skia.Path, x: float, y: float) -> skia.Path:
+    out = skia.Path()
+    out.addPath(path, x, y)
+    return out
+
+
+def ink_past(path: skia.Path, mask: np.ndarray, tolerance: int = 0) -> int:
+    """How many pixels a shape covers (by half or more: less is antialiasing) outside the mask, by
+    more than `tolerance` px. Off the page is outside."""
+    bounds = path.computeTightBounds()
+    x1, y1 = math.floor(bounds.left()), math.floor(bounds.top())
+    w, h = math.ceil(bounds.right()) - x1, math.ceil(bounds.bottom()) - y1
+    if w <= 0 or h <= 0:
+        return 0
+    surface = skia.Surface(w, h)
+    with surface as canvas:
+        canvas.translate(-x1, -y1)
+        canvas.drawPath(path, skia.Paint(AntiAlias=True))
+    t = tolerance
+    ox, oy = x1 - t, y1 - t
+    left, top, right, bottom = clip((ox, oy, x1 + w + t, y1 + h + t), (mask.shape[1], mask.shape[0]))
+    under = np.zeros((h + 2 * t, w + 2 * t), np.uint8)
+    if right > left and bottom > top:
+        under[top - oy : bottom - oy, left - ox : right - ox] = mask[top:bottom, left:right] > 0
+    if t:
+        disc = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * t + 1, 2 * t + 1))
+        under = cv2.dilate(under, disc)[t:-t, t:-t]
+    return int(np.count_nonzero((surface.toarray()[..., 3] >= 128) & (under == 0)))
+
+
+# --- one letter per line ----------------------------------------------------------------------
+def stack_units(text: str) -> list[tuple[str, str, bool]]:
+    """The letters of a stack, one per line, marks in a row together: (letter, style, whether a word
+    break comes before it). Spaces and line breaks aren't drawn; they leave a gap."""
+    units, gap = [], False
+    for run, style in segments(text):
+        for unit in re.findall(r"\s+|[.,;:!?…]+|\S[\u0300-\u036f]*", run):
+            if unit.isspace():
+                gap = bool(units)
+            else:
+                units.append((unit, style, gap))
+                gap = False
+    return units
+
+
+def _stack(s: Setting, text: str, size: int) -> Layout | None:
+    lines, y, tops, bottoms = [], 0.0, [0.0], [0.0]
+    for unit, style, gap in stack_units(text):
+        font, run = s.font.face(style).sized(size), s.font.shape(unit, style, size)
+        found = [(p, e) for g, p in zip(run.glyphs, run.points) if (e := font.get_glyph_extents(g))]
+        if not found:
+            continue
+        xs = [x + side / UNIT for (x, _), e in found for side in (e.x_bearing, e.x_bearing + e.width)]
+        ys = [y0 - side / UNIT for (_, y0), e in found for side in (e.y_bearing, e.y_bearing + e.height)]
+        height = max(1.0, max(ys) - min(ys))
+        advance = max(abs(font.get_glyph_v_advance(g)) / UNIT for g in run.glyphs)
+        advance = max(height, advance or size)
+        origin = font.get_glyph_v_origin(run.glyphs[0])
+        if gap and lines:
+            y += size * STACK_WORD_GAP
+        baseline = y + (origin[1] / UNIT if origin else -min(ys))
+        lines.append(Line([(unit, style)], max(1.0, max(xs) - min(xs)), -(min(xs) + max(xs)) / 2, baseline))
+        tops.append(baseline + min(ys))
+        bottoms += [baseline + max(ys), y + advance]
+        y += max(height, advance * s.line_spacing * STACK_TRACKING)
+    if not lines:
+        return None
+    top, height = min(tops), max(1.0, max(bottoms) - min(tops))
+    width = max(line.width for line in lines)
+    if width > s.width or height > s.height:
+        return None
+    lines = [replace(line, y=line.y - top - height / 2) for line in lines]
+    return Layout(size, lines, width, height)
+
+
+# --- a bubble's room ---------------------------------------------------------------------------
+def safe_area(
+    inside: np.ndarray, padding: float
+) -> tuple[tuple[float, float], float, float, np.ndarray] | None:
+    """The room for text in a bubble: (its centre, width, height, where letters may be): the part
+    at least `padding` off the outline, and the biggest box centred on its centroid whose middle row
+    and column stay in it. The box may miss inward spikes, so the letters are checked against the
+    whole area too. None when there is none."""
+    distance = np.zeros(inside.shape, np.float32)
+    x, y, w, h = cv2.boundingRect(inside)
+    if not w or not h:
+        return None
+    # The ring of zeros makes the page's edges an outline like any other
+    ringed = cv2.copyMakeBorder(inside[y : y + h, x : x + w], 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0)
+    distance[y : y + h, x : x + w] = cv2.distanceTransform(ringed, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)[
+        1:-1, 1:-1
+    ]
+    safe = distance >= padding
+    if not safe.any():
+        return None
+    height, width = inside.shape
+    m = cv2.moments(safe.astype(np.uint8) * 255)
+    cx, cy = m["m10"] / m["m00"], m["m01"] / m["m00"]
+    col, row = min(round(cx), width - 1), min(round(cy), height - 1)
+    _, deepest, _, pole = cv2.minMaxLoc(distance)
+    if distance[row, col] < deepest * CONSTRICTED:  # conjoined bubbles: into the bigger one
+        col, row = pole
+        cx, cy = float(col), float(row)
+    if not safe[row, col]:
+        ys, xs = np.nonzero(safe)
+        nearest = int(np.argmin(np.sqrt((ys - cy) ** 2 + (xs - cx) ** 2)))
+        col, row = int(xs[nearest]), int(ys[nearest])
+        cx, cy = float(col), float(row)
+
+    def reach(line: np.ndarray, at: int) -> int:
+        """How far the area goes on both sides of a point of a row or column."""
+        before, after = np.flatnonzero(~line[:at]), np.flatnonzero(~line[at:])
+        shorter = min(
+            at - (int(before[-1]) if before.size else 0), int(after[0]) if after.size else len(line) - at
         )
-        raise RenderingError(f"Text too large for bubble at minimum font size {min_font_size}")
+        return 2 * (shorter - 1 if shorter > 1 else shorter)
 
-    if best_fit_size < max_font_size:
-        bubble_desc = f"bubble {bubble_id}" if bubble_id else "bubble"
-        log_message(
-            f"Shrinking text in {bubble_desc} to size {best_fit_size}",
-            verbose=verbose,
-        )
-
-    return {
-        "font_size": best_fit_size,
-        "lines": best_fit_lines_data,
-        "metrics": best_fit_metrics,
-        "max_line_width": best_fit_max_line_width,
-        "line_height": best_fit_line_height,
-        "orientation": "vertical" if vertical_stack else "horizontal",
-        "block_height": best_fit_block_height,
-    }
+    across, down = reach(safe[row], col), reach(safe[:, col], row)
+    left, top = round(cx - across / 2.0), round(cy - down / 2.0)
+    if min(across, down) <= 0 or min(left, top) < 0 or left + across > width or top + down > height:
+        return None
+    return (left + across / 2.0, top + down / 2.0), float(across), float(down), safe

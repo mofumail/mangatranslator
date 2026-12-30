@@ -12,7 +12,6 @@ then to the automatic lettering. A region without a style renders exactly as bef
 from __future__ import annotations
 
 import re
-from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -59,31 +58,18 @@ class LetterStyle(BaseModel):
             return self
         return base.model_copy(update=self.model_dump(exclude_none=True))
 
-    def is_empty(self) -> bool:
-        return not self.model_dump(exclude_none=True)
 
-
-def resolve(
-    region_style: dict | LetterStyle | None, presets: dict[str, LetterStyle], kind: str
-) -> LetterStyle | None:
+def resolve(own: LetterStyle | None, presets: dict[str, LetterStyle], kind: str) -> LetterStyle:
     """The style a region renders with: its own fields over its preset (default: "dialogue" for
-    bubbles, "outside" for text on the art, when the sheet has one). None: nothing to apply."""
-    own = LetterStyle.model_validate(region_style) if isinstance(region_style, dict) else region_style
-    name = own.preset if own is not None and own.preset else ("outside" if kind == "outside" else "dialogue")
-    preset = presets.get(name)
-    if own is None and preset is None:
-        return None
-    style = (own or LetterStyle()).over(preset)
-    return None if style.model_copy(update={"preset": None}).is_empty() else style
+    bubbles, "outside" for text on the art, when the sheet has one)."""
+    own = own or LetterStyle()
+    return own.over(presets.get(own.preset or ("outside" if kind == "outside" else "dialogue")))
 
 
-def styled_text(text: str, style: LetterStyle | None, em_dash: bool) -> str:
-    """The text as drawn: "--" as an em dash (em_dash), capitals, whole-text emphasis (unless the
-    text marks its own spans)."""
-    if em_dash:
-        text = re.sub(r"(?<!-)--(?!-)", "—", text)
-    if style is None:
-        return text
+def styled_text(text: str, style: LetterStyle, em_dash: bool) -> str:
+    """The text as drawn: "--" as an em dash (without em_dash, dashes as hyphens, which wrap better),
+    capitals, whole-text emphasis (unless the text marks its own spans)."""
+    text = re.sub(r"(?<!-)--(?!-)", "—", text) if em_dash else text.replace("—", "-")
     if style.caps:
         text = text.upper()
     if "*" not in text:
@@ -97,17 +83,3 @@ def rgb(color: str | None) -> tuple[int, int, int] | None:
     if color is None:
         return None
     return int(color[1:3], 16), int(color[3:5], 16), int(color[5:7], 16)
-
-
-def font_packs(fonts_dir: Path) -> dict[str, list[str]]:
-    """Font packs (folders of .ttf/.otf) and the styles each has."""
-    from mangatl.typeset.fonts import find_font_variants
-
-    packs = {}
-    for d in sorted(p for p in fonts_dir.iterdir() if p.is_dir()):
-        try:
-            variants = find_font_variants(str(d), verbose=False)
-        except Exception:
-            continue
-        packs[d.name] = sorted(k for k, v in variants.items() if v)
-    return packs
