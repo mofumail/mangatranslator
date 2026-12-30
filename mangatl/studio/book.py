@@ -6,10 +6,14 @@ project:
 
     project.mtl     the page documents (mangatl.project.store), with their history
     out/            the rendered pages (<name>_translated.png)
-    studio.json     per page: draft status, last render's outcomes, reports, reviews; the
-                    glossary, the style sheet, the page notes
+    studio.json     per page: draft status, last render's outcomes, state, what the critic
+                    rejected, reviews and reports; the glossary, the style sheet, the page notes
     notes.md        the chapter notes every worker gets (characters, terms, style decisions)
     activity.jsonl  every tool call: who, what, on which page, how it went
+
+A page's state: "drafted", until the critic has seen it; then "approved", or "rejected" when it
+sent regions back (page["rejected"]: what to change, per region); "fixed" when a letterer is done
+with those, until the critic has seen them again.
 """
 
 from __future__ import annotations
@@ -18,13 +22,16 @@ import json
 import re
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
 CLAIM_TTL_S = 15 * 60  # a claim nobody renews lapses
 ACTIVITY_KEPT = 5000  # in memory, for the UI (all of it stays in activity.jsonl)
-PAGE_EDITS = {"set_translations", "fix_regions", "annotate_regions"}  # tools that change a page's look
+FIX_ROUNDS = 2  # a page the critic rejects more often than this is left to the user
+WHOLE_PAGE = "page"  # what the critic rejects instead of a region: something no region has
 
 
 class StudioError(ValueError):
@@ -126,6 +133,7 @@ class Book:
             for page_id, came_out in outcomes.items():
                 page = pages.setdefault(page_id, {})
                 page.update(state="drafted", outcomes=came_out, version=page.get("version", 0) + 1)
+                page.update(rejected={}, rounds=0)
                 if sections:
                     page["strip"] = file
             pages[file]["sections"] = sections
@@ -150,17 +158,6 @@ class Book:
             with open(self.dir / "activity.jsonl", "a") as f:
                 f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
-    def checked(self, page_id: str, worker: str) -> bool:
-        """Whether the worker's last look at the page (view_page) came after its last change."""
-        with self.lock:
-            for e in reversed(self.activity):
-                if e["worker"] == worker and e["page"] == page_id and e["ok"]:
-                    if e["tool"] == "view_page":
-                        return True
-                    if e["tool"] in PAGE_EDITS:
-                        return False
-        return False
-
     # ------------------------------------------------------------------ claims
     def claimed_by(self, page_id: str) -> str | None:
         holder, t = self.claims.get(page_id, (None, 0.0))
@@ -173,12 +170,10 @@ class Book:
         return holder if holder != worker else None
 
     def may_edit(self, page_id: str, worker: str) -> None:
-        """Anyone may change a page nobody holds (a coordinator's touch-up doesn't claim it);
-        a page held by another worker is theirs until released or taken over."""
+        """Anyone may change a page nobody holds (it doesn't claim it); a page held by another
+        worker is theirs until they hand it back."""
         if holder := self._held_by_another(page_id, worker):
-            raise StudioError(
-                f"page {page_id} is claimed by {holder}; start_pages with take_over=true once that worker has finished"
-            )
+            raise StudioError(f"page {page_id} is claimed by {holder}; wait until that worker is done")
         self.renew(worker)
 
     def renew(self, worker: str) -> None:
@@ -189,65 +184,105 @@ class Book:
                 if worker and self.claimed_by(page_id) == worker:
                     self.claims[page_id] = (worker, time.time())
 
-    def claim(self, pages: list[str], worker: str, take_over: bool = False) -> list[str]:
-        """Claim pages, all or none; returns the workers they were taken over from."""
+    def claim(self, pages: list[str], worker: str) -> None:
+        """Claim pages, all or none."""
         with self.lock:
-            held = {p: holder for p in pages if (holder := self._held_by_another(p, worker))}
-            if held and not take_over:
-                page_id, holder = next(iter(held.items()))
-                raise StudioError(
-                    f"page {page_id} is claimed by {holder}; take_over=true once that worker has finished"
-                )
+            for page_id in pages:
+                if holder := self._held_by_another(page_id, worker):
+                    raise StudioError(f"page {page_id} is claimed by {holder}")
             for page_id in pages:
                 self.claims[page_id] = (worker, time.time())
-                if self.page(page_id).get("state") in (None, "drafted", "changes_requested"):
-                    self.page(page_id)["state"] = "in_progress"
-            self.save()
-            return sorted(set(held.values()))
 
-    def release(self, reports: dict[str, str], worker: str) -> None:
-        """Release a letterer's pages, each with its report (all checked first). A page the worker
-        hasn't looked at since its last change is refused (run 6: a letterer skipped a page)."""
+    @contextmanager
+    def handing_out(self, worker: str) -> Iterator[None]:
+        """While what a worker claimed is put together for it. If that fails its pages are free
+        again: a verdict only counts on pages that were seen."""
+        try:
+            yield
+        except BaseException:
+            self.let_go(worker)
+            raise
+
+    def held(self, worker: str) -> list[str]:
+        """The pages a worker claimed (also when that lapsed, as long as nobody else took them)."""
         with self.lock:
-            for page_id in reports:
-                self.page(page_id)
-                if holder := self._held_by_another(page_id, worker):
-                    raise StudioError(f"page {page_id} is claimed by {holder}, not {worker}")
-            if unseen := [page_id for page_id in reports if not self.checked(page_id, worker)]:
-                raise StudioError(
-                    f'look at {", ".join(unseen)} first: view_page(page, layer="review", worker="{worker}") '
-                    "after your last change"
-                )
-            for page_id, report in reports.items():
-                self.claims.pop(page_id, None)
+            return [p for p in self.pages if self.claims.get(p, ("", 0))[0] == worker]
+
+    def let_go(self, worker: str) -> None:
+        """Free the pages of a worker that returned without handing them back."""
+        with self.lock:
+            for page_id in self.held(worker):
+                del self.claims[page_id]
+
+    # ------------------------------------------------------------------ the critic and the letterers
+    def to_fix(self) -> dict[str, dict]:
+        """The rejected pages a letterer can take: {page: {region (or WHOLE_PAGE): why}}."""
+        pages = {p: self.meta["pages"][p] for p in self.pages}
+        return {
+            page_id: page["rejected"]
+            for page_id, page in pages.items()
+            if page.get("state") == "rejected"
+            and page["rounds"] <= FIX_ROUNDS
+            and not self.claimed_by(page_id)
+        }
+
+    def review(self, rejected: dict[str, dict[str, str]], worker: str) -> dict[str, str]:
+        """The critic's verdict on the pages it holds: what it rejects, per region with what to
+        change; the pages with nothing rejected are approved. Returns each page's state."""
+        with self.lock:
+            pages = self.held(worker)
+            if other := [p for p in rejected if p not in pages]:
+                raise StudioError(f"{', '.join(other)}: not in your review; start_review gives you pages")
+            if not pages:
+                raise StudioError("you have no pages to review: start_review first")
+            for page_id, regions in rejected.items():
+                if empty := [rid for rid, why in regions.items() if not str(why).strip()]:
+                    raise StudioError(f"{page_id}: say what to change on {', '.join(empty)}")
+            for page_id in pages:
+                page, regions = self.page(page_id), rejected.get(page_id) or {}
+                page["state"] = "rejected" if regions else "approved"
+                page["rejected"] = {rid: {"why": str(why).strip()} for rid, why in regions.items()}
+                if regions:
+                    page["rounds"] = page.get("rounds", 0) + 1
+                notes = "\n".join(f"{rid}: {r['why']}" for rid, r in page["rejected"].items())
+                entry = {"worker": worker, "verdict": page["state"], "notes": notes, "t": time.time()}
+                page.setdefault("reviews", []).append(entry)
+                del self.claims[page_id]
+            self.save()
+            return {p: self.page(p)["state"] for p in pages}
+
+    def edited(self, page_id: str, regions: list[str]) -> None:
+        """Note which rejected regions were worked on (any edit is one of the whole page)."""
+        with self.lock:
+            for rid, r in (self.page(page_id).get("rejected") or {}).items():
+                if rid in regions or rid == WHOLE_PAGE:
+                    r["edited"] = True
+
+    def finish_fixes(self, notes: dict[str, str], worker: str) -> list[str]:
+        """Hand a letterer's pages back to the critic. A rejected region it neither changed nor
+        said anything about is refused: `notes` says, per page, why."""
+        with self.lock:
+            pages = self.held(worker)
+            if not pages:
+                raise StudioError("you have no pages: start_fixes first")
+            if other := [p for p in notes if p not in pages]:
+                raise StudioError(f"{', '.join(other)}: not your pages; yours: {', '.join(pages)}")
+            for page_id in pages:
+                rejected = self.page(page_id).get("rejected") or {}
+                untouched = [rid for rid, r in rejected.items() if not r.get("edited")]
+                if untouched and not notes.get(page_id, "").strip():
+                    raise StudioError(
+                        f"{page_id}: {', '.join(untouched)} not changed: fix it, or say why in notes"
+                    )
+            for page_id in pages:
                 page = self.page(page_id)
-                if report:
-                    entry = {"worker": worker, "text": report, "t": time.time()}
+                page["state"] = "fixed"
+                if note := notes.get(page_id, "").strip():
+                    entry = {"worker": worker, "text": note, "t": time.time()}
                     page.setdefault("reports", []).append(entry)
-                if page.get("state") != "approved":
-                    page["state"] = "translated"
+                del self.claims[page_id]
             self.save()
-
-    def review(self, approved: list[str], changes: dict[str, str], worker: str) -> dict[str, str]:
-        """Approve pages, or ask for changes with notes the next worker on the page reads; all
-        or nothing. Returns each page's state."""
-        if not approved and not changes:
-            raise StudioError("name the pages: approved and/or changes")
-        if both := set(approved) & set(changes):
-            raise StudioError(f"approved and changes both name {sorted(both)}")
-        if empty := [page for page, notes in changes.items() if not notes.strip()]:
-            raise StudioError(f"say what to change on {', '.join(empty)}")
-        verdicts = {**dict.fromkeys(approved, "approved"), **dict.fromkeys(changes, "changes_requested")}
-        with self.lock:
-            pages = {page_id: self.drafted(page_id) for page_id in verdicts}
-            for page_id, verdict in verdicts.items():
-                notes = changes.get(page_id, "")
-                pages[page_id].setdefault("reviews", []).append(
-                    {"worker": worker, "verdict": verdict, "notes": notes, "t": time.time()}
-                )
-                pages[page_id]["state"] = verdict
-            self.save()
-        return verdicts
+            return pages
 
     # ------------------------------------------------------------------ notes, glossary
     def notes(self) -> str:

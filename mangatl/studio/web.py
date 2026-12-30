@@ -38,7 +38,8 @@ def build_app(studio: Studio) -> Starlette:
 
     @ui.get("/")
     def index():
-        return FileResponse(STATIC / "index.html")
+        # no-cache: a browser asks whether it changed, instead of showing an older studio's page
+        return FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-cache"})
 
     @ui.get("/api/state")
     def state():

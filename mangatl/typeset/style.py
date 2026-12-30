@@ -59,11 +59,19 @@ class LetterStyle(BaseModel):
         return base.model_copy(update=self.model_dump(exclude_none=True))
 
 
-def resolve(own: LetterStyle | None, presets: dict[str, LetterStyle], kind: str) -> LetterStyle:
-    """The style a region renders with: its own fields over its preset (default: "dialogue" for
-    bubbles, "outside" for text on the art, when the sheet has one)."""
+def default_preset(kind: str, speaker: str | None) -> str:
+    """The preset of a region that names none: "dialogue" for what somebody says, in a bubble or
+    drawn on the art; "outside" for the rest of the text on the art (sound effects)."""
+    return "outside" if kind == "outside" and not speaker else "dialogue"
+
+
+def resolve(
+    own: LetterStyle | None, presets: dict[str, LetterStyle], kind: str, speaker: str | None = None
+) -> LetterStyle:
+    """The style a region renders with: its own fields over its preset (or the default one, when the
+    sheet has it)."""
     own = own or LetterStyle()
-    return own.over(presets.get(own.preset or ("outside" if kind == "outside" else "dialogue")))
+    return own.over(presets.get(own.preset or default_preset(kind, speaker)))
 
 
 def styled_text(text: str, style: LetterStyle, em_dash: bool) -> str:

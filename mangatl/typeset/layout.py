@@ -212,18 +212,27 @@ def _moved(path: skia.Path, x: float, y: float) -> skia.Path:
     return out
 
 
-def ink_past(path: skia.Path, mask: np.ndarray, tolerance: int = 0) -> int:
-    """How many pixels a shape covers (by half or more: less is antialiasing) outside the mask, by
-    more than `tolerance` px. Off the page is outside."""
+def pixels(path: skia.Path) -> tuple[np.ndarray, int, int]:
+    """The pixels a shape covers (by half or more: less is antialiasing), and where they are."""
     bounds = path.computeTightBounds()
-    x1, y1 = math.floor(bounds.left()), math.floor(bounds.top())
-    w, h = math.ceil(bounds.right()) - x1, math.ceil(bounds.bottom()) - y1
+    x, y = math.floor(bounds.left()), math.floor(bounds.top())
+    w, h = math.ceil(bounds.right()) - x, math.ceil(bounds.bottom()) - y
     if w <= 0 or h <= 0:
-        return 0
+        return np.zeros((0, 0), bool), x, y
     surface = skia.Surface(w, h)
     with surface as canvas:
-        canvas.translate(-x1, -y1)
+        canvas.translate(-x, -y)
         canvas.drawPath(path, skia.Paint(AntiAlias=True))
+    return surface.toarray()[..., 3] >= 128, x, y
+
+
+def ink_past(path: skia.Path, mask: np.ndarray, tolerance: int = 0) -> int:
+    """How many pixels a shape covers outside the mask, by more than `tolerance` px. Off the page is
+    outside."""
+    ink, x1, y1 = pixels(path)
+    h, w = ink.shape
+    if not ink.size:
+        return 0
     t = tolerance
     ox, oy = x1 - t, y1 - t
     left, top, right, bottom = clip((ox, oy, x1 + w + t, y1 + h + t), (mask.shape[1], mask.shape[0]))
@@ -233,7 +242,7 @@ def ink_past(path: skia.Path, mask: np.ndarray, tolerance: int = 0) -> int:
     if t:
         disc = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * t + 1, 2 * t + 1))
         under = cv2.dilate(under, disc)[t:-t, t:-t]
-    return int(np.count_nonzero((surface.toarray()[..., 3] >= 128) & (under == 0)))
+    return int(np.count_nonzero(ink & (under == 0)))
 
 
 # --- one letter per line ----------------------------------------------------------------------
@@ -298,7 +307,7 @@ def safe_area(
     distance[y : y + h, x : x + w] = cv2.distanceTransform(ringed, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)[
         1:-1, 1:-1
     ]
-    safe = distance >= padding
+    safe = distance >= max(padding, 1.0)  # the first pixel inside is 1 from the outline
     if not safe.any():
         return None
     height, width = inside.shape

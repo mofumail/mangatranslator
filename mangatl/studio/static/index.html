@@ -43,7 +43,7 @@
   .rg.dis { opacity: .55; }
   .rg .who { color: #8fc7ff; font-weight: 600; margin-right: 4px; }
   .rv { border-left: 3px solid var(--line); padding: 4px 8px; margin: 8px 0; }
-  .rv.approved { border-color: var(--fit); } .rv.changes_requested { border-color: var(--small); }
+  .rv.approved { border-color: var(--fit); } .rv.rejected { border-color: var(--small); }
   #view { display: flex; flex-direction: column; min-width: 0; }
   #toolbar { display: flex; gap: 6px; align-items: center; padding: 8px 12px; border-bottom: 1px solid var(--line); }
   #stage { flex: 1; overflow: auto; display: flex; justify-content: center; align-items: flex-start; padding: 12px; }
@@ -114,7 +114,7 @@ const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<
 const OUT = { fit: ["fit", "fit"], below_min_font: ["small", "too long"], kept_original_no_fit: ["bad", "no fit"],
   failed: ["bad", "failed"], kept_original: ["kept", "original kept"], empty: ["empty", "untranslated"],
   dismissed: ["dismissed", "dismissed"] };
-const STATE = { approved: "fit", changes_requested: "small", translated: "", in_progress: "claim", drafted: "" };
+const STATE = { approved: "fit", rejected: "small", fixed: "claim", drafted: "" };
 const COLOR = { fit: "var(--fit)", small: "var(--small)", bad: "var(--bad)", kept: "var(--kept)", empty: "var(--empty)", dismissed: "#777" };
 
 const st = { project: null, page: null, layer: "rendered", boxes: true, tab: "regions", status: null,
@@ -167,7 +167,7 @@ function renderPages() {
     if (p.draft !== "drafted") b.push(`<span class="b ${p.draft === "error" ? "bad" : ""}">${esc(p.draft)}</span>`);
     else {
       b.push(`<span class="b ${p.translated === p.regions_total && p.regions_total ? "fit" : ""}">${p.translated}/${p.regions_total}</span>`);
-      if (p.state && p.state !== "drafted") b.push(`<span class="b ${STATE[p.state] || ""}">${esc(p.state.replace("_", " "))}</span>`);
+      if (p.state && p.state !== "drafted") b.push(`<span class="b ${STATE[p.state] || ""}">${esc(p.state)}</span>`);
       if (p.problems) b.push(`<span class="b small">${p.problems} problem${p.problems > 1 ? "s" : ""}</span>`);
     }
     if (p.claimed_by) b.push(`<span class="b claim">${esc(p.claimed_by)}</span>`);
@@ -256,8 +256,8 @@ function renderPanel() {
   } else if (st.tab === "report") {
     const items = [...((d && d.reports) || []).map((r) => ({ ...r, kind: "report" })), ...((d && d.reviews) || []).map((r) => ({ ...r, kind: "review" }))]
       .sort((a, b) => a.t - b.t);
-    panel.innerHTML = items.length ? `<div class="dim">state: ${esc((d.state || "").replace("_", " "))}</div>` + items.map((r) => `<div class="rv ${r.verdict || ""}">
-      <div class="dim">${r.kind === "review" ? `review (${esc(r.verdict.replace("_", " "))})` : "report"} · ${esc(r.worker)} · ${new Date(r.t * 1000).toLocaleString()}</div>
+    panel.innerHTML = items.length ? `<div class="dim">state: ${esc(d.state || "")}</div>` + items.map((r) => `<div class="rv ${r.verdict || ""}">
+      <div class="dim">${r.kind === "review" ? `review (${esc(r.verdict)})` : "report"} · ${esc(r.worker)} · ${new Date(r.t * 1000).toLocaleString()}</div>
       <pre class="notes">${esc(r.text || r.notes)}</pre></div>`).join("") : `<div class="empty-state">No reports or reviews for this page yet.</div>`;
   } else if (st.tab === "notes") {
     const n = st.status && st.status.notes; const g = (st.status && st.status.glossary) || [];

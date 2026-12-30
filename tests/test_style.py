@@ -14,6 +14,9 @@ def test_a_region_without_style_takes_the_kind_default():
     assert resolve(None, PRESETS, "bubble") == PRESETS["dialogue"]
     assert resolve(None, PRESETS, "outside") == LetterStyle()  # no "outside" preset: automatic lettering
     assert resolve(None, {}, "bubble") == LetterStyle()
+    # what somebody says is dialogue wherever it is drawn; a preset it names still wins
+    assert resolve(None, PRESETS, "outside", "Pope") == PRESETS["dialogue"]
+    assert resolve(LetterStyle(preset="shout"), PRESETS, "outside", "Pope").bold
 
 
 def test_own_fields_win_over_the_preset():

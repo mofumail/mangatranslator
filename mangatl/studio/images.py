@@ -30,6 +30,7 @@ FLAG_COLORS = {"problem": RED, "hint": ORANGE, "untranslated": BLUE}
 MAX_SIDE = 1568  # px: what an agent sees at full size
 MAX_VIEW_REGIONS = 8
 RULER_STEP = 100  # page px between ruler ticks (labelled every other tick)
+CLOSEUP = 480  # px: a close-up's longer side
 REVIEW_AREA = 450_000  # px per side: a 1125x1600 page at 562x800; a strip section stays readable
 SHEET_COLS, SHEET_GAP = 6, 8
 
@@ -146,18 +147,17 @@ def _grid(rows: list[list[Image.Image]], gap: int) -> Image.Image:
 
 def side_by_side(images: list[Image.Image], labels: list[str], max_side: int = 900) -> Image.Image:
     """Images in a row, each under its label; small ones are enlarged, up to 3x."""
-    label_h = 22
+    label_h, gap = 22, 10
+    width = sum(im.width for im in images) + gap * (len(images) - 1)
+    scale = min(max_side / max(width, *(im.height for im in images)), 3.0)
     captioned = []
     for im, label in zip(images, labels, strict=True):
+        im = _resized(im, scale)
         out = Image.new("RGB", (im.width, im.height + label_h), GRAY)
         out.paste(im, (0, label_h))
+        ImageDraw.Draw(out).text((4, 2), label, fill=WHITE, font=_font(16))
         captioned.append(out)
-    row = _grid([captioned], 10)
-    draw, x = ImageDraw.Draw(row), 0
-    for im, label in zip(captioned, labels, strict=True):
-        draw.text((x + 4, 2), label, fill=WHITE, font=_font(16))
-        x += im.width + 10
-    return _resized(row, min(max_side / max(row.size), 3.0))
+    return _grid([captioned], gap)
 
 
 def crop_around(image: Image.Image, boxes: list[Sequence[float]], pad: int = 16) -> Image.Image:
@@ -166,53 +166,57 @@ def crop_around(image: Image.Image, boxes: list[Sequence[float]], pad: int = 16)
     return image.crop(box).convert("RGB")
 
 
-def _stack(rows: list[Image.Image]) -> Image.Image:
-    """The rows one under another, in two columns when one would be much taller than wide."""
-    columns, heights = [rows], [r.height for r in rows]
-    if len(rows) > 1 and sum(heights) > 1.5 * max(r.width for r in rows):
-        # split where the taller column is shortest
-        k = min(range(1, len(rows)), key=lambda k: max(sum(heights[:k]), sum(heights[k:])))
-        columns = [rows[:k], rows[k:]]
-    return fit(_grid([[_grid([[r] for r in column], 10) for column in columns]], 10), MAX_SIDE)
+def _shelves(tiles: list[Image.Image], width: int = MAX_SIDE) -> Image.Image:
+    """Tiles of all sizes in rows, as many side by side as fit."""
+    rows: list[list[Image.Image]] = [[]]
+    for tile in tiles:
+        if rows[-1] and sum(im.width + 10 for im in rows[-1]) + tile.width > width:
+            rows.append([])
+        rows[-1].append(tile)
+    return fit(_grid(rows, 10), MAX_SIDE)
 
 
-def regions_view(
+def closeups(
     project: StudioProject,
-    page_id: str,
-    region_ids: list[str],
+    regions: list[tuple[str, str]],
     layers: Sequence[str] = ("original", "rendered"),
     zoom: float = 1.0,
     boxes: bool = False,
-) -> tuple[Image.Image, list[dict]]:
-    """Each region close up, with some context, in each layer side by side, one row per region;
-    `boxes` draws the region's box (blue) and where its text landed (green)."""
-    info = project.page_info(page_id)
-    by_id = {r["id"]: r for r in info["regions"]}
-    missing = [r for r in region_ids if r not in by_id]
-    if missing or not region_ids:
-        raise StudioError(f"no region {missing} on {page_id}; regions: {list(by_id)}")
-    if len(region_ids) > MAX_VIEW_REGIONS:
-        raise StudioError(f"at most {MAX_VIEW_REGIONS} regions per view")
+) -> list[Image.Image]:
+    """Regions ((page, id) each) close up, with some context, in each layer side by side, up to
+    MAX_VIEW_REGIONS to an image; `boxes` draws the region's box (blue) and where its text landed
+    (green)."""
     if not layers or set(layers) - set(LAYERS):
         raise StudioError(f"layers are {', '.join(map(repr, LAYERS))}")
-    images = {layer: project.image(page_id, layer) for layer in layers}
-    outcomes = project.page(page_id).get("outcomes") or {}
-    rows = []
-    for rid in region_ids:
-        x1, y1, x2, y2 = by_id[rid]["bbox"]
-        pad = max(16, round(0.15 * max(x2 - x1, y2 - y1)))
-        crops = []
-        for layer, image in images.items():
-            if boxes:
-                image = image.copy()
-                pen = _Pen(image, info["size"])
-                pen.box((x1, y1, x2, y2), (60, 120, 255))
-                if layer == "rendered" and (text_box := outcomes.get(rid, {}).get("text_box")):
-                    pen.box(text_box, (40, 180, 70))
-            crops.append(crop_around(image, [(x1, y1, x2, y2)], pad))
-        labels = [f"{rid} {layer}" if k == 0 else layer for k, layer in enumerate(layers)]
-        rows.append(side_by_side(crops, labels, max_side=round(640 * max(0.5, min(zoom, 3.0)))))
-    return _stack(rows), [by_id[r] for r in region_ids]
+    tiles, several = [], len({page for page, _ in regions}) > 1
+    for page_id in dict.fromkeys(page for page, _ in regions):
+        info = project.page_info(page_id)
+        images = {layer: project.image(page_id, layer) for layer in layers}
+        outcomes = project.page(page_id).get("outcomes") or {}
+        by_id = {r["id"]: r for r in info["regions"]}
+        for rid in [rid for page, rid in regions if page == page_id]:
+            box, text_box = by_id[rid]["bbox"], outcomes.get(rid, {}).get("text_box")
+            pad = max(16, round(0.15 * max(box[2] - box[0], box[3] - box[1])))
+            crops = []
+            for layer, image in images.items():
+                if boxes:
+                    image = image.copy()
+                    pen = _Pen(image, info["size"])
+                    pen.box(box, (60, 120, 255))
+                    if layer == "rendered" and text_box:
+                        pen.box(text_box, (40, 180, 70))
+                crops.append(crop_around(image, [box, text_box] if text_box else [box], pad))
+            name = f"{page_id} {rid}" if several else rid
+            labels = [name, *layers[1:]]
+            tiles.append(side_by_side(crops, labels, max_side=round(CLOSEUP * max(0.5, min(zoom, 3.0)))))
+    return [_shelves(tiles[k : k + MAX_VIEW_REGIONS]) for k in range(0, len(tiles), MAX_VIEW_REGIONS)]
+
+
+def boxes_view(project: StudioProject, page_id: str, boxes: list[list[int]]) -> Image.Image:
+    """Boxes on the rendered page, close up."""
+    page = project.image(page_id, "rendered")
+    tiles = [side_by_side([crop_around(page, [b])], ["cleaned"], max_side=CLOSEUP) for b in boxes]
+    return _shelves(tiles)
 
 
 def contact_sheet(
@@ -220,23 +224,36 @@ def contact_sheet(
 ) -> list[Image.Image]:
     """The pages side by side, `per_image` per image (12: thumbnails, the chapter's layout at a
     glance; 3: big enough to read faces and follow the action), each drafted page's regions
-    boxed and labelled by id (the text itself is in get_script)."""
+    labelled by id, above them where the lettering is to be read (the rendered layer: only regions
+    with a problem, red, or a hint, orange, are boxed there; the text itself is in get_script)."""
     per_image = max(1, min(per_image, 12))
     cols = min(per_image, SHEET_COLS)
     width = (MAX_SIDE - SHEET_GAP * (cols - 1)) // cols
-    font = _font(max(13, width // 28))
+    label_h = max(13, width // 28)
+    font = _font(label_h)
     thumbs = []
     for page_id in pages:
         image = project.image(page_id, layer)
         thumb = _resized(image, width / image.width)
         pen = _Pen(thumb, image.size)
         for r in project.page_info(page_id)["regions"] if project.is_drafted(page_id) else []:
-            color = (140, 140, 140) if r.get("dismissed") else BLUE
-            x, y = pen.box(r["bbox"], color)
-            pen.draw.text((x + 1, y), r["id"], fill=color, font=font, stroke_width=2, stroke_fill=WHITE)
-        pen.draw.rectangle((0, 0, width, 20), fill=(0, 0, 0))
-        pen.draw.text((4, 2), page_id, fill=WHITE, font=_font(15))
-        thumbs.append(thumb)
+            color, at = (140, 140, 140) if r.get("dismissed") else BLUE, [v * pen.sx for v in r["bbox"][:2]]
+            if layer == "rendered":
+                if r.get("dismissed"):
+                    continue
+                if flag := _flag(r):
+                    color = FLAG_COLORS[flag]
+                    pen.box(r["bbox"], color)
+                at[1] = max(0, at[1] - label_h - 3)
+            else:
+                pen.box(r["bbox"], color)
+            pen.draw.text(
+                (at[0] + 1, at[1]), r["id"], fill=color, font=font, stroke_width=2, stroke_fill=WHITE
+            )
+        titled = Image.new("RGB", (width, thumb.height + 20))
+        titled.paste(thumb, (0, 20))
+        ImageDraw.Draw(titled).text((4, 2), page_id, fill=WHITE, font=_font(15))
+        thumbs.append(titled)
     sheets = [thumbs[k : k + per_image] for k in range(0, len(thumbs), per_image)]
     return [
         fit(_grid([sheet[k : k + cols] for k in range(0, len(sheet), cols)], SHEET_GAP), MAX_SIDE)

@@ -3,14 +3,14 @@
 An Agent-based translation and lettering pipeline for manga pages, emulating the way scanlation teams work.
 A local server runs the studio work where the standard pipeline tools live: text detection, cleaning, reading and typesetting.
 These tools are exposed as an MCP server the agent can connect to. The agent (Claude Code, Codex, any MCP client) 
-works as the translator, letterer and editor. 
+works as the translator, editor, critic and letterer. 
 It reads the chapter(s), keeps a glossary of terms and character notes,
-hands pages to sub-agents, writes the target language, figures out the lettering per speech bubble, 
-reviews the rendered page and can send weak pages back for more rounds.
+writes the target language, reviews the rendered pages as a critic, and sends the lettering that
+isn't good enough to sub-agents for another round.
 
 A run costs about **350k tokens per page**, 91% of them cache reads (the latest measured run: 36 pages from
-opening the folder to the export, 12.7M tokens over all agents, December 2026;
-[`eval/usage.py`](eval/usage.py) measures yours).
+opening the folder to the export, 12.7M tokens over all agents, December 2026, before the critic loop
+described below; [`eval/usage.py`](eval/usage.py) measures yours).
 
 ```bash
 uv run python studio.py                                                  # UI: http://127.0.0.1:7870
@@ -55,26 +55,27 @@ al., AAAI 2021; CC BY-NC 4.0): *Tojime no Siora*, `eval/in/tojime_no_siora/`.
  the agents (MCP clients)             the studio (local GPU server)
  ────────────────────────             ─────────────────────────────
  coordinator
-   open_project, draft     ──►        detect bubbles, text on the art, panels,
+   start_chapter           ──►        detect bubbles, text on the art, panels,
                                       reading order; erase the text; OCR;
                                       size the lettering per page
-   set_style_sheet
  translator (the whole chapter)
    get_script, view_pages  ◄──        the chapter as a script (by panel, each
                                       bubble's length budget) and the art
    set_glossary, update_notes
-   set_script              ──►        render; the lines that don't fit
+   set_script              ──►        letter every page; the lines that don't fit
  editor (the English alone)
    get_script, set_script             the script without the Japanese
- letterer (a batch of pages)
-   start_pages             ◄──        notes, regions with their translations
-   set_translations        ──►        re-render; per region: fit / too small /
-   (styles), preview_region           doesn't fit, size, fill, margin, lines
-   view_page, view_regions ◄──        the page (or original beside rendered),
-                                      or several regions, as one image
-   release_pages (reports)
+ critic (every rendered page)
+   start_review            ◄──        the English, what the studio measured, and
+                                      the pages, in one result
+   review                  ──►        accept, or reject regions, each with why
+ letterer (a batch of rejected regions)
+   start_fixes             ◄──        each region, why, original beside rendered
+   set_translations        ──►        re-render; size, fill, margin, problems,
+   (styles), fix_regions              and the regions close up as they are now
+   finish_fixes                       back to the critic, two rounds at most
  coordinator
-   get_script, review_pages, check_consistency
+   project_status, check_consistency
    export_project          ──►        script.md, .cbz, what's still unresolved
 ```
 
@@ -86,49 +87,49 @@ and reports exact measurements back, so the agent never has to guess whether its
 The workflow the agents follow is in [`mangatl/studio/playbook.md`](mangatl/studio/playbook.md),
 given to each role by the server (`get_playbook(role)`, and the `translate_folder` prompt). It
 works like a scanlation team:
-1. The **coordinator** drafts the chapter and sets up the lettering's style sheet.
+1. The **coordinator** starts the chapter (the studio drafts it), launches the others and exports.
+   It reads no pages.
 2. One **translator** reads the whole chapter (the script and the art), fixes the reading order and
    the OCR, writes the glossary and the notes for letterers, and translates every line in one
    voice, using each bubble's room (its characters and, where it is narrow, its longest word),
    rewording what doesn't fit.
 3. An **editor** reads the English alone, start to finish, and rewrites the lines that read stiff
    or translated (text only, so it costs little).
-4. **Letterers**, one per 6-8 pages, letter the pages that need it (a problem, a hint or a note from
-   the translator; the coordinator looks at the others itself): presets, sizes, line breaks where
-   theirs beat the studio's (a bubble keeps them as written), placement. They change wording only to
-   make a line fit, report every change, and release a page only after looking at it since their
-   last change.
-5. The coordinator reviews the pages (the script for flow, the rendered pages three to an image, the
-   original beside a page that looks wrong), sends fixes back to letterers in even batches, runs a
-   consistency pass and exports.
+4. The studio letters every page by itself, and a **critic** judges the result as a reader would: 36
+   pages in one look, three to an image, beside their English. It rejects the regions that aren't
+   good enough, each with what to change; the studio adds those that measure as plainly wrong (they
+   don't fit, cross their outline, cover other text, run off the page).
+5. **Letterers** fix the rejected regions, and only those: presets, sizes, line breaks, placement,
+   cleaning. The critic then checks each fix against what it asked, close up; what it still rejects
+   after two rounds is listed for you at the end.
 
-[`docs/agents/`](docs/agents) has Claude Code agent definitions for the translator, the editor and
-the letterers, limited to the studio tools each needs: a subagent then starts without Claude Code's
-general-purpose tools, which in run 3 were most of each worker's tokens. Link them into your
-user-level agents so every Claude Code session has them, and edits here reach them:
-`mkdir -p ~/.claude/agents && ln -sf "$PWD"/docs/agents/*.md ~/.claude/agents/`. [`eval/usage.py`](eval/usage.py) reports what a run cost
-from Claude Code's transcripts (advisor calls apart).
+[`docs/agents/`](docs/agents) has a Claude Code agent definition for each role, limited to the studio
+tools it needs: an agent then starts without Claude Code's general-purpose tools and their
+instructions, which it would re-read on every turn. Link them into your user-level agents so every
+Claude Code session has them, and edits here reach them:
 
-The coordinator is the session you start the run in, and it re-reads everything that session
-loads on every turn. In run 6, the listings that session's plugins and other MCP servers added
-(skills, deferred tools, agents, server instructions) came to about 11k tokens per coordinator
-request, half of it the plugins' skill listing; Claude Code's advisor tool, which the subagents
-inherit, took 0.35M tokens over three calls (uncached, on Opus). Start studio runs in a session
-with only the studio's MCP server (`claude --strict-mcp-config --mcp-config <config with
-mangatl-studio>`; plugins are not affected by it), with the plugins you don't need for the run
-disabled and without the advisor.
+```bash
+mkdir -p ~/.claude/agents && ln -sf "$PWD"/docs/agents/*.md ~/.claude/agents/
+claude --agent manga-coordinator      # a session for studio runs; then: translate /path/to/chapter
+```
+
+The coordinator is the session you talk to, and it re-reads everything that session loads on every
+turn (52k tokens before it opened the chapter in the measured run), so start it as above rather than
+in your everyday session; `--strict-mcp-config --mcp-config <config with mangatl-studio>` keeps your
+other MCP servers out of it too. [`eval/usage.py`](eval/usage.py) reports what a run cost from Claude
+Code's transcripts (advisor calls apart).
 
 ## The tools
 
 | Area | Tools |
 |---|---|
-| Project | `get_playbook` (coordinator, translator, editor or letterer), `open_project`, `list_projects`, `draft`, `project_status` |
+| Project | `get_playbook` (one role's part), `start_chapter` (open a folder, draft it, wait), `list_projects`, `redraft`, `project_status` |
 | Reading | `get_script` (by panel, with length budgets; one speaker; or the English alone), `view_pages` (3 or 12 pages per image), `view_page` (a layer, or original beside rendered for review), `view_regions` (several close up in one image), `get_page`, `region_history` |
 | Translating | `set_script` (several pages: order, corrected source, speakers, links, dismissals, translations), `set_translations` (with speakers and styles), `annotate_regions`, `set_order` |
 | Regions | `fix_regions` (text on the art: add what the detector missed, split, merge; clean up leftover lettering) |
-| Lettering | `start_pages` (claim a batch), `preview_region` (up to four variants side by side, nothing saved), `get_style_sheet`, `set_style_sheet`, `list_fonts` |
+| Lettering | `preview_region` (up to four variants side by side, nothing saved), `get_style_sheet`, `set_style_sheet`, `list_fonts` |
 | Chapter | `get_notes`, `update_notes` (chapter or page notes), `set_glossary`, `check_consistency` (glossary misses, name variants, honorifics, lines without a speaker) |
-| Workflow | `release_pages` (letterer reports), `review_pages` (approve / request changes, many pages per call), `export_project` (script, CBZ) |
+| Workflow | `start_review`, `review` (the critic: accept, or reject regions with why), `start_fixes`, `finish_fixes` (a letterer's batch of rejected regions), `export_project` (script, CBZ) |
 
 **Lettering.** Each project has a style sheet of presets. By default:
 
@@ -140,7 +141,8 @@ disabled and without the advisor.
 | `whisper` | 0.85× size |
 | `narration` | Anime Ace |
 
-Text on the art gets the automatic lettering (Bangers for sound effects), unless the sheet
+Text on the art gets `dialogue` when it has a speaker, and otherwise the automatic lettering (Bangers
+for sound effects), unless the sheet
 defines an `outside` preset (the example run's coordinator added one: Bangers, black with a white
 outline). Any region can override its preset with font, size or scale, capitals, bold or italic,
 alignment, line spacing, rotation, a stacked layout, colour, outline, a text box or offset, and
@@ -149,15 +151,15 @@ Inline `*italic*` and `**bold**` work for single words, and `--` is drawn as an 
 saved in the page document and survive re-rendering. Lettering decisions are the agent's, made by
 looking at the source as a letterer would (which preset a bubble calls for, whether a word drawn
 in a tall column is stacked with `layout: "stacked"`); the studio only fits the size, hyphenates a
-word too wide for a narrow bubble, and letters short text that would sit small in a big bubble
-bigger.
+word too wide for a narrow bubble, sets text that would come out small closer to its bubble's edge,
+and letters short text that would sit small in a big bubble bigger.
 
 ## Inspector UI
 
 ![The studio inspector](docs/studio.jpg)
 
 `http://127.0.0.1:7870` shows the work as it happens:
-- each page's progress, state (drafted, in progress, translated, changes requested, approved),
+- each page's progress, state (drafted, rejected, fixed, approved),
   problems, claims and reports;
 - the original, cleaned and rendered layers (hold `C` to compare), with regions outlined and
   coloured by outcome;

@@ -56,6 +56,9 @@ def test_an_agent_translates_a_page_over_mcp(engine, tmp_path):
     translations = {r.id: r.translation for r in stored.regions}
     studio = Studio(engine, tmp_path / "ws", PLAIN)  # the harness's lettering, so the page can match
     server = tools.build(studio)
+    folder = tmp_path / "chapter"
+    folder.mkdir()
+    shutil.copy(ROOT / "eval/in/tojime_no_siora" / PAGE, folder)
 
     async def run() -> dict:
         async with Client(server) as c:
@@ -65,13 +68,14 @@ def test_an_agent_translates_a_page_over_mcp(engine, tmp_path):
                 text = next((x.text for x in result.content if x.type == "text"), "")
                 return result, text
 
-            _, text = await call("open_project", folder=str(ROOT / "eval/in/tojime_no_siora"))
-            pid = json.loads(text)["project"]
+            _, text = await call("start_chapter", folder=str(folder), wait_seconds=0)
+            started = json.loads(text)
+            pid = started["project"]
+            assert started["page_names"] == [PAGE] and started["still_drafting"] == 1
             result, _ = await call("get_page", project=pid, page=PAGE)
             assert result.is_error  # not drafted yet
-            await call("draft", project=pid, pages=[PAGE])
             _, text = await call("project_status", project=pid, wait_seconds=600)
-            assert next(p for p in json.loads(text)["pages"] if p["page"] == PAGE)["draft"] == "drafted"
+            assert json.loads(text)["to translate"] == 1 and "still_drafting" not in json.loads(text)
 
             # the translator's pass: the script for the page, then what still needs work
             _, text = await call("get_script", project=pid, pages=[PAGE])
@@ -116,13 +120,30 @@ def test_an_agent_translates_a_page_over_mcp(engine, tmp_path):
                 worker="translator",
             )
 
-            _, text = await call("start_pages", project=pid, pages=[PAGE], worker="page-002")
-            start = json.loads(text)
-            assert [r["id"] for r in start["pages"][PAGE]["regions"]] == list(translations)
+            # the critic: all it judges in one result; its verdict sends a region to a letterer
+            result, text = await call("start_review", project=pid, worker="critic")
+            assert [x.type for x in result.content] == ["text", "image"], text
+            assert next(t for t in translations.values() if t) in text
+            rid = next(iter(translations))
             result, _ = await call(
                 "set_translations", project=pid, page=PAGE, translations={}, worker="intruder"
             )
-            assert result.is_error  # claimed by someone else
+            assert result.is_error  # claimed by the critic
+            result, text = await call(
+                "review", project=pid, worker="critic", rejected={PAGE: {"r99": "no such region"}}
+            )
+            assert result.is_error and "r99" in text
+            why = {PAGE: {rid: "a shout: bold, bigger"}}
+            _, text = await call("review", project=pid, worker="critic", rejected=why)
+            assert json.loads(text) == {"approved": 0, "rejected": {PAGE: [rid]}}
+            _, text = await call("project_status", project=pid)
+            assert (json.loads(text)["rejected"], json.loads(text)["rejected_regions"]) == (1, 1)
+            result, text = await call("start_fixes", project=pid, worker="page-002")
+            assert [x.type for x in result.content] == ["text", "image"], text
+            (batch,) = json.loads(text)["pages"][PAGE]["regions"]
+            assert (batch["id"], batch["rejected"]) == (rid, "a shout: bold, bigger")
+            result, text = await call("finish_fixes", project=pid, worker="page-002")
+            assert result.is_error and f"{rid} not changed" in text
             _, text = await call(
                 "set_translations", project=pid, page=PAGE, translations=translations, worker="page-002"
             )
@@ -145,7 +166,6 @@ def test_an_agent_translates_a_page_over_mcp(engine, tmp_path):
                 "set_style_sheet", project=pid, presets={"shout": {"bold": True, "scale": 1.3}}
             )
             assert "shout" in json.loads(text)["presets"]
-            rid = next(iter(translations))
             result, text = await call(
                 "set_translations",
                 project=pid,
@@ -154,6 +174,7 @@ def test_an_agent_translates_a_page_over_mcp(engine, tmp_path):
                 worker="page-002",
             )
             assert not result.is_error, text
+            assert [x.type for x in result.content] == ["text", "image"]  # close up, as it is now
             styled = json.loads(text)["regions"][0]
             assert styled["style"] == {"preset": "shout", "align": "left"}
             assert {"fill", "margin", "lines"} <= set(styled) and "ocr" not in styled
@@ -185,38 +206,42 @@ def test_an_agent_translates_a_page_over_mcp(engine, tmp_path):
                 "preset": "shout",
                 "align": "left",
             }
-            result, text = await call("release_pages", project=pid, worker="page-002", reports={PAGE: "done"})
-            assert result.is_error and "look at" in text  # restyled after its last look
-            await call("view_page", project=pid, page=PAGE, layer="review", worker="page-002")
-            await call("release_pages", project=pid, worker="page-002", reports={PAGE: "done"})
+            await call("finish_fixes", project=pid, worker="page-002")
+            # only the fixed region comes back, and accepting it approves the page
+            result, text = await call("start_review", project=pid, worker="critic-2")
+            assert f"{rid}: rejected: a shout: bold, bigger → now" in text and "# Pages" not in text
+            assert [x.type for x in result.content] == ["text", "image"]
+            _, text = await call("review", project=pid, worker="critic-2", rejected={})
+            assert json.loads(text) == {"approved": 1, "rejected": {}}
             _, text = await call("get_script", project=pid, source=False)
             assert "→" not in text and next(t for t in translations.values() if t) in text  # English alone
             await workflow(call, pid, list(translations))
             return {**info, "same_as_harness": same}
 
     async def workflow(call, pid: str, ids: list[str]) -> None:
-        """The coordinator's and workers' bookkeeping (#31)."""
+        """The coordinator's and workers' bookkeeping (#31, #49)."""
         a, b, c = ids[1], ids[2], ids[3]
-        # a touch-up doesn't claim; reports accumulate; reviews set the page's state
+        # a touch-up doesn't claim; something no region has is rejected on the "page"
         result, _ = await call(
             "set_translations", project=pid, page=PAGE, translations={a: "Fixed."}, worker="coordinator"
         )
         assert not result.is_error
-        _, text = await call("review_pages", project=pid, changes={PAGE: "Make it rougher."})
-        assert json.loads(text) == {"pages": {PAGE: "changes_requested"}}
         await call("update_notes", project=pid, text="r1 is a pun", page=PAGE)
-        _, text = await call("start_pages", project=pid, pages=[PAGE], worker="page-002b")
-        start = json.loads(text)
-        page = start["pages"][PAGE]
-        assert page["state"] == "in_progress" and page["reviews"][-1]["notes"] == "Make it rougher."
-        assert start["page_notes"] == {PAGE: "r1 is a pun"}
-        await call("view_page", project=pid, page=PAGE, layer="review")  # anonymous: not its look
-        result, text = await call("release_pages", project=pid, worker="page-002b", reports={PAGE: "x"})
-        assert result.is_error and 'worker="page-002b"' in text  # the refusal names the call to make
-        await call("view_page", project=pid, page=PAGE, layer="review", worker="page-002b")
-        await call("release_pages", project=pid, worker="page-002b", reports={PAGE: "rougher now"})
-        _, text = await call("get_page", project=pid, page=PAGE)
-        assert [r["text"] for r in json.loads(text)["reports"]] == ["done", "rougher now"]
+        await call("start_review", project=pid, pages=[PAGE], worker="critic-3")
+        missed = {PAGE: {"page": "The sign on the left: 'Inn'."}}
+        _, text = await call("review", project=pid, worker="critic-3", rejected=missed)
+        assert json.loads(text)["rejected"] == {PAGE: ["page"]}
+        result, text = await call("start_fixes", project=pid, worker="gone")
+        page = json.loads(text)["pages"][PAGE]
+        assert page["rejected"] == "The sign on the left: 'Inn'." and page["note"] == "r1 is a pun"
+        assert [x.type for x in result.content] == ["text", "image"]  # the page, original beside render
+        result, _ = await call("start_fixes", project=pid, worker="page-002b")
+        assert result.is_error  # the other letterer has it, until it is said to be gone
+        result, _ = await call("start_fixes", project=pid, worker="page-002b", instead_of="gone")
+        assert not result.is_error
+        result, _ = await call("finish_fixes", project=pid, worker="page-002b")
+        assert result.is_error  # nothing done and nothing said
+        await call("finish_fixes", project=pid, worker="page-002b", notes={PAGE: "no sign there"})
 
         # speaker, source, dismissal, link; counts agree between get_page and project_status
         await call("set_translations", project=pid, page=PAGE, translations={c: ""}, worker="coordinator")
@@ -237,8 +262,7 @@ def test_an_agent_translates_a_page_over_mcp(engine, tmp_path):
         _, text = await call("get_page", project=pid, page=PAGE)
         page = json.loads(text)
         assert next(r for r in page["regions"] if r["id"] == b)["ocr"] == "直した"
-        _, text = await call("project_status", project=pid)
-        entry = next(e for e in json.loads(text)["pages"] if e["page"] == PAGE)
+        (entry,) = studio.projects[pid].status()["pages"]  # what the inspector shows
         open_work = [r for r in page["regions"] if r.get("problem") or r["outcome"] == "empty"]
         assert entry["problems"] == len(open_work) and entry["dismissed"] == 1
 
@@ -277,8 +301,8 @@ def test_an_agent_translates_a_page_over_mcp(engine, tmp_path):
     assert all(r["outcome"] in ("fit", "kept_original") for r in info["regions"]), info["regions"]
     project = next(iter(studio.projects.values()))
     written(project, PAGE)
-    assert [r["text"] for r in project.meta["pages"][PAGE]["reports"]] == ["done", "rougher now"]
-    assert [a["tool"] for a in project.activity][:2] == ["open_project", "get_page"]
+    assert [r["text"] for r in project.meta["pages"][PAGE]["reports"]] == ["no sign there"]
+    assert [a["tool"] for a in project.activity][:2] == ["start_chapter", "get_page"]
     assert info["same_as_harness"]
 
 
@@ -309,14 +333,10 @@ def test_a_long_strip_is_worked_section_by_section(engine, tmp_path):
                 assert not result.is_error, text
                 return result, text
 
-            _, text = await call("open_project", folder=str(folder))
-            pid = json.loads(text)["project"]
-            await call("draft", project=pid)
-            _, text = await call("project_status", project=pid, wait_seconds=600)
+            _, text = await call("start_chapter", folder=str(folder))
             status = json.loads(text)
-            sections = [p["page"] for p in status["pages"]]
-            assert sections == ["strip.png#1", "strip.png#2"], status
-            assert all(p["draft"] == "drafted" for p in status["pages"])
+            pid, sections = status["project"], status["page_names"]
+            assert sections == ["strip.png#1", "strip.png#2"] and "still_drafting" not in status, status
             out = Path(status["output"])
             stitched = out / "strip_translated.png"
             before = np.asarray(Image.open(stitched).convert("RGBA"))
@@ -340,9 +360,8 @@ def test_a_long_strip_is_worked_section_by_section(engine, tmp_path):
             assert "Hey!" in text and "strip.png#1" in text
 
             # redrafting a section redrafts its strip; the export has the strip as one page
-            await call("draft", project=pid, pages=["strip.png#1"], redo=True)
-            _, text = await call("project_status", project=pid, wait_seconds=600)
-            assert [p["page"] for p in json.loads(text)["pages"]] == sections
+            _, text = await call("redraft", project=pid, pages=["strip.png#1"])
+            assert json.loads(text)["to translate"] == 2 and project.pages == sections
             _, text = await call("export_project", project=pid, cbz=True)
             with zipfile.ZipFile(json.loads(text)["cbz"]) as z:
                 assert z.namelist() == ["0001_strip.png"]

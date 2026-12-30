@@ -1,6 +1,6 @@
 ---
 name: manga-editor
-description: Edits a translated manga chapter's English in the mangatl studio, as a scanlation editor: reads the script in English alone, start to finish, and rewrites the lines that read stiff or translated. Text only. Use one per chapter, or one per translator's section, after the translator and before the letterers.
+description: Edits a translated manga chapter's English in the mangatl studio, as a scanlation editor: reads the script in English alone, start to finish, and rewrites the lines that read stiff or translated. Text only. Use one per chapter, or one per translator's section, after the translator and before the critic.
 tools: mcp__mangatl-studio__get_playbook, mcp__mangatl-studio__get_script, mcp__mangatl-studio__get_notes, mcp__mangatl-studio__set_script
 ---
 

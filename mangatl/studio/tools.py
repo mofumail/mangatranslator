@@ -27,12 +27,14 @@ from mcp_types import ToolAnnotations
 
 from mangatl.studio.book import StudioError
 from mangatl.studio.images import (
+    MAX_VIEW_REGIONS,
+    boxes_view,
+    closeups,
     contact_sheet,
     encode,
     fit,
     font_samples,
     overlay,
-    regions_view,
     review_image,
 )
 from mangatl.studio.report import SENT, STATIC, agent_page, agent_region
@@ -42,9 +44,9 @@ if TYPE_CHECKING:
     from mangatl.studio.workspace import Studio, StudioProject
 
 PLAYBOOK = (Path(__file__).parent / "playbook.md").read_text()
-# Each role reads its own steps and the guidelines it uses (the coordinator: all of it)
+# Each role reads its own steps and the guidelines it uses
 ROLE_SECTIONS = {
-    "coordinator": None,
+    "coordinator": ("Coordinator",),
     "translator": (
         "Translator",
         "Natural English",
@@ -53,6 +55,7 @@ ROLE_SECTIONS = {
         "Limits of this version",
     ),
     "editor": ("Editor", "Natural English", "Writing for the bubble"),
+    "critic": ("Critic",),
     "letterer": (
         "Letterer",
         "Writing for the bubble",
@@ -63,11 +66,13 @@ ROLE_SECTIONS = {
 }
 
 INSTRUCTIONS = """\
-Manga translation studio: it detects the text on manga pages, removes it from the art and reads the \
-Japanese; agents write the English and letter it, as a scanlation team: a coordinator, one \
-translator for the whole chapter, an editor for its English, letterers for batches of pages. Call \
-get_playbook first with your role ("coordinator", "translator", "editor" or "letterer") and follow \
-it. Tools that change a page need `worker`: a name for whoever calls."""
+Manga translation studio: it detects the text on manga pages, removes it from the art, reads the \
+Japanese and letters the English; agents write that English and correct the lettering where a critic \
+rejects it: a coordinator, one translator for the whole chapter, an editor, a critic, letterers. \
+Call get_playbook first with your role and follow it. Tools that change a page need `worker`: a \
+name for whoever calls."""
+
+MAX_WAIT_S = 600  # the longest a call waits for a draft
 
 TOOLS: list[tuple[Callable, bool]] = []  # the tools on a project, and whether they only read
 
@@ -88,8 +93,6 @@ def reader(fn: Callable) -> Callable:
 
 def playbook(role: str) -> str:
     keep = ROLE_SECTIONS[role]
-    if keep is None:
-        return PLAYBOOK
     head, *sections = re.split(r"(?m)^## ", PLAYBOOK)
     return "\n".join(
         [head.strip(), "", *("## " + s for s in sections if s.split("\n", 1)[0].strip() in keep)]
@@ -98,41 +101,66 @@ def playbook(role: str) -> str:
 
 # --- drafting -------------------------------------------------------------------------------------
 @tool
-def draft(
-    project: StudioProject, pages: list[str] | None = None, redo: bool = False, worker: str = "coordinator"
-):
-    """Start drafting pages in the background: detect the text, remove it from the art, read it
-    (OCR) and size the lettering. Default: every page not yet drafted; `redo` drafts them again
-    (discarding their translations). Follow with project_status(wait_seconds=...)."""
-    project.start_draft(pages, redo)
-    return {**project.status(), "summary": "draft started"}
+def redraft(project: StudioProject, pages: list[str], worker: str = "coordinator"):
+    """Draft pages again: one whose draft ended in an error, or to start it over (its translations
+    are discarded). Waits up to 10 minutes; returns the chapter's progress."""
+    project.wait_draft(MAX_WAIT_S)
+    if project.job and project.job.active:  # one draft at a time: a second is not started
+        raise StudioError("the chapter is still drafting: project_status(wait_seconds=600) first")
+    project.start_draft(pages, redo=True)
+    project.wait_draft(MAX_WAIT_S)
+    return {**project.progress(), "summary": f"drafted {', '.join(pages)} again"}
 
 
 @reader
 def project_status(project: StudioProject, wait_seconds: int = 0):
-    """Each page's draft state, regions, translated, problems, claim and reports.
+    """How far the chapter is: pages by state (to translate, to review, rejected, approved, left to
+    the user after two rounds of fixes), rejected regions, who works on what, draft errors.
     `wait_seconds` (up to 600) first waits for a running draft to finish."""
-    project.wait_draft(min(wait_seconds, 600))
-    return project.status()
+    project.wait_draft(min(wait_seconds, MAX_WAIT_S))
+    return project.progress()
 
 
-# --- a letterer's pages ---------------------------------------------------------------------------
+# --- the critic and the letterers -----------------------------------------------------------------
 @tool
-def start_pages(project: StudioProject, pages: list[str], worker: str, take_over: bool = False):
-    """A letterer's start: claim a batch of pages (all or none) and get the notes for letterers
-    and these pages' notes, the style sheet's presets, and each page's regions (reading order,
-    translation, outcome, measurements), reviews and reports. Claims lapse after 15 minutes
-    without a call by the worker. take_over: replace another worker's claim, once that worker
-    has returned."""
-    return {**project.start(pages, worker, take_over), "summary": f"started {', '.join(pages)}"}
+def start_review(project: StudioProject, worker: str, pages: list[str] | None = None, instead_of: str = ""):
+    """The critic's pages, all it needs in one result: the notes, the English in reading order with
+    what the studio measured (`!!`), and the rendered pages, three to an image (red: a problem,
+    orange: a hint). Of pages a letterer fixed: only the regions that were rejected, close up.
+    Default: up to 36 pages that wait for a review. instead_of: a critic that returned without a
+    verdict, whose pages these are."""
+    text, images = project.start_review(pages, worker, instead_of)
+    return text, *images
 
 
 @tool
-def release_pages(project: StudioProject, worker: str, reports: dict[str, str]):
-    """Release your pages when done, {page: report}: per page what you decided, every wording
-    change, and what you couldn't fix (missed text, bad cleaning). Kept with the pages."""
-    project.release(reports, worker)
-    return {"released": list(reports), "summary": f"released {', '.join(reports)}"}
+def review(project: StudioProject, worker: str, rejected: dict[str, dict[str, str]]):
+    """The critic's verdict on all the pages of its start_review: {page: {region: what to change}},
+    only what has to change; "page" instead of a region for something no region has (Japanese the
+    studio missed: say where, and its English). Everything else is accepted, and a page with nothing
+    rejected is approved ({}: all of them). The studio adds what is plainly wrong."""
+    out = project.judge(rejected, worker)
+    count = sum(len(regions) for regions in out["rejected"].values())
+    return {**out, "summary": f"approved {out['approved']} pages, rejected {count} regions"}
+
+
+@tool
+def start_fixes(project: StudioProject, worker: str, instead_of: str = ""):
+    """A letterer's batch, all it needs in one result: up to 24 rejected regions on pages nobody
+    else has, each with why it was rejected, its text and measurements, and the original beside the
+    render, close up; with the notes and the presets. instead_of: a letterer that returned without
+    finish_fixes, whose pages these are."""
+    out, images = project.start_fixes(worker, instead_of)
+    count = sum(len(page["regions"]) for page in out["pages"].values())
+    return {**out, "summary": f"{count} rejected regions on {', '.join(out['pages'])}"}, *images
+
+
+@tool
+def finish_fixes(project: StudioProject, worker: str, notes: dict[str, str] | None = None):
+    """Hand your pages back to the critic. notes, {page: text}, only where there is something to
+    say: wording you changed, a rejected region you left as it was and why, what you couldn't fix."""
+    pages = project.finish_fixes(notes or {}, worker)
+    return {"handed_back": pages, "summary": f"handed back {', '.join(pages)}"}
 
 
 # --- looking --------------------------------------------------------------------------------------
@@ -155,10 +183,9 @@ def view_page(
     """The page as an image. layer: "original", "cleaned" (text removed, nothing drawn),
     "rendered", or "review" (original beside rendered at a reviewing size: every region boxed
     on the original, the ones that need a look on the rendered side: red problem, orange hint,
-    blue untranslated; overlay_regions and max_side don't apply). overlay_regions: each region's box, reading order and id,
-    coloured by outcome (green fit, orange too small, red doesn't fit, blue untranslated,
-    purple original kept), and a ruler in page pixels. A letterer passes its `worker`: its look
-    since its last change is what lets release_pages release the page."""
+    blue untranslated; overlay_regions and max_side don't apply). overlay_regions: each region's box,
+    reading order and id, coloured by outcome (green fit, orange too small, red doesn't fit, blue
+    untranslated, purple original kept), and a ruler in page pixels."""
     if layer == "review":
         image, flags = review_image(project, page)
         return {"page": page, **flags}, image
@@ -181,7 +208,7 @@ def view_pages(
     per_image: int = 12,
     worker: str = "",
 ):
-    """The chapter (or `pages`) side by side, all in one result, each region boxed with its id.
+    """The chapter (or `pages`) side by side, all in one result, each region marked with its id.
     per_image: 12 (thumbnails: the layout at a glance) or 3 (big enough to read faces and
     follow the action, as a translator reads the raws). The text is in get_script."""
     return tuple(contact_sheet(project, pages or project.pages, layer, per_image))
@@ -197,11 +224,16 @@ def view_regions(
     boxes: bool = False,
     worker: str = "",
 ):
-    """Up to 8 regions close up in one image, one row each, every row showing `layers` side by
-    side ("original", "cleaned", "rendered"; default original and rendered), plus their data.
+    """Up to 8 regions close up in one image, each showing `layers` side by side ("original",
+    "cleaned", "rendered"; default original and rendered), plus their data.
     zoom: 0.5-3; boxes: the region's box (blue) and where its text landed (green)."""
-    image, data = regions_view(project, page, regions, layers or ("original", "rendered"), zoom, boxes)
-    return [agent_region(r) for r in data], image
+    by_id = {r["id"]: r for r in project.page_info(page)["regions"]}
+    if unknown := [rid for rid in regions if rid not in by_id]:
+        raise StudioError(f"no region {unknown} on {page}; regions: {list(by_id)}")
+    if not 0 < len(regions) <= MAX_VIEW_REGIONS:
+        raise StudioError(f"name 1 to {MAX_VIEW_REGIONS} regions")
+    images = closeups(project, [(page, r) for r in regions], layers or ("original", "rendered"), zoom, boxes)
+    return [agent_region(by_id[r]) for r in regions], *images
 
 
 # --- the text and its lettering -------------------------------------------------------------------
@@ -215,7 +247,8 @@ def set_translations(
     speakers: dict[str, str] | None = None,
 ):
     """Set translations {region_id: text} and/or styles and speakers, and re-render. Returns the
-    changed regions and which others are untranslated or have problems. Text may use \\n line
+    changed regions, close up as they are now, and which others are untranslated or plainly wrong.
+    Text may use \\n line
     breaks, *italic*, **bold**, ***bold italic***; "" leaves the region blank.
     speakers: {region_id: who says it}.
     styles: {region_id: style}, merged into the region's style (a field set to null clears it;
@@ -236,7 +269,8 @@ def set_translations(
     Refuses a page another worker holds."""
     info = project.edit(page, worker, translations=translations, styles=styles, speakers=speakers)
     summary = f"{len(info['regions'])} regions; {len(info['problems'])} problems on the page"
-    return {**agent_page(info, drop=STATIC + SENT), "summary": summary}
+    shown = closeups(project, [(page, r["id"]) for r in info["regions"]], ("rendered",))
+    return {**agent_page(info, drop=STATIC + SENT), "summary": summary}, *shown
 
 
 @tool
@@ -255,13 +289,16 @@ def fix_regions(
     box, a fragment, is replaced); split: {region_id: [box, box, ...]}
     one text-on-art region that holds several texts; merge: [[region ids]] text-on-art
     regions that are one text; clean: boxes around leftover lettering to erase. One render;
-    returns the new regions, the replaced ones' source and translation, and per cleaned box
-    the share of its pixels that changed."""
+    returns the new regions, the replaced ones' source and translation, per cleaned box the
+    share of its pixels that changed, and all of these close up as they are now."""
     info = project.fix_regions(page, worker, add=add, split=split, merge=merge, clean=clean)
     out = {**agent_page(info), **{k: info[k] for k in ("replaced", "cleaned") if info[k]}}
     done = sum(1 for c in info["cleaned"] if c["changed"])
     out["summary"] = f"{len(info['regions'])} new regions; {done}/{len(info['cleaned'])} boxes cleaned"
-    return out
+    shown = closeups(project, [(page, r["id"]) for r in info["regions"]])
+    if clean:
+        shown.append(boxes_view(project, page, clean))
+    return out, *shown
 
 
 @reader
@@ -335,7 +372,7 @@ def get_script(
     a bubble at full size; `~N/W`: a narrow one, its longest word about W letters) and its
     problem if any. `speaker`: only that character's lines.
     source=False: the English alone (problems: only lines that don't fit)."""
-    return project.script(pages, speaker, budgets=True, source=source)
+    return project.script(pages, speaker, True, source, flags="problems" if source else "words")
 
 
 @tool
@@ -343,10 +380,10 @@ def set_script(project: StudioProject, pages: dict[str, dict[str, Any]], worker:
     """The translator's pass over several pages: {page: {"order": [every region id, in reading
     order], "regions": {region_id: {"source" | "dismissed" | "speaker": ...}}, "links":
     [[region ids of one sentence split across bubbles, in reading order], ...] (a group of one
-    unlinks), "translations": {region_id: text}, "speakers": {region_id: name}}}, all
-    optional. Each page is rendered once; returns per page only what the words still need
-    (untranslated regions, lines that don't fit) and, when you set links, the page's linked
-    groups."""
+    unlinks), "translations": {region_id: text}, "speakers": {region_id: name}, "styles":
+    {region_id: {"preset": name}}}}, all optional. Each page is rendered once; returns per page
+    only what the words still need (untranslated regions, lines that don't fit) and, when you set
+    links, the page's linked groups."""
     return {**project.set_script(pages, worker), "summary": f"script for {len(pages)} pages"}
 
 
@@ -390,8 +427,7 @@ def set_glossary(
 def check_consistency(project: StudioProject, worker: str = ""):
     """The consistency pass's findings: glossary terms whose English is missing where the source
     has them, variants of a chosen English (e.g. plural or misspelt names), honorifics left in
-    the translations, how many lines each speaker has and bubbles without a speaker, open
-    problems."""
+    the translations, how many lines each speaker has and bubbles without a speaker."""
     return project.check_consistency()
 
 
@@ -403,24 +439,10 @@ def region_history(project: StudioProject, page: str, region: str, worker: str =
 
 
 @tool
-def review_pages(
-    project: StudioProject,
-    approved: list[str] | None = None,
-    changes: dict[str, str] | None = None,
-    worker: str = "coordinator",
-):
-    """The coordinator's verdicts, any number of pages in one call: `approved` pages, and
-    `changes` {page: what to change} (the next worker on the page gets it from start_pages)."""
-    approved, changes = approved or [], changes or {}
-    states = project.review(approved, changes, worker)
-    return {"pages": states, "summary": f"approved {len(approved)}, changes {len(changes)}"}
-
-
-@tool
 def export_project(project: StudioProject, cbz: bool = False, worker: str = "coordinator"):
     """Finish: write the chapter script (script.md) and, with cbz, a .cbz of the rendered
-    pages; returns where they are and what is still unresolved (problems, pages not approved,
-    claims)."""
+    pages; returns where they are and what is still unresolved (what the critic rejected and
+    nobody fixed, pages it didn't approve, claims)."""
     out = project.export(cbz)
     return {**out, "summary": f"exported; {len(out['unresolved'])} unresolved"}
 
@@ -450,7 +472,8 @@ def _on_project(studio: Studio, fn: Callable) -> Callable:
         except StudioError as e:
             raise ToolError(str(e)) from e
         worker = args.get("worker")
-        page = args.get("page") or next(iter(args.get("pages") or args.get("reports") or ()), None)
+        several = args.get("pages") or args.get("rejected") or args.get("notes") or ()
+        page = args.get("page") or next(iter(several), None)
         try:
             result = fn(**{**args, "project": project})
         except Exception as e:
@@ -458,7 +481,8 @@ def _on_project(studio: Studio, fn: Callable) -> Callable:
             if worker is not None:
                 project.log(worker, fn.__name__, page, False, error, since)
             raise ToolError(error) from e
-        summary = result.pop("summary", "") if isinstance(result, dict) else ""
+        data = result[0] if isinstance(result, tuple) else result
+        summary = data.pop("summary", "") if isinstance(data, dict) else ""
         if worker is not None:
             project.log(worker, fn.__name__, page, True, summary, since)
             project.renew(worker)
@@ -488,23 +512,28 @@ def build(studio: Studio) -> MCPServer:
 
     @reads
     def get_playbook(role: str = "coordinator") -> str:
-        """The workflow and the guidelines. Read it first. role: "coordinator" (all of it),
-        "translator", "editor" or "letterer" (that role's steps and the guidelines it uses)."""
+        """Your role's steps and the guidelines it uses. Read it first. role: "coordinator",
+        "translator", "editor", "critic" or "letterer"."""
         if role not in ROLE_SECTIONS:
             raise ToolError(f"role is one of {sorted(ROLE_SECTIONS)}")
         return playbook(role)
 
     @edits
-    def open_project(folder: str, worker: str = "coordinator") -> str:
-        """Open a folder of page images (jpg/png/webp, subfolders included) as a project. Returns
-        the project id that every other tool takes, and its pages. Opening it again is harmless."""
+    def start_chapter(folder: str, wait_seconds: int = MAX_WAIT_S, worker: str = "coordinator") -> str:
+        """Open a folder of page images (jpg/png/webp, subfolders included) and draft its pages:
+        detect the text, remove it from the art, read it (OCR) and size the lettering. Waits for the
+        draft (up to 600 seconds; `still_drafting` in the result: project_status(wait_seconds=600)
+        for the rest). Returns the project id that every other tool takes, the pages' names and the
+        chapter's progress. Calling it again is harmless: only pages not drafted yet are."""
         since = time.time()
         try:
             p = studio.open(folder)
         except StudioError as e:
             raise ToolError(str(e)) from e
-        p.log(worker, "open_project", None, True, f"{len(p.pages)} pages", since)
-        return _content(p.status())
+        p.start_draft(None, redo=False)
+        p.wait_draft(min(wait_seconds, MAX_WAIT_S))
+        p.log(worker, "start_chapter", None, True, f"{len(p.pages)} pages", since)
+        return _content({**p.progress(), "page_names": p.pages})
 
     @reads
     def list_projects() -> str:
@@ -529,8 +558,8 @@ def build(studio: Studio) -> MCPServer:
         """Translate a folder of manga pages with the studio."""
         return (
             f"Translate the manga pages in {folder} with the studio's tools. You are the coordinator; "
-            "this is the playbook (the coordinator's get_playbook: you have it, don't fetch it again).\n\n"
-            f"{PLAYBOOK}"
+            "this is your playbook (you have it, don't fetch it again).\n\n"
+            f"{playbook('coordinator')}"
         )
 
     return mcp

@@ -14,23 +14,24 @@ from PIL import Image
 
 from mangatl.clean.bubbles import find_paper
 from mangatl.clean.outside_text import paint_fill
-from mangatl.common.boxes import Box, center
+from mangatl.common.boxes import Box, center, share_in
 from mangatl.common.images import components, to_bgr, to_gray
 from mangatl.common.log import log_message
 from mangatl.pipeline.work import WorkPage
 from mangatl.project.model import Color, Page, Region
-from mangatl.typeset.draw import draw
+from mangatl.typeset.draw import draw, ink, leaves, touches
 from mangatl.typeset.draw import measure as measure_text
 from mangatl.typeset.fonts import drawable
 from mangatl.typeset.layout import Layout, Setting, lay_out, safe_area
 from mangatl.typeset.sfx_labels import draw_labels, sfx_label
 from mangatl.typeset.shaping import font_pack
-from mangatl.typeset.style import LetterStyle, resolve, rgb, styled_text
+from mangatl.typeset.style import SMALL_TEXT, LetterStyle, resolve, rgb, styled_text
 
 # Font sizes on a 1 MP page, scaled to the page's size: (smallest, biggest), and the bounds of both
 BUBBLE_SIZES, BUBBLE_BOUNDS = (8, 32), (4, 256, 384)
 ART_SIZES, ART_BOUNDS = (10, 64), (4, 512, 640)
 PADDING = 4.0  # px on a 1 MP page, from the text to the edge of its area
+TIGHT_PADDING = 1.0  # ...in a bubble where it comes out small otherwise (typesetting.tighten_narrow)
 FALLBACK_PADDING = 0.08  # ...in a bubble whose mask leaves no room: a share of its box
 OUTLINE_RATIO = 0.15  # of the font size, for text on the art and in bubbles it shows through
 
@@ -54,6 +55,7 @@ MIN_EMPHASIS_PARTS = 3  # a lone "..." or "!!" is a few strokes: its size says n
 GROW_UNDERFILLED, GROW_TARGET_FILL, GROW_MAX = 0.2, 0.3, 1.5
 GROW_MAX_LETTERS = 12
 
+IN_PANEL = 0.95  # lettering this much inside a panel belongs in it (a sound effect may cross borders)
 USABLE_MASK = 0.35  # a mask covering less of its bubble's box than this doesn't show its outline
 ROTATED_FRAME_HEIGHTS = (0.25, 0.5, 1.0)  # shares of the largest frame's height, flattest first
 # a rotated frame that breaks the text into one more line must letter it this much bigger
@@ -166,7 +168,7 @@ class _Fitted:
 
 
 def _style(w: WorkPage, r: Region) -> LetterStyle:
-    return resolve(r.style, w.config.typesetting.presets, r.kind)
+    return resolve(r.style, w.config.typesetting.presets, r.kind, r.speaker)
 
 
 def _setting(w: WorkPage, r: Region, style: LetterStyle, sizes: tuple[int, int], sized: bool) -> Setting:
@@ -212,9 +214,23 @@ def _inset(area: Box, padding: float) -> dict[str, Any]:
 
 
 def _in_bubble(w: WorkPage, r: Region) -> _Fitted | None:
-    """The translation fitted in its bubble, sized to its own lettering (size_cap); below the
-    smallest size when it doesn't fit otherwise (tall, narrow bubbles, often after an OCR misread)."""
+    """The translation fitted in its bubble; closer to the outline when it comes out small otherwise
+    (tall, narrow bubbles), as a letterer would (typesetting.tighten_narrow)."""
     style = _style(w, r)
+    fit = _with_margin(w, r, style)
+    if not w.config.typesetting.tighten_narrow or style.padding is not None or style.box:
+        return fit
+    if fit and fit.layout.size >= SMALL_TEXT * fit.outcome["max_font"]:
+        return fit
+    closer = _with_margin(w, r, style.model_copy(update={"padding": TIGHT_PADDING * w.scale}))
+    if closer is None or closer.outcome.get("crosses"):
+        return fit
+    return closer if fit is None or closer.layout.size > fit.layout.size else fit
+
+
+def _with_margin(w: WorkPage, r: Region, style: LetterStyle) -> _Fitted | None:
+    """The translation fitted in its bubble at the style's margin, sized to its own lettering
+    (size_cap); below the smallest size when it doesn't fit otherwise (often after an OCR misread)."""
     sized = bool(style.size or style.scale)
     cap = size_cap(w.page, r, style)
     s = _setting(w, r, style, (_sizes(BUBBLE_SIZES, BUBBLE_BOUNDS, w.scale)[0], cap), sized)
@@ -309,6 +325,8 @@ def _on_art(w: WorkPage, r: Region) -> _Fitted | None:
     smallest, biggest = _sizes(ART_SIZES, ART_BOUNDS, w.scale)
     sized = bool(style.size or style.scale)
     cap = max(1, round(style.size or biggest * (style.scale or 1.0))) if sized else biggest
+    if r.speaker:  # speech: at the dialogue's size
+        cap = size_cap(w.page, r, style)
     s = _setting(w, r, style, (smallest, cap), sized)
     s.color = rgb(style.color) or r.art.text_color[:3]  # type: ignore[assignment]
     padding = _padding(w, style)
@@ -401,6 +419,7 @@ def render(w: WorkPage) -> tuple[Image.Image, dict[str, dict]]:
         if outcome is None:
             fit = fitted[r.id] if r.art else _in_bubble(w, r)
             if fit:
+                fitted[r.id] = fit
                 draw(image, fit.setting, fit.layout)
                 outcomes[r.id] = fit.outcome
                 continue
@@ -415,4 +434,31 @@ def render(w: WorkPage) -> tuple[Image.Image, dict[str, dict]]:
         beside = [(r.bbox, label) for r in w.regions if (label := labels.get(r.id))]
         taken = [r.bbox for r in w.regions if not labels.get(r.id)]
         draw_labels(image, beside, taken, ts.outside.font, size)
+    for region_id, wrong in _misplaced(w, fitted).items():
+        outcomes[region_id].update(wrong)
     return image, outcomes
+
+
+def _misplaced(w: WorkPage, fitted: dict[str, _Fitted | None]) -> dict[str, dict]:
+    """What is wrong with where text on the art landed, per region: the texts whose letters it
+    `covers`, whether it runs `off_page`, or `off_panel`: out of the panel the source is in."""
+    inks = {region_id: ink(fit.setting, fit.layout) for region_id, fit in fitted.items() if fit}
+    page = (0, 0, *w.image.size)
+    found: dict[str, dict] = {}
+    earlier: list[str] = []  # of two texts on the art that touch, the later one says so
+    for r in w.regions:
+        if not r.art or not (path := inks.get(r.id)):
+            continue
+        others = [other.id for other in w.regions if not other.art and other.id in inks] + earlier
+        earlier.append(r.id)
+        wrong: dict[str, Any] = {}
+        if covered := [other for other in others if touches(path, inks[other])]:
+            wrong["covers"] = covered
+        panel = w.page.panels[r.panel] if r.panel is not None else page
+        if leaves(path, w.image.size, page):
+            wrong["off_page"] = True
+        elif share_in(r.art.detected, panel) >= IN_PANEL and leaves(path, w.image.size, panel):
+            wrong["off_panel"] = True
+        if wrong:
+            found[r.id] = wrong
+    return found

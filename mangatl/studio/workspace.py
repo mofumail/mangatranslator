@@ -18,7 +18,7 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import cv2
 import numpy as np
@@ -36,27 +36,34 @@ from mangatl.pipeline.work import WorkPage, load, save
 from mangatl.project.model import Region
 from mangatl.project.store import open_project
 from mangatl.settings import Settings
-from mangatl.studio.book import Book, StudioError
-from mangatl.studio.images import LAYERS, crop_around, side_by_side
+from mangatl.studio.book import FIX_ROUNDS, WHOLE_PAGE, Book, StudioError
+from mangatl.studio.images import LAYERS, closeups, contact_sheet, crop_around, review_image, side_by_side
 from mangatl.studio.report import (
-    agent_page,
+    agent_region,
     consistency,
+    fixed_page,
     hint_of,
     longest_word,
+    plainly_wrong,
     problem_of,
     script_page,
     words_left,
 )
 from mangatl.typeset.fonts import font_packs
 from mangatl.typeset.page import line_width, measure, render, size_cap, source_ratio
-from mangatl.typeset.style import LetterStyle, resolve
+from mangatl.typeset.style import LetterStyle, default_preset, resolve
 
 WORK_CACHE = 8  # stored pages kept loaded (a page's images and masks)
 MAX_PREVIEWS = 4
+MAX_REVIEW_PAGES = 36  # what one critic judges: twelve images
+MAX_FIXES = 24  # rejected regions in one letterer's batch
 TAKEN_OVER = 0.6  # a text-on-art region this much inside an added box is replaced by it
 REGION_FIELDS = {"speaker", "source", "dismissed", "link"}  # what annotate_regions sets
 SCRIPT_FIELDS = {"order", "regions", "links", "translations", "speakers", "styles"}
 SCRIPT_REGION_FIELDS = REGION_FIELDS - {"link"}  # set_script links sentences with `links`
+
+# What a render says of a region that only its problem and hint tell an agent
+FLAGS = {"rewrapped", "auto_font", "crosses", "covers", "off_page", "off_panel"}
 
 # About how many characters a bubble holds at its size cap: k * width * height / cap^2 (run 3:
 # text that fitted at its cap had a median of 0.43; bubble shape matters as much as length)
@@ -106,7 +113,7 @@ class Studio:
     def get(self, project_id: str) -> StudioProject:
         if project_id not in self.projects:
             raise StudioError(
-                f"no open project {project_id!r}; open ones: {sorted(self.projects)} (open_project first)"
+                f"no open project {project_id!r}; open ones: {sorted(self.projects)} (start_chapter first)"
             )
         return self.projects[project_id]
 
@@ -234,7 +241,7 @@ class StudioProject(Book):
         return self._summarized(page_id)
 
     def _summarized(self, page_id: str) -> dict:
-        """The page's info, its counts noted for project_status."""
+        """The page's info, its counts noted for the chapter's progress."""
         info = self.page_info(page_id)
         with self.lock:
             self.page(page_id)["summary"] = {
@@ -295,6 +302,7 @@ class StudioProject(Book):
             }
             kinds = [kind for kind, given in done.items() if given]
             info = self._commit(w, f"{kinds[0] if len(kinds) == 1 else 'script'} by {worker}")
+            self.edited(page_id, list(changed))
         return info if order or links else _only(info, changed)
 
     def set_script(self, pages: dict[str, dict], worker: str) -> dict:
@@ -404,6 +412,7 @@ class StudioProject(Book):
             done = {"added": added, "split": split, "merged": merge, "cleaned": cleans}
             what = ", ".join(f"{len(v)} {k}" for k, v in done.items() if v)
             info = self._commit(w, f"regions {what} by {worker}")
+            self.edited(page_id, used)
         return {**_only(info, new), "replaced": replaced, "cleaned": cleaned}
 
     def preview(self, page_id: str, region_id: str, variants: list[dict]) -> tuple[Image.Image, list[dict]]:
@@ -429,9 +438,9 @@ class StudioProject(Book):
                 image, outcomes = render(replace(w, page=page))
                 o = outcomes[region_id]
                 tried = {"translation": r.translation, "kind": r.kind, **o}
-                problem = problem_of(tried, bool(o.get("rewrapped")), bool(o.get("crosses")))
-                measured = {k: v for k, v in o.items() if k not in ("rewrapped", "crosses", "auto_font")}
-                hint = hint_of(tried, o.get("auto_font"), bool(problem))
+                problem = problem_of(tried, o)
+                measured = {k: v for k, v in o.items() if k not in FLAGS}
+                hint = hint_of(tried, o, bool(problem))
                 results.append({"variant": n, **measured, "problem": problem, "hint": hint})
                 shown = [r.bbox, o.get("text_box"), r.style and r.style.box]
                 crops.append(crop_around(image, [b for b in shown if b]))
@@ -507,23 +516,145 @@ class StudioProject(Book):
             "reports": page.get("reports") or [],
         }
 
-    def start(self, pages: list[str], worker: str, take_over: bool = False) -> dict:
-        """Claim a batch of pages for a letterer (all or none) and return what it needs: the notes
-        for letterers and these pages' notes, the style sheet's presets, and each page (regions
-        with their translations, reviews, reports)."""
-        if not pages:
-            raise StudioError("give the pages to work on")
-        for page_id in pages:
-            self.drafted(page_id)
-        taken = self.claim(pages, worker, take_over)
-        out: dict[str, Any] = {"worker": worker, "notes": self.notes() or "(no notes yet)"}
-        if notes := {p: n for p, n in self.page_notes().items() if p in pages}:
-            out["page_notes"] = notes
+    # ------------------------------------------------------------------ the critic and the letterers
+    def start_review(
+        self, pages: list[str] | None, worker: str, instead_of: str = ""
+    ) -> tuple[str, list[Image.Image]]:
+        """What the critic judges, in one go: the notes, the English of the pages with what the
+        studio measured, and the rendered pages, three to an image; of pages a letterer fixed, only
+        the regions it had rejected, close up. The pages are its own until its verdict (review).
+        Default: every translated page nobody has judged since its last fixes."""
+        if instead_of:
+            self.let_go(instead_of)
+        with self.lock:
+            waiting = [
+                p
+                for p in self.pages
+                if self.is_drafted(p)
+                and self.page(p).get("state") not in ("approved", "rejected")
+                and self._written(p)
+                and self.claimed_by(p) in (None, worker)
+            ]
+            chosen = pages or waiting[:MAX_REVIEW_PAGES]
+            if not chosen:
+                raise StudioError("no page waits for a review")
+            for page_id in chosen:
+                self.drafted(page_id)
+            self.claim(chosen, worker)
+        with self.handing_out(worker):
+            return self._review_of(chosen, len(set(waiting) - set(chosen)))
+
+    def _review_of(self, chosen: list[str], left: int) -> tuple[str, list[Image.Image]]:
+        whole, fixed, close = [], [], []
+        for page_id in chosen:
+            page, info = self.page(page_id), self.page_info(page_id)
+            rejected, ids = page.get("rejected") or {}, {r["id"] for r in info["regions"]}
+            note = (page.get("reports") or [{}])[-1].get("text")
+            again = page.get("state") == "fixed"
+            if again:
+                fixed += fixed_page(info, rejected, note)
+            if again and rejected.keys() <= ids:
+                close += [(page_id, rid) for rid in rejected]
+            else:
+                whole.append(page_id)
+        script = self.script(whole, source=False, flags="all") if whole else ""
+        text = [f"# Notes\n{self.notes() or '(none)'}"] if whole else []
+        text += [f"# Pages\n{script}"] if whole else []
+        text += ["# Fixed since you rejected them\n" + "\n".join(fixed)] if fixed else []
+        text += [f"({left} more pages wait for a review)"] if left else []
+        sheets = contact_sheet(self, whole, "rendered", per_image=3) if whole else []
+        return "\n\n".join(text), [*sheets, *closeups(self, close)]
+
+    def _written(self, page_id: str) -> bool:
+        """Whether the page has its English (or no text at all)."""
+        summary = self.page(page_id).get("summary") or {}
+        return bool(summary.get("translated") or not summary.get("regions_total"))
+
+    def judge(self, rejected: dict[str, dict[str, str]], worker: str) -> dict:
+        """The critic's verdict (Book.review). On a page's first one, regions that measure as plainly
+        wrong are rejected with it when the critic doesn't name them."""
+        verdict = {page_id: dict(regions) for page_id, regions in rejected.items()}
+        added = defaultdict(dict)
+        for page_id in self.held(worker):
+            info = self.page_info(page_id)
+            ids = [r["id"] for r in info["regions"]]
+            if unknown := sorted(set(verdict.get(page_id, {})) - {*ids, WHOLE_PAGE}):
+                raise StudioError(f"no region {unknown} on {page_id}; its regions: {ids}, or {WHOLE_PAGE!r}")
+            for rid, problem in info["problems"].items() if not self.page(page_id).get("rounds") else ():
+                if rid not in verdict.get(page_id, {}) and (wrong := plainly_wrong(problem)):
+                    added[page_id][rid] = verdict.setdefault(page_id, {})[rid] = wrong
+        states = self.review(verdict, worker)
+        out: dict[str, Any] = {"approved": sum(s == "approved" for s in states.values())}
+        out["rejected"] = {p: list(regions) for p, regions in verdict.items() if regions}
+        return {**out, "added_by_the_studio": dict(added)} if added else out
+
+    def start_fixes(self, worker: str, instead_of: str = "") -> tuple[dict, list[Image.Image]]:
+        """A letterer's batch of rejected regions, in one go: why each was, what it is and measures,
+        and the original beside the render, close up (the whole page where the critic rejected
+        something no region has). The pages are the worker's until finish_fixes."""
+        if instead_of:
+            self.let_go(instead_of)
+        with self.lock:
+            batch = [p for p in self.held(worker) if self.page(p).get("state") == "rejected"]
+            waiting, size = self.to_fix(), 0
+            if not batch:
+                for page_id, regions in waiting.items():
+                    if batch and size + len(regions) > MAX_FIXES:
+                        break
+                    batch.append(page_id)
+                    size += len(regions)
+            if not batch:
+                raise StudioError("nothing is rejected, or other workers have it")
+            self.claim(batch, worker)  # in one step with the choice: letterers start at the same time
+        others = sum(len(regions) for page_id, regions in waiting.items() if page_id not in batch)
+        with self.handing_out(worker):
+            out, images = self._fixes(batch)
+        return {**out, **({"left_for_other_letterers": others} if others else {})}, images
+
+    def _fixes(self, batch: list[str]) -> tuple[dict, list[Image.Image]]:
+        pages, close, whole = {}, [], []
+        for page_id in batch:
+            info, rejected = self.page_info(page_id), self.page(page_id)["rejected"]
+            regions = [r for r in info["regions"] if r["id"] in rejected]
+            pages[page_id] = {k: info[k] for k in ("size", "dialogue_font_size")}
+            pages[page_id]["regions"] = [
+                {"id": r["id"], "rejected": rejected[r["id"]]["why"], **agent_region(r)} for r in regions
+            ]
+            if WHOLE_PAGE in rejected:
+                pages[page_id]["rejected"] = rejected[WHOLE_PAGE]["why"]
+                whole.append(page_id)
+            if note := self.page_notes().get(page_id):
+                pages[page_id]["note"] = note
+            close += [(page_id, r["id"]) for r in regions]
+        out: dict[str, Any] = {"notes": self.notes() or "(no notes)", "pages": pages}
         out["presets"] = sorted(self.config.typesetting.presets)
-        out["pages"] = {p: agent_page(self.page_info(p), full=True) for p in pages}
-        if taken:
-            out["taken_over_from"] = taken
-        return out
+        return out, [*closeups(self, close), *(review_image(self, p)[0] for p in whole)]
+
+    def progress(self) -> dict:
+        """How far the chapter is: counts, and only the pages that need something."""
+        pages = {p: self.meta["pages"][p] for p in self.pages}
+        done = {p: page for p, page in pages.items() if page.get("draft") == "drafted"}
+        states = defaultdict(list)
+        for p, page in done.items():
+            state = page.get("state")
+            if state not in ("approved", "rejected"):
+                state = "to review" if self._written(p) else "to translate"
+            elif state == "rejected" and page["rounds"] > FIX_ROUNDS:
+                state = "left to the user"
+            states[state].append(p)
+        out: dict[str, Any] = {"project": self.id, "output": str(self.out), "pages": len(pages)}
+        if errors := {p: page["error"] for p, page in pages.items() if page.get("draft") == "error"}:
+            out["errors"] = errors
+        if drafting := len(pages) - len(done) - len(errors):
+            out["still_drafting"] = drafting
+        out.update({state: len(found) for state, found in states.items()})
+        if fixes := self.to_fix():
+            out["rejected_regions"] = sum(len(regions) for regions in fixes.values())
+        holders = defaultdict(list)
+        for p in pages:
+            if holder := self.claimed_by(p):
+                holders[holder].append(p)
+        return {**out, "working": dict(holders)} if holders else out
 
     def status(self) -> dict:
         pages = []
@@ -554,12 +685,13 @@ class StudioProject(Book):
         speaker: str | None = None,
         budgets: bool = False,
         source: bool = True,
+        flags: Literal["problems", "words", "all"] = "problems",
     ) -> str:
         """The chapter as a script (report.script_page)."""
         lines = []
         for page_id in pages or self.pages:
             if self.is_drafted(page_id):
-                lines += script_page(self.page_info(page_id), speaker, budgets, source)
+                lines += script_page(self.page_info(page_id), speaker, budgets, source, flags)
             elif speaker is None:
                 lines.append(f"## {page_id} (not drafted)")
         return "\n".join(lines)
@@ -617,9 +749,10 @@ class StudioProject(Book):
             if entry["draft"] != "drafted":
                 unresolved.append(f"{page_id}: not drafted ({entry['draft']})")
                 continue
-            if entry.get("problems"):
-                unresolved.append(f"{page_id}: {entry['problems']} problems")
-            if entry["state"] != "approved":
+            if entry["state"] == "rejected":
+                rejected = self.page(page_id)["rejected"]
+                unresolved += [f"{page_id} {rid}: {r['why']}" for rid, r in rejected.items()]
+            elif entry["state"] != "approved":
                 unresolved.append(f"{page_id}: {entry['state']}, not approved")
             if entry.get("claimed_by"):
                 unresolved.append(f"{page_id}: still claimed by {entry['claimed_by']}")
@@ -655,8 +788,8 @@ def region_info(w: WorkPage, r: Region, order: int, o: dict, linked: list[str]) 
     }
     region.update({key: value for key, value in told.items() if value is not None})
     ts = w.config.typesetting
-    style = resolve(r.style, ts.presets, r.kind)
-    region["preset"] = style.preset or ("outside" if r.art else "dialogue")
+    style = resolve(r.style, ts.presets, r.kind, r.speaker)
+    region["preset"] = style.preset or default_preset(r.kind, r.speaker)
     if not r.art:
         x1, y1, x2, y2 = r.bbox
         cap = o.get("max_font") or size_cap(w.page, r, style)
@@ -669,10 +802,10 @@ def region_info(w: WorkPage, r: Region, order: int, o: dict, linked: list[str]) 
         region["style"] = r.style.model_dump(exclude_none=True)
     if r.dismissed:
         return region
-    problem = problem_of(region, bool(o.get("rewrapped")), bool(o.get("crosses")))
+    problem = problem_of(region, o)
     if problem:
         region["problem"] = problem
-    if hint := hint_of(region, o.get("auto_font"), bool(problem)):
+    if hint := hint_of(region, o, bool(problem)):
         region["hint"] = hint
     return region
 

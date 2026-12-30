@@ -67,6 +67,8 @@ class TypesettingSettings(_Section):
     # A bubble too narrow for a word, so its text would come out small, gets the word broken with a
     # hyphen, names included (typeset.layout)
     hyphenate_narrow: bool = True
+    # Text that would still come out small in its bubble is set closer to the outline (typeset.page)
+    tighten_narrow: bool = True
 
 
 class OutputSettings(_Section):

@@ -10,7 +10,7 @@ import skia
 from PIL import Image
 
 from mangatl.common.boxes import Box, clip
-from mangatl.typeset.layout import Layout, Setting, ink_past
+from mangatl.typeset.layout import Layout, Setting, ink_past, pixels
 
 SAMPLING = 4  # text is drawn this much bigger, then the area scaled down
 TILT_MARGIN = 8  # px around a tilted text's area
@@ -19,6 +19,8 @@ OUTLINE_PX = (1.0, 6.0)  # an outline is no thinner or wider than this
 OUTLINE_REF = 36.0  # the font size at which it is outline_ratio of it
 OUTLINE_TOLERANCE = 3  # px on a 1 MP page: a bubble's outline's own width, and how exact masks are
 OUTLINE_MIN_INK = 6  # pixels of lettering past that: less is a stroke's tip
+TOUCHING = 2  # px between two texts' letters that count as touching
+MISPLACED = 0.05  # a share of its ink off the page or out of its panel: less is a stroke's end
 
 
 def _center(s: Setting) -> tuple[float, float]:
@@ -159,12 +161,46 @@ def _margin(distance: np.ndarray, x1: float, y1: float, x2: float, y2: float) ->
     return float(min(side.min() for side in sides))
 
 
-def _crosses(s: Setting, layout: Layout, outline: np.ndarray) -> bool:
-    """Whether the lettering as drawn (moved and rotated) reaches past the bubble's outline by more
-    than a few px."""
+def ink(s: Setting, layout: Layout) -> skia.Path:
+    """The lettering as drawn (moved and rotated), on the page."""
     block, placed = skia.Path(), skia.Path()
     for line in layout.lines:
         block.addPath(s.font.ink(line.runs, layout.size), layout.x(line, s.align), line.y)
     block.transform(skia.Matrix().preTranslate(*_center(s)).preRotate(s.rotation), placed)
-    tolerance = max(2, round(OUTLINE_TOLERANCE * math.sqrt(outline.size / 1e6)))
-    return ink_past(placed, outline, tolerance) >= OUTLINE_MIN_INK
+    return placed
+
+
+def _tolerance(page: np.ndarray) -> int:
+    return max(2, round(OUTLINE_TOLERANCE * math.sqrt(page.size / 1e6)))
+
+
+def _crosses(s: Setting, layout: Layout, outline: np.ndarray) -> bool:
+    """Whether the lettering reaches past the bubble's outline by more than a few px."""
+    return ink_past(ink(s, layout), outline, _tolerance(outline)) >= OUTLINE_MIN_INK
+
+
+def leaves(path: skia.Path, page_size: tuple[int, int], frame: Box) -> bool:
+    """Whether lettering reaches out of a frame on the page: a panel, or the page itself."""
+    inside = np.zeros((page_size[1], page_size[0]), np.uint8)
+    x1, y1, x2, y2 = frame
+    inside[y1:y2, x1:x2] = 255
+    total = np.count_nonzero(pixels(path)[0])
+    return bool(ink_past(path, inside, _tolerance(inside)) > MISPLACED * total)
+
+
+def touches(a: skia.Path, b: skia.Path) -> bool:
+    """Whether two texts' letters overlap or touch."""
+    (ink_a, ax, ay), (ink_b, bx, by) = pixels(a), pixels(b)
+    grown = np.pad(ink_a, TOUCHING).astype(np.uint8)
+    disc = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * TOUCHING + 1,) * 2)
+    ink_a, ax, ay = cv2.dilate(grown, disc) > 0, ax - TOUCHING, ay - TOUCHING
+    left, top = max(ax, bx), max(ay, by)
+    right = min(ax + ink_a.shape[1], bx + ink_b.shape[1])
+    bottom = min(ay + ink_a.shape[0], by + ink_b.shape[0])
+    if right <= left or bottom <= top:
+        return False
+    both = (
+        ink_a[top - ay : bottom - ay, left - ax : right - ax]
+        & ink_b[top - by : bottom - by, left - bx : right - bx]
+    )
+    return int(np.count_nonzero(both)) >= OUTLINE_MIN_INK

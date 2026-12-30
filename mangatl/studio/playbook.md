@@ -1,12 +1,13 @@
 # Manga translation studio: playbook
 
-You translate manga pages with the studio's tools. The studio detects the text, removes it from the
-art and reads the Japanese (OCR); the agents write the English and letter it. Work like a
-scanlation team:
-- the **coordinator** runs the chapter and does quality control;
+The studio drafts manga pages by itself: it detects the text, removes it from the art, reads the
+Japanese (OCR) and letters whatever English it is given. The agents write that English, and touch
+the lettering only where a critic rejects it. Work like a scanlation team:
+- the **coordinator** starts the chapter and launches the others;
 - one **translator** reads the whole chapter and writes its script: every line, in one voice;
 - an **editor** reads the English alone and makes it read as if written in English;
-- **letterers** (subagents) letter batches of pages from that script.
+- a **critic** looks at every rendered page and rejects the regions that aren't good enough;
+- **letterers** fix the rejected regions, and only those.
 
 Every turn re-reads everything before it (each call, each result, each image), so an agent's cost
 grows with how long it runs. Make few turns: put the calls that don't depend on each other side by
@@ -14,58 +15,33 @@ side in one turn, give each call everything it can take, and look at each thing 
 
 ## Coordinator
 
-The session the user talks to. Keep your own context small: the translator and the letterers read
-the pages; you read their results.
-1. `open_project(folder)`: returns the project id and its pages.
-2. `draft(project)`, then `project_status(project, wait_seconds=60)`, repeated until no page is
-   `queued` or `drafting`. Pages that end in `error`: tell the user and carry on without them (one
-   `draft(project, pages=[...], redo=true)` retry at most). A long strip (a webtoon chapter as one
-   tall image) is drafted as sections, pages named `<file>#1`, `<file>#2`, ...: each is worked like
-   a page, and the strip's output is stitched from them.
-3. The lettering's frame: `get_style_sheet` (presets: bubbles take `dialogue` unless a region names
-   another; `shout`, `thought`, `whisper`, `narration` are there to be picked), one look at a page
-   (`view_page`), then `set_style_sheet` if needed: the fonts (`list_fonts`), and one `base_size`
-   for the chapter if the pages' dialogue sizes vary too much.
-4. The translator: one subagent for the whole chapter, on the strongest model (the
-   `manga-translator` agent if this setup has one). Give it the project id and the instruction to
-   call `get_playbook(role="translator")` first and follow it. Wait for its report. A book of more
-   than about 40 pages is translated in sections of 30-40 pages, cut at scene breaks, one
-   translator after another: give each its pages; it continues from the glossary, the notes and
-   the previous section's last pages. One agent reading 140 pages re-reads all of them on every
-   turn.
-5. The editor: after the translator (for a long book, after each section's translator, while the
-   next one works), one subagent with the project id and the pages (the `manga-editor` agent if
-   this setup has one; it reads text only), with the instruction to call
-   `get_playbook(role="editor")` first and follow it. It reads the English on its own and rewrites
-   the lines that read stiff. Wait for its report and check the lines it says it changed in
-   meaning.
-6. The letterers, only for the pages that need one: those with problems or hints in
-   `project_status`, or a page note (`get_notes`). Look at the others rendered (as in step 7),
-   approve the good ones and add the rest to a batch, with `changes` saying why. One subagent per
-   6-8 pages, several at a time (the `manga-letterer` agent if this setup has one; lettering from a
-   finished script suits a cheaper model). Give each: the project id, its pages, a worker name (e.g.
-   `pages-013-021`), and the instruction to call `get_playbook(role="letterer")` first and follow it.
-7. Quality control, a letterer's batch at a time as letterers return:
-   - `get_script(project, pages)`: the English in reading order, with each region's problem; read
-     it for flow, voice and sense, and read the letterer's report (`get_page`) for wording it
-     changed.
-   - `view_pages(pages=[...], layer="rendered", per_image=3)`: the batch, three pages to an image.
-     `view_page(layer="review")` (original beside rendered) only where something looks wrong or
-     you need the original. A region label can hide a small bubble's first word: `view_regions`.
-   - `review_pages`: every page you have decided, in one call: `approved`, and `changes` with
-     notes saying exactly what to change (the preset, size, box or layout you want, the leftover to
-     clean), not the rules letterers already have. You judge the lettering; you don't letter (no
-     `preview_region`, no styles, no cleaning): your context is the run's largest, so a turn of
-     yours costs several of a letterer's. Up to 8 pages with changes: one letterer; more: even
-     batches of about 6-8, at the same time. Fix a translation's wording yourself with
-     `set_translations`. Missed text (a few regions): `fix_regions` yourself, then translate what
-     it adds; on many pages, a `manga-translator` agent with the pages and what is missing, never
-     a general-purpose agent. At most two rounds per page. A worker that ended without releasing
-     still holds its claims: once it has returned, `start_pages(..., take_over=true)`.
-8. Last, the consistency pass: `check_consistency` (glossary misses, name variants, honorifics,
-   bubbles without a speaker, open problems) and `get_script(speaker=...)` for each main character's
-   voice. Fix, approve the remaining pages, `export_project(cbz=true)`, and report to the user: pages
-   done, what's unresolved, where the output is.
+The session the user talks to. You launch the others and pass on what matters; you don't read
+pages, judge lettering or letter: your context is re-read on every turn of the whole run. Each
+subagent gets the project id, a worker name of its own, its pages if it doesn't get all of them,
+and what the user asked for that concerns it; the studio tells it the rest. Their final messages
+are short; so are yours to them.
+1. `start_chapter(folder)`: opens the folder and drafts it; it returns when the draft is done (a
+   long book: `project_status(project, wait_seconds=600)` until nothing is `still_drafting`). Pages
+   in `errors`: one `redraft`, then tell the user and carry on without them. A long strip is
+   drafted as sections, pages named `<file>#1`, `<file>#2`, ...
+2. The translator: one subagent, `manga-translator`. A book of more than about 40 pages: sections
+   of 30-40 pages, one translator after another, each told its pages.
+3. The editor: one `manga-editor` for the chapter, or per section while the next is translated.
+4. The critic: one `manga-critic`, for up to 36 pages; more pages: more critics, at the same time,
+   each told its pages.
+5. The letterers, `manga-letterer`: one per 24 of the `rejected_regions` that `project_status`
+   gives, all at the same time. They find their own batch.
+6. A new critic for the fixes, then letterers again if it rejects any: two rounds at most, then a
+   last critic. What it still rejects is `left to the user`.
+   A subagent that returned without finishing (its pages are still under `working`): launch another
+   and tell it to pass `instead_of` with the first one's worker name.
+7. `check_consistency`: fix with `set_script` what is really wrong (names, terms). Then
+   `export_project(cbz=true)`, and tell the user: pages done, what is unresolved, where the output
+   is.
+
+If this setup lacks these agents: a general subagent each, on the strongest model for the
+translator, the editor and the critic (a cheaper one does for letterers), told to call
+`get_playbook` with its role first and follow it.
 
 ## Translator
 
@@ -84,8 +60,9 @@ You read the whole chapter and write its script, as a scanlation translator does
    - sentences split over bubbles: `links`, each group the bubbles of one sentence in reading
      order (`[["r2", "r7"]]`); the result shows the page's groups, and the script marks a linked
      bubble with `(+r7)`;
-   - misread OCR (`source`), detections that aren't text (`dismissed`, with why), and every
-     bubble's `speaker`;
+   - misread OCR (`source`), detections that aren't text (`dismissed`, with why), and the
+     `speaker` of every bubble and of speech drawn on the art (that is what letters it as dialogue:
+     other text on the art gets the sound-effect font);
    - the regions on the art, with `fix_regions` (one call per page; boxes in page pixels, read
      off `view_page`'s ruler): `add` a box around each text the detector missed (sound effects, signs:
      every untranslated Japanese on the page counts); a box over a fragment the detector caught
@@ -95,18 +72,19 @@ You read the whole chapter and write its script, as a scanlation translator does
 3. Set down what others need: `set_glossary` (names romanized and consistent, terms with their
    English); `update_notes` for the letterers: the lettering conventions of this chapter (which
    kinds of lines are shouts, whispers, thoughts, captions; the sound-effect policy), and with
-   `update_notes(page=...)` what a page's letterer must know ("r5 is whispered", "r9 is the chapter
-   title"): a page with a note goes to a letterer. Keep them short: every letterer reads the chapter
-   notes. A translator continuing a book from an earlier section adds to what is there:
+   `update_notes(page=...)` what a page's letterer must know ("r5 is whispered"). Keep them short:
+   the critic and every letterer read the chapter notes. A translator continuing a book from an earlier section adds to what is there:
    `update_notes(mode="append")`, and `set_glossary` with only new terms.
 4. Translate the chapter in reading order with `set_script`, several pages per call (4-6),
    following Natural English and Writing for the bubble, with no line breaks or hyphenation in
-   bubbles (the studio does those, or the letterer). Each call renders the pages and returns only
+   bubbles (the studio does those, or the letterer). What the lettering must know is set in the same
+   call with `styles`, {region: {"preset": ...}}: `narration` for titles, captions, labels and print
+   on the art, `shout`, `whisper` and `thought` for bubbles that are clearly that. Each call renders the pages and returns only
    the lines that don't fit at all: say those tighter in one more call, still the way the character
    talks (cut what repeats, not the tone or the connectives). How big the text comes out is the
    letterers' to solve (line breaks, room, size).
-5. End with a short report (your final message): done, lines you were unsure of, anything the
-   coordinator should check.
+5. End with a short report (your final message, ten lines at most): lines you were unsure of,
+   anything the coordinator should tell the user.
 
 ## Editor
 
@@ -127,46 +105,66 @@ way the reader will: the English alone, start to finish.
    fit: say those tighter, still naturally.
 4. Leave what reads well alone: you edit, you don't retranslate. A line whose meaning looks wrong:
    fix it only if you are sure, and list it.
-5. End with a short report (your final message): how many lines you changed and the patterns you
-   fixed, and every line whose meaning you changed or doubt.
+5. End with a short report (your final message, ten lines at most): how many lines you changed, and
+   every line whose meaning you changed or doubt.
+
+## Critic
+
+You decide whether the chapter can be published. You see it as the reader will: the rendered pages
+and their English. What you accept is final; what you reject, a letterer fixes, seeing only that
+region and what you wrote. You change nothing yourself.
+1. In your first turn, side by side: `get_playbook(role="critic")` and `start_review(project,
+   worker)` (with your `pages`, if you were given any). It returns everything: the notes, the
+   English in reading order with what the studio measured after `!!`, and the pages, three to an
+   image, each region's id above it (red box: a problem, orange: a hint).
+2. Judge every region as a reader at normal size:
+   - **It reads**: the text is big enough to read without effort. `small text` is only a
+     measurement: in a narrow bubble, 16px of 22px usually reads fine. Reject what a reader would
+     have to lean in for, or what looks lost in its bubble or crowded beside its neighbours.
+   - **It sits right**: inside its bubble with some margin, not over a face, other text or a panel's
+     border; nothing left of the Japanese beside it.
+   - **It looks like what it is**: speech in the dialogue font (also when it is drawn on the art),
+     a shout loud, a whisper small, captions and print plain, sound effects as sound effects; the two
+     halves of one word alike.
+   - **It makes sense there**: the line fits the face that says it, answers the one before it and
+     leads into the next.
+   - **It is all there**: no Japanese left untranslated that the reader would want.
+   Not sure what the source did (how loud, which colour)? `view_regions`, for all of them in one
+   turn. Don't look at pages again.
+3. One `review`, for all your pages: `{page: {region: what to change}}`. Say what is wrong and what
+   you want instead, in one line, so that somebody who sees only this region can do it: "tiny:
+   'Same here.' fits this bubble", "speech, not a sound effect: dialogue font, bold", "covers r2:
+   move it up into the free wall". Give the new wording when wording is the way out. Japanese the
+   studio missed: `"page"` instead of a region, where it is and its English. Reject what a reader
+   would notice, not what you would have done differently: each rejection costs a round of work.
+4. Regions fixed since come back close up, with why they were rejected. Accept them when what you
+   see is good, even if it was solved another way; reject again only what is still wrong.
+5. End with one or two lines (your final message): how many pages you approved, how many regions you
+   rejected, and anything the coordinator must know (a mistranslation you suspect, with its page).
 
 ## Letterer
 
-You letter a batch of pages from the translator's script; work through them in order. On every page
-(details in Lettering):
-- text in a bubble is horizontal, never rotated or stacked;
-- text never crosses its bubble's outline;
-- a word too wide for its bubble is hyphenated, not set tiny;
-- the sound-effect font is for sound effects only.
+You fix the lettering a critic rejected, region by region. The rest of the page is accepted: leave
+it alone.
+1. In your first turn, side by side: `get_playbook(role="letterer")` and `start_fixes(project,
+   worker)`. It claims your batch and returns everything: per region, why it was rejected, its text
+   and measurements, and the original beside the render, close up.
+2. Fix them all in one turn: one `set_translations` per page, with every region it needs, text and
+   `styles`. Lettering the cleaning left behind: `fix_regions(clean=[box, ...])`. Japanese the
+   studio missed: `fix_regions(add=[box])`, then translate it as the critic says. To place text on
+   the art, read the box off `view_page` (its ruler marks page pixels). Unsure between options:
+   `preview_region`, up to four side by side.
+3. Every edit returns its regions close up, as they are now: look at them. What isn't right yet, and
+   any new `problem`, goes in one more turn like the first. Two or three such turns are enough: when
+   a region won't get better, leave the best version and say so.
+4. `finish_fixes(project, worker, notes)`, once: `notes` only for pages where you changed wording
+   (`r3: "old" → "new"`), left a region as it was, or couldn't fix something. End with one line.
 
-1. `start_pages(project, pages, worker)`: claims your pages and returns the notes, the presets, each
-   page's regions in reading order, and earlier reports and reviews (changes the coordinator asked
-   for come first).
-2. Work in steps, each step for all your pages in one turn (the calls side by side). Every page
-   gets the Look, and every page you changed the Check: `release_pages` refuses a page you haven't
-   viewed since your last change.
-   1. Look: `view_page(page, layer="review", worker=...)` for every page (with your worker name:
-      that's how a look counts). The original, its regions boxed: the bubble shapes, the source
-      lettering and its colours, the art the text must not cover. Beside it the page as it renders
-      now, the regions that need work boxed.
-   2. Letter: one `set_translations` per page, with the `styles` its regions need (see Lettering).
-      Leave out what already reads well, and `\n` unless your breaks are better.
-   3. Fix every problem and consider every hint: one call per page with only the regions
-      you change. Lettering the cleaning left behind (a stroke, dots):
-      `fix_regions(clean=[box, ...])`. When unsure between options, `preview_region` shows up to
-      four side by side; don't preview what the measurements already tell you.
-   4. Check: the same `view_page` once more for every page you changed; `view_regions` for anything
-      doubtful.
-3. `release_pages(project, worker, reports)` once, at the end: per page a few lines on what you
-   decided, every wording change, and what you could not fix (Japanese the translator left
-   without a region: say where, so the coordinator adds it).
-
-**The words are the translator's and the editor's.** Line breaks are yours. Change wording only
-when line breaks and then room don't solve a problem: make the smallest change that fits ("I am
-going to" → "I'm gonna"), keeping the meaning, the speaker's voice, names, whole sentences, and how
-the line follows the one before and leads into the next (a linked bubble is half a sentence). Never
-reword for taste. List every change in your report as `r3: "old" → "new" (didn't fit)`. A line that
-can't fit without losing meaning: leave it and say so.
+**The words are the translator's and the editor's**, unless the critic gives new ones. Line breaks
+are yours. Change wording only when line breaks and then room don't solve a problem: make the
+smallest change that fits ("I am going to" → "I'm gonna"), keeping the meaning, the speaker's voice,
+names, whole sentences, and how the line follows the one before and leads into the next (a linked
+bubble is half a sentence). Never reword for taste.
 
 ## Natural English
 
@@ -231,9 +229,8 @@ the way a professional letterer makes it, by looking at the source: set it per r
   Cloud bubble: `thought`. Small lettering or a dotted bubble: `whisper`. Rectangular caption box
   (`shape: rectangle`): `narration`.
 - **Preset on the art.** Text on the art gets the sound-effect font by default (Bangers, or the
-  sheet's `outside` preset). Anything else needs a preset: speech `dialogue` (or `shout`,
-  `whisper`, `thought`); titles, teasers, captions, labels and print `narration` (a title also
-  `bold` and a `size`).
+  sheet's `outside` preset), and `dialogue` when it has a speaker. Titles, teasers, captions, labels
+  and print need `narration` (a title also `bold` and a `size`).
 - **Size.** `scale` relative to the page's dialogue size (or `size` in px). Keep one size for
   ordinary dialogue across the page; go bigger for emphasis, smaller for asides. The size is a
   ceiling: the text is fitted at or below it.
@@ -278,22 +275,21 @@ Regions come back with only the fields that apply, in reading order:
     words.
   - `crosses the outline`: the text reaches past its bubble. Always fix it: a `box` inside the
     outline, less `offset`, a smaller `size`, other breaks.
+  - `covers r2`: text on the art whose letters touch r2's: move it (`box`, `offset`) or make it
+    smaller. `runs off the page`: the same.
   - `line breaks re-wrapped`: a line written with `\n` is too wide even at the minimum size, so the
     studio broke it again: rebreak.
 - `hint`: worth a look. `without line breaks: 28px`: your `\n` cost size, usually take them
   out. `touches the edge`: rebreak, or more `padding`. `fills 12% at full size`: small in a big
-  bubble, a bigger `scale` may suit it.
+  bubble, a bigger `scale` may suit it. `crosses its panel's border`: move it back in, unless the
+  source crosses it too.
 - `cleaned`: per box of `fix_regions(clean=...)`, the share of it that `changed`. `nothing changed`:
   cleaning can't remove it (a rule, a frame); don't repeat that clean, report what is left.
 - A result after an edit lists the regions you changed; `untranslated_elsewhere` and
   `problems_elsewhere` name the rest of the page's open work.
 
-A page is done, whether a letterer worked on it or not, when every region has a translation, no
-region has a problem, the hints are considered, and the rendered page, looked at, reads naturally
-from top right to bottom left.
-
 ## Limits of this version
 
 Bubbles can't be split or merged (link the bubbles of one sentence), text can't follow a curved
 path, and regions added by hand are text on the art only. Report what you couldn't fix
-(letterers: in `release_pages`; the translator: in its report).
+(letterers: in `finish_fixes`; the translator: in its report).

@@ -43,13 +43,14 @@ uv run python eval/rebuild_check.py eval/runs/X                                 
   no defaults, each problem once, edits return only what changed); keep tool descriptions short
   and don't add a tool where a parameter of an existing one does. An agent's cost is turns x
   context, so it grows with how long it runs (run 5, 142 pages: 100M; one translator for the book
-  reached 415k context): the playbook has agents batch independent calls into one turn, letterers
-  look at a page through one review image, long books get a translator per section. A false
+  reached 415k context): the playbook has agents batch independent calls into one turn, long books
+  get a translator per section. A false
   problem costs twice: its text is re-read, and agents rework what was fine (run 5's "small
   text" on text on the art was a quarter of all result text). Run 6 (18 pages, 6.8M: translator
   48%, coordinator 41%): small text in the translator's `set_script` results drove a fifth of
-  its turns (now only letterers and the coordinator see it), and the coordinator lettering pages
-  itself was an eighth of the run (the playbook now routes lettering fixes to a letterer).
+  its turns (now only the critic and the letterers see it), and the coordinator lettering pages
+  itself was an eighth of the run. Run 7 (36 pages, 12.7M: letterers 50%, coordinator 35%,
+  translator 15%) is why there is a critic loop, below.
   `eval/usage.py` lists Claude Code's advisor calls apart; they aren't the studio's.
 - The page document is the working page: `pipeline/work.py` `load` turns its blobs into arrays and
   `save` turns them back, so a new `Region` field is stored by being declared (`project/model.py`);
@@ -71,7 +72,7 @@ uv run python eval/rebuild_check.py eval/runs/X                                 
 - Fonts `fonts/CC Wild Words` and `fonts/Anime Ace` are licensed, user-supplied and gitignored; the
   studio's default style sheet uses them. Comic Neue and Bangers are bundled (OFL).
 - The studio's lettering defaults (presets, em dash, synthetic styles, `grow_short_text`,
-  `hyphenate_narrow`) are off in the harness (`PLAIN`) and the studio GPU test, so a
+  `hyphenate_narrow`, `tighten_narrow`) are off in the harness (`PLAIN`) and the studio GPU test, so a
   page can be compared pixel for pixel with the harness output; `ref-grow` covers
   `grow_short_text`.
 - Narrow bubbles: text that would come out under `SMALL_TEXT` (0.75) of its cap gets a word of 6+
@@ -80,20 +81,30 @@ uv run python eval/rebuild_check.py eval/runs/X                                 
   lays out as without it. Kept `\n` lines aren't hyphenated;
   a hint names the size it would get without its breaks (`without line breaks: 28px`). Names the
   English dictionary can't break go by romaji syllables (`typeset/text.py` `_romaji_breaks`). A style's
-  `hyphenate: false` wins.
+  `hyphenate: false` wins. Where it is still small it is set closer to the outline
+  (`tighten_narrow`, `typeset/page.py` `_in_bubble`), unless its style has a `padding` or a `box`.
 - Problems and hints are short codes with their numbers (`small text: 11px of 22px`, `crosses the
   outline`, `touches the edge`): what to do about each is the playbook's, not the result's.
   `crosses the outline` is measured on the ink as drawn (box, offset, rotation) against the
-  detected bubble, with ~3 px of tolerance (`typeset/draw.py` `_crosses`).
+  detected bubble, with ~3 px of tolerance (`typeset/draw.py` `_crosses`); `covers r2`, `runs off the
+  page` and `crosses its panel's border` on the ink of text on the art (`typeset/page.py` `_misplaced`).
 - Lettering decisions belong to the agent, as to a professional letterer: the studio measures and
-  fits sizes, it doesn't choose presets or stack letters on its own (`LetterStyle.layout`). A
+  fits sizes, it doesn't choose presets or stack letters on its own (`LetterStyle.layout`), but for
+  text on the art with a speaker, which is `dialogue` (`style.default_preset`). A
   bubble keeps the agent's `\n` lines as written (`Setting.keep_breaks`) and only
   wraps them further when they don't fit at the minimum size, reported as `line breaks re-wrapped`;
   text on the art wraps inside long lines (run 5's one-utterance-per-line blocks).
 - Prose quality (#37): the playbook treats `~N` as room, not a cap, and puts
   rebreaking and room before cutting words (cuts made run 6 stiff). An editor reads the English
-  alone (`get_script(source=false)`). `release_pages` refuses a page the worker hasn't viewed
-  since its last change (activity log, `Book.checked`).
+  alone (`get_script(source=false)`).
+- The critic loop (#49): the studio letters every page, a critic rejects regions, letterers fix only
+  those (`Book.review` / `finish_fixes`: page states drafted, rejected, fixed, approved; two rounds).
+  Before it, half of a run was letterers going over every page with something flagged. Each role's
+  first call returns all it needs (`start_review`, `start_fixes`), and an edit returns its regions
+  close up, so that nobody spends a turn on looking. The studio rejects by itself only what is
+  plainly wrong (`report.plainly_wrong`); small text is the critic's to judge, and an edit's result
+  doesn't name it on accepted regions. The coordinator reads only its own part of the playbook, and
+  runs as `claude --agent manga-coordinator`. The translator's cost (51k per page) comes next.
 - skia's bundled fontconfig prints "Fontconfig error" lines at start; entry points call
   `mangatl.typeset.fontconfig.start_fontconfig_quietly()` first. Never pipe fd 2 through a Python
   thread (it deadlocks on the GIL).
@@ -107,8 +118,8 @@ uv run python eval/rebuild_check.py eval/runs/X                                 
   drafts, edits, renders with outcomes, export), book.py (a project's files without its pages:
   state, claims, reviews, notes, glossary, activity), report.py (what agents are told about a
   page), images.py (what they are shown), web.py + static/ (inspector UI), playbook.md (split by
-  role: coordinator, translator, editor, letterer); `docs/agents/` (Claude Code agent definitions
-  for the translator, editor and letterers)
+  role: coordinator, translator, editor, critic, letterer); `docs/agents/` (a Claude Code agent
+  definition per role)
 - `mangatl/pipeline/`: draft.py (drafting a file, long strips cut into sections by strip.py),
   work.py (`WorkPage`: a page being worked on, loaded and saved), regions.py (regions edited by hand:
   text on the art added, split or merged as drafting would have found it; cleaning touch-ups)

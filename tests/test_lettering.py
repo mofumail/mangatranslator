@@ -9,12 +9,14 @@ pytest.importorskip("skia")
 cv2 = pytest.importorskip("cv2")
 
 import numpy as np  # noqa: E402
+from PIL import Image  # noqa: E402
 
-from mangatl.project.model import Cleaning, Page, Region, Source  # noqa: E402
+from mangatl.pipeline.work import WorkPage  # noqa: E402
+from mangatl.project.model import Cleaning, OnArt, Page, Region, Source  # noqa: E402
 from mangatl.settings import Settings  # noqa: E402
 from mangatl.typeset.draw import measure  # noqa: E402
 from mangatl.typeset.layout import Setting, lay_out, safe_area, stack_units, without_breaks  # noqa: E402
-from mangatl.typeset.page import _outline, rotated_frames, size_cap  # noqa: E402
+from mangatl.typeset.page import _outline, render, rotated_frames, size_cap  # noqa: E402
 from mangatl.typeset.shaping import font_pack  # noqa: E402
 from mangatl.typeset.style import LetterStyle  # noqa: E402
 from mangatl.typeset.text import break_pairs  # noqa: E402
@@ -202,3 +204,69 @@ def test_a_mask_that_doesnt_show_the_bubble_isnt_used():
     assert outline(None) is None and outline(scrap) is None
     shown = outline(full)
     assert shown is not None and np.array_equal(shown, full)
+
+
+def in_bubble(region_id: str, box, text: str, **fields) -> Region:
+    mask = np.zeros((1200, 800), np.uint8)
+    x1, y1, x2, y2 = box
+    cv2.ellipse(mask, ((x1 + x2) // 2, (y1 + y2) // 2), ((x2 - x1) // 2, (y2 - y1) // 2), 0, 0, 360, 255, -1)
+    cleaning = Cleaning(mask, (255, 255, 255))
+    return Region(box, region_id, mask=mask, cleaning=cleaning, translation=text, **fields)
+
+
+def outcomes(*regions: Region, **typesetting) -> dict[str, dict]:
+    """How regions come out on a blank page of two panels."""
+    settings = Settings().updated({f"typesetting.{k}": v for k, v in typesetting.items()})
+    page = Page("1.png", Source("1.png", ""), settings, regions=list(regions), dialogue_size=26)
+    page.panels = [(20, 20, 780, 580), (20, 620, 780, 1180)]
+    blank = Image.new("RGBA", (800, 1200), "white")
+    return render(WorkPage(page, None, blank, False, blank, blank))[1]  # type: ignore[arg-type]
+
+
+def test_a_narrow_bubble_is_lettered_closer_to_its_edge():
+    """December run: a fifth of the bubbles came out small, and most of the letterers' work was
+    giving them a smaller `padding`."""
+    narrow, wide = (100, 100, 160, 400), (300, 100, 600, 400)
+    regions = [in_bubble("r1", narrow, "Same here."), in_bubble("r2", wide, "Same here.")]
+    loose, tight = (outcomes(*regions, tighten_narrow=on) for on in (False, True))
+    assert tight["r1"]["font_size"] > loose["r1"]["font_size"] and "crosses" not in tight["r1"]
+    assert tight["r2"] == loose["r2"]
+    # a margin somebody chose stays
+    asked = in_bubble("r1", narrow, "Same here.", style=LetterStyle(padding=6))
+    assert outcomes(asked) == outcomes(asked, tighten_narrow=False)
+
+
+def test_no_padding_still_keeps_text_inside_its_bubble():
+    """`padding: 0` made the whole page the text's area, and set it across the outline."""
+    tall = in_bubble("r1", (100, 100, 160, 400), "Same here.", style=LetterStyle(padding=0))
+    out = outcomes(tall)["r1"]
+    assert "crosses" not in out and 100 <= out["text_box"][0] and out["text_box"][2] <= 160
+
+
+def on_the_art(region_id: str, box, text: str, **fields) -> Region:
+    return Region(box, region_id, art=OnArt(box, (0, 0, 0)), translation=text, panel=0, **fields)
+
+
+def test_lettering_on_the_art_says_what_it_runs_into():
+    said = in_bubble("r1", (100, 100, 300, 400), "You murdered my father")
+    clear = on_the_art("r2", (400, 100, 700, 300), "KRAKL")
+    assert not {"covers", "off_page", "off_panel"} & set(outcomes(said, clear)["r2"])
+
+    def moved(dx, dy):
+        return on_the_art("r2", (400, 100, 700, 300), "KRAKL", style=LetterStyle(offset=(dx, dy)))
+
+    over = outcomes(said, moved(-330, 50))
+    assert over["r2"]["covers"] == ["r1"] and "covers" not in over["r1"]
+    assert outcomes(said, moved(0, 380))["r2"]["off_panel"] is True
+    assert outcomes(said, moved(330, 0))["r2"]["off_page"] is True
+    # of two on the art, the later one says so
+    twice = outcomes(clear, on_the_art("r3", (420, 120, 700, 300), "KRAKL"))
+    assert "covers" not in twice["r2"] and twice["r3"]["covers"] == ["r2"]
+
+
+def test_speech_on_the_art_is_no_bigger_than_the_dialogue():
+    box = (50, 50, 700, 500)
+    said, drawn = (
+        outcomes(on_the_art("r1", box, "Once again,", speaker=who))["r1"] for who in ("Pope", None)
+    )
+    assert said["font_size"] <= 26 < drawn["font_size"]

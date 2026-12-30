@@ -10,12 +10,12 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from functools import lru_cache
-from typing import Any
+from typing import Any, Literal
 
 from PIL import ImageFont
 
 from mangatl.typeset.fonts import font_files
-from mangatl.typeset.style import SMALL_TEXT, LetterStyle
+from mangatl.typeset.style import SMALL_TEXT, LetterStyle, default_preset
 
 # The problem of a bubble's text under SMALL_TEXT of its size cap (the source dialogue's size): it
 # reads as crowded. Text on the art isn't held to it: its cap is a ceiling, not the source's size.
@@ -24,30 +24,42 @@ from mangatl.typeset.style import SMALL_TEXT, LetterStyle
 # it, and half the lines flagged were within their ~N).
 SMALL = "small text"
 UNTRANSLATED = "not translated"
+CROSSES, COVERS, OFF_PAGE = "crosses the outline", "covers", "runs off the page"
 UNPLACED = {"below_min_font": "below minimum size", "kept_original_no_fit": "doesn't fit, original kept"}
 UNDERFILLED = 0.2  # text at its size cap covering less of the bubble than this: a hint to go bigger
 LETTERS = "e12t9a8o8i7n7s6h6r6d4l4c3u3m2w2f2g2y2p2b1v1"  # English letters by how often they come (per 100)
 
-# What an edit doesn't change (the agent has it from start_pages / get_page), or just sent
+# What an edit doesn't change (the agent has it from start_fixes / get_page), or just sent
 STATIC = ("kind", "bbox", "ocr", "ocr_alt", "shape", "panel", "detected_as", "source_size", "fits")
 STATIC += ("longest_word",)
 SENT = ("translation", "speaker")
 
 
 # --- one region -----------------------------------------------------------------------------------
-def problem_of(region: dict, rewrapped: bool = False, crosses: bool = False) -> str | None:
-    """What needs work ("; " between two)."""
+def problem_of(region: dict, came_out: dict | None = None) -> str | None:
+    """What needs work ("; " between two). `came_out`: the region's outcome from its last render."""
+    o = came_out or {}
     if not region["translation"]:
         return UNTRANSLATED
     if region["outcome"] in UNPLACED:
         return UNPLACED[region["outcome"]]
-    found = ["crosses the outline"] if crosses else []
+    found = [CROSSES] if o.get("crosses") else []
+    if o.get("covers"):
+        found.append(f"{COVERS} {', '.join(o['covers'])}")
+    if o.get("off_page"):
+        found.append(OFF_PAGE)
     size, cap = region.get("font_size"), region.get("max_font")
-    if rewrapped:
+    if o.get("rewrapped"):
         found.append("line breaks re-wrapped")
     elif region["kind"] == "bubble" and size and cap and size < SMALL_TEXT * cap:
         found.append(f"{SMALL}: {size:.0f}px of {cap:.0f}px")
     return "; ".join(found) or None
+
+
+def plainly_wrong(problem: str | None) -> str | None:
+    """The part of a problem that needs no critic to be rejected."""
+    wrong = (*UNPLACED.values(), CROSSES, COVERS, OFF_PAGE)
+    return "; ".join(p for p in (problem or "").split("; ") if p.startswith(wrong)) or None
 
 
 def for_the_words(problem: str | None) -> str | None:
@@ -55,17 +67,28 @@ def for_the_words(problem: str | None) -> str | None:
     return "; ".join(p for p in (problem or "").split("; ") if not p.startswith(SMALL)) or None
 
 
-def hint_of(region: dict, auto_font: float | None = None, has_problem: bool = False) -> str | None:
+def hint_of(region: dict, came_out: dict | None = None, has_problem: bool = False) -> str | None:
     """Not a problem, but worth a look: line breaks that cost size (also beside a problem: they may
-    be its cause), text touching a bubble's edge, short text left small in a big bubble."""
-    if auto_font:
-        return f"without line breaks: {auto_font:.0f}px"
+    be its cause), text on the art past its panel's border, text touching a bubble's edge, short
+    text left small in a big bubble."""
+    o = came_out or {}
+    if o.get("auto_font"):
+        return f"without line breaks: {o['auto_font']:.0f}px"
     if has_problem or region["outcome"] != "fit":
         return None
+    if o.get("off_panel"):
+        return "crosses its panel's border"
     if region["kind"] == "bubble" and region.get("margin") == 0:
         return "touches the edge"
     fill, size, cap = region.get("fill"), region.get("font_size"), region.get("max_font")
-    if fill is not None and size and cap and fill < UNDERFILLED and size >= cap - 0.5:
+    if (
+        region["kind"] == "bubble"
+        and fill is not None
+        and size
+        and cap
+        and fill < UNDERFILLED
+        and size >= cap - 0.5
+    ):
         return f"fills {fill:.0%} at full size"
     return None
 
@@ -93,7 +116,7 @@ def agent_region(region: dict, drop: tuple[str, ...] = ()) -> dict:
     hidden = {"order", *drop}
     preset = region.get("preset")
     if preset in (
-        "outside" if region["kind"] == "outside" else "dialogue",
+        default_preset(region["kind"], region.get("speaker")),
         region.get("style", {}).get("preset"),
     ):
         hidden.add("preset")
@@ -105,7 +128,8 @@ def agent_region(region: dict, drop: tuple[str, ...] = ()) -> dict:
 def agent_page(info: dict, full: bool = False, drop: tuple[str, ...] = ()) -> dict:
     """A page as tool results show it. full: every region, the page's size and dialogue size,
     reviews and reports. Otherwise only the regions in `info` (the ones just changed) and, for the
-    rest, which are untranslated and which have problems: each problem appears once."""
+    rest, which are untranslated and which are plainly wrong (an edit can cause that): what only a
+    critic can judge was accepted, and named here it gets reworked."""
     out: dict[str, Any] = {
         "page": info["page"],
         "translated": f"{info['translated']}/{info['regions_total']}",
@@ -119,8 +143,8 @@ def agent_page(info: dict, full: bool = False, drop: tuple[str, ...] = ()) -> di
     elsewhere = {rid: problem for rid, problem in info["problems"].items() if rid not in shown}
     if untranslated := [rid for rid, problem in elsewhere.items() if problem == UNTRANSLATED]:
         out["untranslated_elsewhere"] = untranslated
-    if problems := {rid: problem for rid, problem in elsewhere.items() if problem != UNTRANSLATED}:
-        out["problems_elsewhere"] = problems
+    if wrong := {rid: w for rid, problem in elsewhere.items() if (w := plainly_wrong(problem))}:
+        out["problems_elsewhere"] = wrong
     if full and info["reviews"]:
         out["reviews"] = [
             {"by": r["worker"], "verdict": r["verdict"], **({"notes": r["notes"]} if r["notes"] else {})}
@@ -152,14 +176,18 @@ def words_left(info: dict, links: bool) -> dict:
 
 # --- the chapter ----------------------------------------------------------------------------------
 def script_page(
-    info: dict, speaker: str | None = None, budgets: bool = False, source: bool = True
+    info: dict,
+    speaker: str | None = None,
+    budgets: bool = False,
+    source: bool = True,
+    flags: Literal["problems", "words", "all"] = "problems",
 ) -> list[str]:
     """A page as a script: each region in reading order on one line: number, id, [speaker],
     source → translation, and what's wrong with it; a line where a new panel starts. speaker: only
     their lines (none: no page). budgets: each bubble's `~N` (about how many characters fit at full
     size), `~N/W` in a narrow one (W: the longest word that fits on a line). source=False: the
-    English alone, as an editor reads it, with only the problems the words must solve (not small
-    text, the letterers')."""
+    English alone. flags: the problems, only those the words must solve (not small text, the
+    letterers'), or the hints too."""
     rows = info["regions"]
     if speaker is not None:
         rows = [r for r in rows if (r.get("speaker") or "").lower() == speaker.lower()]
@@ -185,9 +213,30 @@ def script_page(
         if source:
             line += f" {r['ocr']}" + (f" (or {r['ocr_alt']}?)" if r.get("ocr_alt") else "") + " →"
         line += f" {r['translation'] or '—'}"
-        problem = r.get("problem") if source else for_the_words(r.get("problem"))
-        lines.append(f"{line}   !! {problem}" if problem else line)
+        flagged = r.get("problem")
+        if flags == "words":
+            flagged = for_the_words(flagged)
+        elif flags == "all":
+            flagged = "; ".join(filter(None, (flagged, r.get("hint"))))
+        lines.append(f"{line}   !! {flagged}" if flagged else line)
     return lines
+
+
+def fixed_page(info: dict, rejected: dict[str, dict], note: str | None) -> list[str]:
+    """A page a letterer worked on, as the critic checks it: per rejected region why it was, the text
+    now and what is still flagged; and what the letterer said."""
+    by_id = {r["id"]: r for r in info["regions"]}
+    lines = [f"## {info['page']}"]
+    for rid, was in rejected.items():
+        r = by_id.get(rid)
+        now = ""
+        if r:
+            text = r["translation"].replace("\n", " / ")
+            size = f" ({r['font_size']:.0f}px of {r['max_font']:.0f}px)" if r.get("font_size") else ""
+            flagged = "; ".join(filter(None, (r.get("problem"), r.get("hint"))))
+            now = f" → now {text}{size}" + (f"   !! {flagged}" if flagged else "")
+        lines.append(f"{rid}: rejected: {was['why']}{now}")
+    return [*lines, f"letterer: {note}"] if note else lines
 
 
 def sentences(regions: list[tuple[str, dict]]) -> list[tuple[str, str, str, str]]:
@@ -209,8 +258,8 @@ def sentences(regions: list[tuple[str, dict]]) -> list[tuple[str, str, str, str]
 
 def consistency(glossary: list[dict], infos: list[dict]) -> dict:
     """What a consistency pass looks for: glossary terms whose chosen English is missing where the
-    source has them, variants of a chosen English (Tortiyanos vs Tortiyano), honorifics left in,
-    lines without a speaker, and the open problems."""
+    source has them, variants of a chosen English (Tortiyanos vs Tortiyano), honorifics left in and
+    lines without a speaker."""
     regions = [(info["page"], r) for info in infos for r in info["regions"] if not r.get("dismissed")]
     units = sentences(regions)
     missing, variants = [], defaultdict(set)
@@ -236,5 +285,4 @@ def consistency(glossary: list[dict], infos: list[dict]) -> dict:
         "bubbles_without_speaker": [
             f"{page} {r['id']}" for page, r in regions if r["kind"] == "bubble" and not r.get("speaker")
         ],
-        "problems": [f"{page} {r['id']}: {r['problem']}" for page, r in regions if r.get("problem")],
     }
