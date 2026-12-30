@@ -82,6 +82,12 @@ def add_text(w: WorkPage, boxes: list[Box], remove: Iterable[str] = ()) -> list[
     found: list[Found] = [(_tight(w, box, keep_out), 1.0) for box in boxes]
     image, new = erase(image, found, bubbles, keep_out, panels, w.glyphs, w.models)
     changed = (np.asarray(w.image) != np.asarray(image)).any(axis=2)
+    # what a cleaning touch-up took of the art comes back too: only the canvas has those
+    again = np.zeros_like(changed)
+    for x1, y1, x2, y2 in boxes:
+        again[y1:y2, x1:x2] = True
+    in_bubble = bubble_mask(bubbles, image.size)
+    changed |= again if in_bubble is None else again & (in_bubble == 0)
     w.image = image
     if w.canvas is not None:
         canvas = np.array(w.canvas)

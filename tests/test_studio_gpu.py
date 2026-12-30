@@ -121,8 +121,10 @@ def test_an_agent_translates_a_page_over_mcp(engine, tmp_path):
             )
 
             # the critic: all it judges in one result; its verdict sends a region to a letterer
+            _, text = await call("project_status", project=pid)
+            assert (json.loads(text)["to review"], json.loads(text)["critics"]) == (1, 1)
             result, text = await call("start_review", project=pid, worker="critic")
-            assert [x.type for x in result.content] == ["text", "image"], text
+            assert [x.type for x in result.content] == ["text", "image", "image"], text  # and the original
             assert next(t for t in translations.values() if t) in text
             rid = next(iter(translations))
             result, _ = await call(
@@ -137,7 +139,8 @@ def test_an_agent_translates_a_page_over_mcp(engine, tmp_path):
             _, text = await call("review", project=pid, worker="critic", rejected=why)
             assert json.loads(text) == {"approved": 0, "rejected": {PAGE: [rid]}}
             _, text = await call("project_status", project=pid)
-            assert (json.loads(text)["rejected"], json.loads(text)["rejected_regions"]) == (1, 1)
+            status = json.loads(text)
+            assert (status["rejected"], status["rejected_regions"], status["letterers"]) == (1, 1, 1)
             result, text = await call("start_fixes", project=pid, worker="page-002")
             assert [x.type for x in result.content] == ["text", "image"], text
             (batch,) = json.loads(text)["pages"][PAGE]["regions"]
@@ -416,6 +419,15 @@ def test_regions_on_the_art_are_added_split_merged_and_cleaned(engine, tmp_path)
     out = p.fix_regions(page, "letterer", merge=[[top, bottom]])
     assert len(out["regions"]) == 1 and set(out["replaced"]) == {top, bottom}
     written(p, page)
+
+    # adding it again brings back the art a touch-up took
+    effect = [640, 580, 835, 805]
+    p.fix_regions(page, "letterer", add=[effect])
+    whole = np.asarray(p.image(page, "cleaned"))
+    p.fix_regions(page, "letterer", clean=[[640, 580, 700, 640]])
+    assert not np.array_equal(whole, np.asarray(p.image(page, "cleaned")))
+    (new,) = p.fix_regions(page, "letterer", add=[effect])["regions"]
+    assert np.array_equal(whole, np.asarray(p.image(page, "cleaned")))
 
     # clean: a touch-up changes the page inside its box only
     bubble = next(r for r in regions.values() if r["kind"] == "bubble")

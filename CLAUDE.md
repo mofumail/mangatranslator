@@ -104,7 +104,18 @@ uv run python eval/rebuild_check.py eval/runs/X                                 
   close up, so that nobody spends a turn on looking. The studio rejects by itself only what is
   plainly wrong (`report.plainly_wrong`); small text is the critic's to judge, and an edit's result
   doesn't name it on accepted regions. The coordinator reads only its own part of the playbook, and
-  runs as `claude --agent manga-coordinator`. The translator's cost (51k per page) comes next.
+  runs as `claude --agent manga-coordinator`. Run 8, the first with it: 3.0M for run 7's 36 pages, 84k per
+  page (translator 54%, letterers 24%, coordinator 13%, critics 7%).
+- What run 8 got wrong (#50): critics saw only the rendered pages, so they accepted effects set small,
+  one left in Japanese and a drawing painted over: each image of three pages now comes with one of
+  their originals (18 pages per critic, which keeps a result at twelve images). They asked for sizes a
+  bubble can't hold, and a letterer spent 14% of the run on them: the studio's size is already the
+  biggest its words allow, so critics never name one. Breaks no letterer would make are a problem
+  (`typeset/text.py` `bad_breaks`), letterers get even shares (`Book.batch_to_fix`), and a page whose art
+  a letterer changed comes back to the critic whole.
+- A flat fill covers its region's whole box, which is grown past the detected text, but for the art in it
+  (`clean/outside_text.py` `_around_art`, kept in `Fill.keep_out`). It isn't turned with the text: a turned one
+  left the source lettering beside it.
 - skia's bundled fontconfig prints "Fontconfig error" lines at start; entry points call
   `mangatl.typeset.fontconfig.start_fontconfig_quietly()` first. Never pipe fd 2 through a Python
   thread (it deadlocks on the GIL).

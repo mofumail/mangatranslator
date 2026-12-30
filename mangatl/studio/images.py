@@ -213,10 +213,14 @@ def closeups(
 
 
 def boxes_view(project: StudioProject, page_id: str, boxes: list[list[int]]) -> Image.Image:
-    """Boxes on the rendered page, close up."""
-    page = project.image(page_id, "rendered")
-    tiles = [side_by_side([crop_around(page, [b])], ["cleaned"], max_side=CLOSEUP) for b in boxes]
-    return _shelves(tiles)
+    """Boxes that were cleaned, close up: the original beside the rendered page."""
+    pages, labels = (
+        [project.image(page_id, layer) for layer in ("original", "rendered")],
+        ["original", "rendered"],
+    )
+    return _shelves(
+        [side_by_side([crop_around(p, [b]) for p in pages], labels, max_side=CLOSEUP) for b in boxes]
+    )
 
 
 def contact_sheet(
@@ -252,7 +256,7 @@ def contact_sheet(
             )
         titled = Image.new("RGB", (width, thumb.height + 20))
         titled.paste(thumb, (0, 20))
-        ImageDraw.Draw(titled).text((4, 2), page_id, fill=WHITE, font=_font(15))
+        ImageDraw.Draw(titled).text((4, 2), f"{page_id}  {layer}", fill=WHITE, font=_font(15))
         thumbs.append(titled)
     sheets = [thumbs[k : k + per_image] for k in range(0, len(thumbs), per_image)]
     return [

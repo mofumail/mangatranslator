@@ -15,7 +15,7 @@ pytest.importorskip("PIL")
 from PIL import Image  # noqa: E402
 
 from mangatl.studio import tools  # noqa: E402
-from mangatl.studio.book import Book, natural_key  # noqa: E402
+from mangatl.studio.book import Book, even_share, natural_key  # noqa: E402, even_share
 from mangatl.studio.images import overlay  # noqa: E402
 from mangatl.studio.report import (  # noqa: E402
     STATIC,
@@ -31,6 +31,7 @@ from mangatl.studio.report import (  # noqa: E402
     sentences,
 )
 from mangatl.typeset.style import LetterStyle  # noqa: E402
+from mangatl.typeset.text import bad_breaks
 
 
 def region(**kw):
@@ -343,6 +344,66 @@ def test_a_rejected_region_goes_round_until_it_is_accepted(tmp_path):
     # drafted again: a new page
     b.record_draft("1.png", {"1.png": {}})
     assert b.page("1.png")["rejected"] == {} and b.page("1.png")["rounds"] == 0
+
+
+def test_letterers_share_the_rejected_regions():
+    """The critic loop's first run: one letterer got 4 regions, the other 21."""
+    assert even_share(24, 24) == 24 and even_share(25, 24) == 12.5 and even_share(0, 24) == 0
+
+
+def test_batches_are_even_and_leave_nothing(tmp_path):
+    names = [f"{k:02}.png" for k in range(1, 18)]
+    b = book(tmp_path, *names)
+    b.claim(names, "critic")
+    many = {f"r{k}": "tiny" for k in range(4)}
+    b.review(
+        {name: many if name == names[-1] else {"r1": "tiny"} for name in names[1:]}
+        | {names[0]: {f"r{k}": "x" for k in range(6)}},
+        "critic",
+    )
+    first = b.batch_to_fix()
+    b.claim(first, "letterer-1")
+    second = b.batch_to_fix()
+    b.claim(second, "letterer-2")
+    assert sorted(first + second) == names and b.batch_to_fix() == []
+    sizes = [sum(len(b.page(p)["rejected"]) for p in batch) for batch in (first, second)]
+    assert sum(sizes) == 25 and max(sizes) <= 13
+
+
+def test_a_page_whose_art_changed_is_seen_whole_again(tmp_path):
+    b = book(tmp_path, "1.png")
+    b.claim(["1.png"], "critic")
+    b.review({"1.png": {"r1": "leftover Japanese"}}, "critic")
+    b.edited("1.png", ["r1"], art=True)
+    assert b.page("1.png")["art_changed"] and b.page("1.png")["rejected"]["r1"]["edited"]
+    b.claim(["1.png"], "critic")
+    b.review({}, "critic")
+    assert not b.page("1.png")["art_changed"]
+
+
+def test_words_broken_where_no_letterer_would_are_a_problem():
+    """The critic loop's first run: A-/greed, would-/n't and To-/ge-/ther, to reach a size."""
+    for text, broken in (
+        ("A-\ngreed.", "A-/greed"),
+        ("I\nwould-\nn't.", "would-/n't"),
+        ("To-\nge-\nther,\nfor-\never.", "To-/ge-/ther"),
+        ("**A-**\n**greed**", "A-/greed"),
+    ):
+        assert bad_breaks(text) == [broken]
+    assert problem_of(region(translation="A-\ngreed.")) == "bad break: A-/greed"
+    fine = (
+        "Check-\nmate.",
+        "B-\nb-\nbut",
+        "I-\nI'm",
+        "S-\nrank",
+        "an A-\nrank",
+        "X-\nray",
+        "T-\nthat",
+        "that other-\nworlder's",
+        "mur-\ndered\n...!?",
+        "other-\nworld-\ners",
+    )
+    assert not [text for text in fine if bad_breaks(text)]
 
 
 def test_the_critic_checks_a_fix_against_what_it_asked():

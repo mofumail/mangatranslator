@@ -115,7 +115,8 @@ def redraft(project: StudioProject, pages: list[str], worker: str = "coordinator
 @reader
 def project_status(project: StudioProject, wait_seconds: int = 0):
     """How far the chapter is: pages by state (to translate, to review, rejected, approved, left to
-    the user after two rounds of fixes), rejected regions, who works on what, draft errors.
+    the user after two rounds of fixes), rejected regions, how many `critics` or `letterers` to
+    start for what waits, who works on what, draft errors.
     `wait_seconds` (up to 600) first waits for a running draft to finish."""
     project.wait_draft(min(wait_seconds, MAX_WAIT_S))
     return project.progress()
@@ -126,9 +127,10 @@ def project_status(project: StudioProject, wait_seconds: int = 0):
 def start_review(project: StudioProject, worker: str, pages: list[str] | None = None, instead_of: str = ""):
     """The critic's pages, all it needs in one result: the notes, the English in reading order with
     what the studio measured (`!!`), and the rendered pages, three to an image (red: a problem,
-    orange: a hint). Of pages a letterer fixed: only the regions that were rejected, close up.
-    Default: up to 36 pages that wait for a review. instead_of: a critic that returned without a
-    verdict, whose pages these are."""
+    orange: a hint), each image followed by the originals of its three. Of pages a letterer fixed:
+    only the regions that were rejected, close up (all of it if the art was changed). Default: your
+    share of the pages that wait for a review, up to 18. instead_of: a critic that returned without
+    a verdict, whose pages these are."""
     text, images = project.start_review(pages, worker, instead_of)
     return text, *images
 
@@ -146,10 +148,10 @@ def review(project: StudioProject, worker: str, rejected: dict[str, dict[str, st
 
 @tool
 def start_fixes(project: StudioProject, worker: str, instead_of: str = ""):
-    """A letterer's batch, all it needs in one result: up to 24 rejected regions on pages nobody
-    else has, each with why it was rejected, its text and measurements, and the original beside the
-    render, close up; with the notes and the presets. instead_of: a letterer that returned without
-    finish_fixes, whose pages these are."""
+    """A letterer's batch, all it needs in one result: its share of the rejected regions (about 24
+    at most), on pages nobody else has, each with why it was rejected, its text and measurements,
+    and the original beside the render, close up; with the notes and the presets. instead_of: a
+    letterer that returned without finish_fixes, whose pages these are."""
     out, images = project.start_fixes(worker, instead_of)
     count = sum(len(page["regions"]) for page in out["pages"].values())
     return {**out, "summary": f"{count} rejected regions on {', '.join(out['pages'])}"}, *images
@@ -290,7 +292,8 @@ def fix_regions(
     one text-on-art region that holds several texts; merge: [[region ids]] text-on-art
     regions that are one text; clean: boxes around leftover lettering to erase. One render;
     returns the new regions, the replaced ones' source and translation, per cleaned box the
-    share of its pixels that changed, and all of these close up as they are now."""
+    share of its pixels that changed, and all of these close up beside the original (a frame
+    line or a drawing in a cleaned box may be gone with the letters)."""
     info = project.fix_regions(page, worker, add=add, split=split, merge=merge, clean=clean)
     out = {**agent_page(info), **{k: info[k] for k in ("replaced", "cleaned") if info[k]}}
     done = sum(1 for c in info["cleaned"] if c["changed"])

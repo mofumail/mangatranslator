@@ -19,6 +19,7 @@ with those, until the critic has seen them again.
 from __future__ import annotations
 
 import json
+import math
 import re
 import threading
 import time
@@ -31,7 +32,14 @@ IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
 CLAIM_TTL_S = 15 * 60  # a claim nobody renews lapses
 ACTIVITY_KEPT = 5000  # in memory, for the UI (all of it stays in activity.jsonl)
 FIX_ROUNDS = 2  # a page the critic rejects more often than this is left to the user
+MAX_REVIEW_PAGES = 18  # what one critic judges: twelve images, half of them the originals
+MAX_FIXES = 24  # rejected regions in one letterer's batch, about
 WHOLE_PAGE = "page"  # what the critic rejects instead of a region: something no region has
+
+
+def even_share(total: int, most: int) -> float:
+    """What each gets of `total` when as few as can be share it and nobody takes more than `most`."""
+    return total / max(1, math.ceil(total / most))
 
 
 class StudioError(ValueError):
@@ -226,6 +234,17 @@ class Book:
             and not self.claimed_by(page_id)
         }
 
+    def batch_to_fix(self) -> list[str]:
+        """The pages a letterer gets: an even share of the rejected regions."""
+        waiting, batch, size = self.to_fix(), [], 0
+        share = even_share(sum(len(regions) for regions in waiting.values()), MAX_FIXES)
+        for page_id, regions in waiting.items():
+            if size >= share:
+                break
+            batch.append(page_id)
+            size += len(regions)
+        return batch
+
     def review(self, rejected: dict[str, dict[str, str]], worker: str) -> dict[str, str]:
         """The critic's verdict on the pages it holds: what it rejects, per region with what to
         change; the pages with nothing rejected are approved. Returns each page's state."""
@@ -242,6 +261,7 @@ class Book:
                 page, regions = self.page(page_id), rejected.get(page_id) or {}
                 page["state"] = "rejected" if regions else "approved"
                 page["rejected"] = {rid: {"why": str(why).strip()} for rid, why in regions.items()}
+                page["art_changed"] = False
                 if regions:
                     page["rounds"] = page.get("rounds", 0) + 1
                 notes = "\n".join(f"{rid}: {r['why']}" for rid, r in page["rejected"].items())
@@ -251,9 +271,12 @@ class Book:
             self.save()
             return {p: self.page(p)["state"] for p in pages}
 
-    def edited(self, page_id: str, regions: list[str]) -> None:
-        """Note which rejected regions were worked on (any edit is one of the whole page)."""
+    def edited(self, page_id: str, regions: list[str], art: bool = False) -> None:
+        """Note which rejected regions were worked on (any edit is one of the whole page), and
+        whether the `art` changed, outside them too: the critic then sees the whole page again."""
         with self.lock:
+            if art:
+                self.page(page_id)["art_changed"] = True
             for rid, r in (self.page(page_id).get("rejected") or {}).items():
                 if rid in regions or rid == WHOLE_PAGE:
                     r["edited"] = True

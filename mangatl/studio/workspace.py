@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import threading
 import time
@@ -25,7 +26,7 @@ import numpy as np
 from PIL import Image
 
 from mangatl.clean.outside_text import paint_fill
-from mangatl.common.boxes import bounds, share_in
+from mangatl.common.boxes import bounds, overlap, share_in
 from mangatl.common.images import save_png
 from mangatl.common.log import log_message
 from mangatl.engine import Engine, Priority
@@ -36,7 +37,15 @@ from mangatl.pipeline.work import WorkPage, load, save
 from mangatl.project.model import Region
 from mangatl.project.store import open_project
 from mangatl.settings import Settings
-from mangatl.studio.book import FIX_ROUNDS, WHOLE_PAGE, Book, StudioError
+from mangatl.studio.book import (
+    FIX_ROUNDS,
+    MAX_FIXES,
+    MAX_REVIEW_PAGES,
+    WHOLE_PAGE,
+    Book,
+    StudioError,
+    even_share,
+)
 from mangatl.studio.images import LAYERS, closeups, contact_sheet, crop_around, review_image, side_by_side
 from mangatl.studio.report import (
     agent_region,
@@ -55,8 +64,6 @@ from mangatl.typeset.style import LetterStyle, default_preset, resolve
 
 WORK_CACHE = 8  # stored pages kept loaded (a page's images and masks)
 MAX_PREVIEWS = 4
-MAX_REVIEW_PAGES = 36  # what one critic judges: twelve images
-MAX_FIXES = 24  # rejected regions in one letterer's batch
 TAKEN_OVER = 0.6  # a text-on-art region this much inside an added box is replaced by it
 REGION_FIELDS = {"speaker", "source", "dismissed", "link"}  # what annotate_regions sets
 SCRIPT_FIELDS = {"order", "regions", "links", "translations", "speakers", "styles"}
@@ -412,7 +419,8 @@ class StudioProject(Book):
             done = {"added": added, "split": split, "merged": merge, "cleaned": cleans}
             what = ", ".join(f"{len(v)} {k}" for k, v in done.items() if v)
             info = self._commit(w, f"regions {what} by {worker}")
-            self.edited(page_id, used)
+            under = [r.id for r in w.regions if any(overlap(r.bbox, box) > 0 for box in cleans)]
+            self.edited(page_id, used + under, art=True)
         return {**_only(info, new), "replaced": replaced, "cleaned": cleaned}
 
     def preview(self, page_id: str, region_id: str, variants: list[dict]) -> tuple[Image.Image, list[dict]]:
@@ -521,11 +529,14 @@ class StudioProject(Book):
         self, pages: list[str] | None, worker: str, instead_of: str = ""
     ) -> tuple[str, list[Image.Image]]:
         """What the critic judges, in one go: the notes, the English of the pages with what the
-        studio measured, and the rendered pages, three to an image; of pages a letterer fixed, only
-        the regions it had rejected, close up. The pages are its own until its verdict (review).
-        Default: every translated page nobody has judged since its last fixes."""
+        studio measured, and the rendered pages, three to an image, each image followed by one of
+        their originals; of pages a letterer fixed without touching the art, only the regions it had
+        rejected, close up. The pages are its own until its verdict (review). Default: its share of
+        the translated pages nobody has judged since their last fixes."""
         if instead_of:
             self.let_go(instead_of)
+        if pages and len(pages) > MAX_REVIEW_PAGES:
+            raise StudioError(f"at most {MAX_REVIEW_PAGES} pages for one critic")
         with self.lock:
             waiting = [
                 p
@@ -535,7 +546,7 @@ class StudioProject(Book):
                 and self._written(p)
                 and self.claimed_by(p) in (None, worker)
             ]
-            chosen = pages or waiting[:MAX_REVIEW_PAGES]
+            chosen = pages or waiting[: math.ceil(even_share(len(waiting), MAX_REVIEW_PAGES))]
             if not chosen:
                 raise StudioError("no page waits for a review")
             for page_id in chosen:
@@ -553,7 +564,7 @@ class StudioProject(Book):
             again = page.get("state") == "fixed"
             if again:
                 fixed += fixed_page(info, rejected, note)
-            if again and rejected.keys() <= ids:
+            if again and rejected.keys() <= ids and not page.get("art_changed"):
                 close += [(page_id, rid) for rid in rejected]
             else:
                 whole.append(page_id)
@@ -562,8 +573,9 @@ class StudioProject(Book):
         text += [f"# Pages\n{script}"] if whole else []
         text += ["# Fixed since you rejected them\n" + "\n".join(fixed)] if fixed else []
         text += [f"({left} more pages wait for a review)"] if left else []
-        sheets = contact_sheet(self, whole, "rendered", per_image=3) if whole else []
-        return "\n\n".join(text), [*sheets, *closeups(self, close)]
+        layers = [contact_sheet(self, whole, layer, per_image=3) for layer in ("rendered", "original")]
+        pairs = [image for pair in zip(*layers, strict=True) for image in pair]
+        return "\n\n".join(text), [*pairs, *closeups(self, close)]
 
     def _written(self, page_id: str) -> bool:
         """Whether the page has its English (or no text at all)."""
@@ -596,13 +608,7 @@ class StudioProject(Book):
             self.let_go(instead_of)
         with self.lock:
             batch = [p for p in self.held(worker) if self.page(p).get("state") == "rejected"]
-            waiting, size = self.to_fix(), 0
-            if not batch:
-                for page_id, regions in waiting.items():
-                    if batch and size + len(regions) > MAX_FIXES:
-                        break
-                    batch.append(page_id)
-                    size += len(regions)
+            waiting, batch = self.to_fix(), batch or self.batch_to_fix()
             if not batch:
                 raise StudioError("nothing is rejected, or other workers have it")
             self.claim(batch, worker)  # in one step with the choice: letterers start at the same time
@@ -631,7 +637,8 @@ class StudioProject(Book):
         return out, [*closeups(self, close), *(review_image(self, p)[0] for p in whole)]
 
     def progress(self) -> dict:
-        """How far the chapter is: counts, and only the pages that need something."""
+        """How far the chapter is: counts, how many critics or letterers that takes, and only the
+        pages that need something."""
         pages = {p: self.meta["pages"][p] for p in self.pages}
         done = {p: page for p, page in pages.items() if page.get("draft") == "drafted"}
         states = defaultdict(list)
@@ -648,8 +655,10 @@ class StudioProject(Book):
         if drafting := len(pages) - len(done) - len(errors):
             out["still_drafting"] = drafting
         out.update({state: len(found) for state, found in states.items()})
-        if fixes := self.to_fix():
-            out["rejected_regions"] = sum(len(regions) for regions in fixes.values())
+        if waiting := sum(1 for p in states["to review"] if not self.claimed_by(p)):
+            out["critics"] = math.ceil(waiting / MAX_REVIEW_PAGES)
+        if fixes := sum(len(regions) for regions in self.to_fix().values()):
+            out.update(rejected_regions=fixes, letterers=math.ceil(fixes / MAX_FIXES))
         holders = defaultdict(list)
         for p in pages:
             if holder := self.claimed_by(p):
@@ -726,7 +735,7 @@ class StudioProject(Book):
             image = w.canvas or w.image
             for r in w.regions:
                 if r.art and r.art.fill:
-                    image = paint_fill(image, r, r.art.tilt)
+                    image = paint_fill(image, r)
             return image.convert("RGB")
 
     # ------------------------------------------------------------------ finishing

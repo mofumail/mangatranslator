@@ -42,6 +42,8 @@ uv run python eval/rebuild_check.py eval/runs/x             # every page rebuilt
   (keeping the other-language block changes the translations, so this variant has its own fixtures),
   `run --name ref-budget --sets om10,ch6 --set runtime.vram_budget_mb=1200`,
   `run --name ref-grow --sets om10,ch6 --set typesetting.grow_short_text=true`.
+- Take a new reference with `run`, not by renaming a run: its projects hold the absolute paths of their
+  pages, and `rebuild_check.py` then finds none.
 - The studio's lettering defaults (presets, em dash, synthetic styles, growing short text,
   breaking words and thinner margins in narrow bubbles) are off in harness runs, so the fixtures decide all styling; `ref-grow` turns growing short text on.
   Pages are written without PNG optimisation (`output.png_compression=0`): they are compared by

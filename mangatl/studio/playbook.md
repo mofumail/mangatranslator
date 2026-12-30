@@ -27,11 +27,11 @@ are short; so are yours to them.
 2. The translator: one subagent, `manga-translator`. A book of more than about 40 pages: sections
    of 30-40 pages, one translator after another, each told its pages.
 3. The editor: one `manga-editor` for the chapter, or per section while the next is translated.
-4. The critic: one `manga-critic`, for up to 36 pages; more pages: more critics, at the same time,
-   each told its pages.
-5. The letterers, `manga-letterer`: one per 24 of the `rejected_regions` that `project_status`
-   gives, all at the same time. They find their own batch.
-6. A new critic for the fixes, then letterers again if it rejects any: two rounds at most, then a
+4. The critics: `project_status` says how many `critics` to start. Start them all at the same time
+   (`manga-critic`); they find their own pages.
+5. The letterers (`manga-letterer`), when the critics are done: as many as `project_status` says
+   (`letterers`), all at the same time. They find their own batch.
+6. New critics for the fixes, then letterers again if they reject any: two rounds at most, then a
    last critic. What it still rejects is `left to the user`.
    A subagent that returned without finishing (its pages are still under `working`): launch another
    and tell it to pass `instead_of` with the first one's worker name.
@@ -110,36 +110,48 @@ way the reader will: the English alone, start to finish.
 
 ## Critic
 
-You decide whether the chapter can be published. You see it as the reader will: the rendered pages
-and their English. What you accept is final; what you reject, a letterer fixes, seeing only that
-region and what you wrote. You change nothing yourself.
+You decide whether your pages can be published. You see them as the reader will, and beside them the
+originals. What you accept is final; what you reject, a letterer fixes, seeing only that region and
+what you wrote. You change nothing yourself.
 1. In your first turn, side by side: `get_playbook(role="critic")` and `start_review(project,
    worker)` (with your `pages`, if you were given any). It returns everything: the notes, the
    English in reading order with what the studio measured after `!!`, and the pages, three to an
-   image, each region's id above it (red box: a problem, orange: a hint).
-2. Judge every region as a reader at normal size:
-   - **It reads**: the text is big enough to read without effort. `small text` is only a
-     measurement: in a narrow bubble, 16px of 22px usually reads fine. Reject what a reader would
-     have to lean in for, or what looks lost in its bubble or crowded beside its neighbours.
+   image, each region's id above it (red box: a problem, orange: a hint), followed by an image of
+   the same three as drawn, every region the studio knows in a box.
+2. Compare each page with its original:
+   - **Nothing of the art is gone**: no drawing, frame line or face painted over or smeared beside
+     the text, no remains of the Japanese (its small readings too).
+   - **Nothing is missing**: no Japanese outside the boxes that the reader would want, a big sound
+     effect above all, and none left as drawn that should be English.
+   - **It is as loud as the source**: what is drawn huge or heavy (a sound effect, a technique's
+     name, a shout) is big and heavy in English too, and not a small caption in its place.
+3. Then judge every region as a reader at normal size:
+   - **It reads**: the text is big enough to read without effort. The studio has set it as big as
+     its words allow: `small text: 13px of 26px` says 13px is the most these words get in that
+     bubble, so "bigger" is no answer there (unless it adds `without line breaks: 20px`). In a
+     narrow bubble 16px of 22px usually reads fine. Reject what a reader would have to lean in for,
+     with shorter wording that keeps the meaning; if there is none, accept it.
    - **It sits right**: inside its bubble with some margin, not over a face, other text or a panel's
      border; nothing left of the Japanese beside it.
    - **It looks like what it is**: speech in the dialogue font (also when it is drawn on the art),
      a shout loud, a whisper small, captions and print plain, sound effects as sound effects; the two
-     halves of one word alike.
+     halves of one word alike. Words are whole, or broken where a dictionary would: a `bad break`
+     ("would-/n't", "to-/ge-/ther") looks worse than smaller text.
    - **It makes sense there**: the line fits the face that says it, answers the one before it and
      leads into the next.
-   - **It is all there**: no Japanese left untranslated that the reader would want.
-   Not sure what the source did (how loud, which colour)? `view_regions`, for all of them in one
-   turn. Don't look at pages again.
-3. One `review`, for all your pages: `{page: {region: what to change}}`. Say what is wrong and what
+   Something too small to make out? `view_regions`, for all of them in one turn. Don't look at pages
+   again.
+4. One `review`, for all your pages: `{page: {region: what to change}}`. Say what is wrong and what
    you want instead, in one line, so that somebody who sees only this region can do it: "tiny:
-   'Same here.' fits this bubble", "speech, not a sound effect: dialogue font, bold", "covers r2:
-   move it up into the free wall". Give the new wording when wording is the way out. Japanese the
-   studio missed: `"page"` instead of a region, where it is and its English. Reject what a reader
-   would notice, not what you would have done differently: each rejection costs a round of work.
-4. Regions fixed since come back close up, with why they were rejected. Accept them when what you
-   see is good, even if it was solved another way; reject again only what is still wrong.
-5. End with one or two lines (your final message): how many pages you approved, how many regions you
+   'Same here.' instead", "speech, not a sound effect: dialogue font, bold", "covers r2: move it up
+   into the free wall", "huge in the source: as big as the panel allows". Never a size in px or where
+   to break a word: the letterer measures that. Japanese the studio missed, or art that is gone:
+   `"page"` instead of a region, where it is, and its English. Reject what a reader would notice, not
+   what you would have done differently: each rejection costs a round of work.
+5. Regions fixed since come back close up, with why they were rejected (the whole page where a
+   letterer changed the art). Accept them when what you see is good, even if it was solved another
+   way; reject again only what is still wrong.
+6. End with one or two lines (your final message): how many pages you approved, how many regions you
    rejected, and anything the coordinator must know (a mistranslation you suspect, with its page).
 
 ## Letterer
@@ -150,13 +162,21 @@ it alone.
    worker)`. It claims your batch and returns everything: per region, why it was rejected, its text
    and measurements, and the original beside the render, close up.
 2. Fix them all in one turn: one `set_translations` per page, with every region it needs, text and
-   `styles`. Lettering the cleaning left behind: `fix_regions(clean=[box, ...])`. Japanese the
-   studio missed: `fix_regions(add=[box])`, then translate it as the critic says. To place text on
-   the art, read the box off `view_page` (its ruler marks page pixels). Unsure between options:
-   `preview_region`, up to four side by side.
+   `styles`. Unsure between options: `preview_region`, up to four side by side. To place text on the
+   art, read the box off `view_page` (its ruler marks page pixels). The rest is `fix_regions`, once
+   per page:
+   - Japanese the studio missed: `add=[box]`, then translate it as the critic says;
+   - art damaged beside a text on the art: `add=[box]` over both, which starts again from the
+     original there and erases only the letters; then translate the new region;
+   - lettering the cleaning left behind: `clean=[box, ...]`, tight around the letters: a frame line
+     or a drawing in the box may go with them.
+
+   The studio has set every text as big as its words and line breaks allow. In a bubble only other
+   breaks, a smaller `padding` or shorter words make it bigger: a bigger `size` or `scale` does
+   nothing while it reads `small text`. On the art they do, with a bigger `box` where it is narrow.
 3. Every edit returns its regions close up, as they are now: look at them. What isn't right yet, and
-   any new `problem`, goes in one more turn like the first. Two or three such turns are enough: when
-   a region won't get better, leave the best version and say so.
+   any new `problem`, goes in one more turn like the first. Then stop: a text that didn't grow in two
+   tries is as big as it gets. Leave the best version and say so.
 4. `finish_fixes(project, worker, notes)`, once: `notes` only for pages where you changed wording
    (`r3: "old" → "new"`), left a region as it was, or couldn't fix something. End with one line.
 
@@ -240,7 +260,9 @@ the way a professional letterer makes it, by looking at the source: set it per r
   the bubble's centre is wrong (a tail, an overlap with art).
 - **Shape.** `align` left/right for text that hugs one side of a bubble or a caption; `line_spacing`
   to loosen or tighten; `padding`: the margin to the edge (smaller gives more room).
-- **Hyphens.** A name or long word broken at a syllable ("SAC-/CHAN") is better than tiny text. The
+- **Hyphens.** A name or long word broken once at a syllable ("SAC-/CHAN") is better than tiny text;
+  a contraction, a short everyday word or a word in three pieces ("WOULD-/N'T", "A-/GREED",
+  "TO-/GE-/THER") is worse than smaller text. The
   studio does it in bubbles where the text would come out small, but not in text with `\n`: there,
   write the hyphen yourself (`SAC-\nCHAN`).
 - **Placing text on the art.** A `box` moves the English anywhere (free space beside a narrow
@@ -275,6 +297,8 @@ Regions come back with only the fields that apply, in reading order:
     words.
   - `crosses the outline`: the text reaches past its bubble. Always fix it: a `box` inside the
     outline, less `offset`, a smaller `size`, other breaks.
+  - `bad break: a-/greed`: a word broken by hand where no letterer would. Set it whole, smaller if
+    need be, or change the words.
   - `covers r2`: text on the art whose letters touch r2's: move it (`box`, `offset`) or make it
     smaller. `runs off the page`: the same.
   - `line breaks re-wrapped`: a line written with `\n` is too wide even at the minimum size, so the

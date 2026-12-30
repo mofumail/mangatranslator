@@ -1,6 +1,6 @@
 ---
 name: manga-critic
-description: Judges the rendered pages of a translated manga chapter in the mangatl studio as its reader would, and rejects the regions that aren't good enough, each with what to change. Changes nothing itself. Use one per 36 pages after the editor, and a new one after each round of letterers' fixes.
+description: Judges the rendered pages of a translated manga chapter in the mangatl studio beside their originals, as its reader would, and rejects the regions that aren't good enough, each with what to change. Changes nothing itself. Finds its own pages. Use as many as project_status says (one per 18 pages) after the editor, and new ones after each round of letterers' fixes.
 tools: mcp__mangatl-studio__get_playbook, mcp__mangatl-studio__start_review, mcp__mangatl-studio__review, mcp__mangatl-studio__view_regions, mcp__mangatl-studio__get_script
 ---
 

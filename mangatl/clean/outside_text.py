@@ -47,8 +47,7 @@ def erase(
     models: Models,
 ) -> tuple[Image.Image, list[Region]]:
     """The page without this text, and the text's regions. Flat fills are left to the renderer
-    (`OnArt.fill`), which paints them at the angle the translation is drawn at. `keep_out`: see
-    bubble_mask."""
+    (`OnArt.fill`). `keep_out`: see bubble_mask."""
     boxes: list[Box] = [tuple(int(c) for c in box) for box, _ in found]  # type: ignore[misc]
     room = grown([box for box, _ in found], [b.bbox for b in bubbles], panels, image.size)
     on_dark = [_on_dark(image, box) for box in boxes]
@@ -91,7 +90,11 @@ def erase(
         inside[y1:y2, x1:x2] = mask[y1:y2, x1:x2]
         if plain or not inside.any():
             for i in group:
-                regions[i].art.fill = Fill(background, keep_out)  # type: ignore[union-attr]
+                art, bbox = regions[i].art, regions[i].bbox
+                assert art is not None and letters is not None
+                art.fill = Fill(
+                    background, _around_art(page, bbox, art.detected, background, letters, keep_out)
+                )
         else:
             image = inpaint(image, glyphs.letters_in(inside), models)
     for region in regions:
@@ -100,6 +103,34 @@ def erase(
         near = exact or [c for box, c in colors if holds_center(box, region.bbox)]
         region.art.text_color = near[0] if near else region.art.text_color
     return image, regions
+
+
+def _around_art(
+    page: np.ndarray, bbox: Box, detected: Box, color: Color, letters: np.ndarray, keep_out: np.ndarray | None
+) -> np.ndarray | None:
+    """`keep_out` with the art in a region's box: the box is bigger than the text was, and a fill of
+    all of it covered drawings and frame lines beside the text. Art is each connected shape of the
+    page that stands out from the background and isn't, for the most part, lettering or inside the
+    detection; where it runs through the detection it stays too, but for what is right beside a letter."""
+    height, width = page.shape[:2]
+    off = cv2.absdiff(page, np.full_like(page, color[::-1])).max(axis=2) > TOLERANCE
+    count, labels = cv2.connectedComponents(off.astype(np.uint8))
+    shapes = labels.astype(np.intp)
+    own = np.zeros((height, width), bool)
+    x1, y1, x2, y2 = detected
+    own[max(0, y1 - RING) : y2 + RING, max(0, x1 - RING) : x2 + RING] = True
+    text = np.bincount(shapes[letters | own], minlength=count)
+    is_art = 2 * text < np.bincount(shapes.ravel(), minlength=count)
+    is_art[0] = False  # the background
+    beside = cv2.dilate(letters.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+    x1, y1, x2, y2 = clip(bbox, (width, height))
+    box = np.s_[y1:y2, x1:x2]
+    art = is_art[shapes[box]] & ~(own & beside)[box]
+    if not art.any():
+        return keep_out
+    kept = np.zeros((height, width), np.uint8) if keep_out is None else keep_out.copy()
+    kept[box][art] = 255
+    return kept
 
 
 def _with_margin(box: Box, size: tuple[int, int]) -> Box:
@@ -157,34 +188,14 @@ def paint(image: Image.Image, mask: np.ndarray, color: Color) -> Image.Image:
     return painted
 
 
-def paint_fill(image: Image.Image, region: Region, turned: float) -> Image.Image:
-    """The region's flat fill painted, turned by `turned` degrees."""
+def paint_fill(image: Image.Image, region: Region) -> Image.Image:
+    """The region's flat fill painted: its whole box, but for what the fill keeps out of. It isn't
+    turned with the text: a turned one left source lettering beside it."""
     assert region.art is not None and region.art.fill is not None
     fill = region.art.fill
-    mask = _box_mask(clip(region.bbox, image.size), image.size, turned)
+    x1, y1, x2, y2 = clip(region.bbox, image.size)
+    mask = np.zeros((image.height, image.width), bool)
+    mask[y1:y2, x1:x2] = True
     if fill.keep_out is not None:
         mask &= fill.keep_out == 0
     return paint(image, mask, fill.color)
-
-
-def _box_mask(box: Box, size: tuple[int, int], degrees: float) -> np.ndarray:
-    """The box, or when turned a shrunken copy of it, clipped to the box: its corners can reach
-    past it, onto art the plain-background check never sampled, such as a panel border."""
-    x1, y1, x2, y2 = box
-    mask = np.zeros((size[1], size[0]), np.uint8)
-    if abs(degrees) <= 0.01:
-        mask[y1:y2, x1:x2] = 1
-        return mask > 0
-    x, y = (x1 + x2) / 2.0, (y1 + y2) / 2.0
-    turn = math.radians(degrees)
-    c, s = math.cos(turn), math.sin(turn)
-    shrink = max(0.70, c)
-    w, h = (x2 - x1) * shrink / 2.0, (y2 - y1) * shrink / 2.0
-    corners = [
-        [x + dx * w * c - dy * h * s, y + dx * w * s + dy * h * c]
-        for dx, dy in ((-1, -1), (1, -1), (1, 1), (-1, 1))
-    ]
-    cv2.fillPoly(mask, [np.array(corners, np.int32)], 1)
-    inside = np.zeros_like(mask)
-    inside[y1:y2, x1:x2] = mask[y1:y2, x1:x2]
-    return inside > 0

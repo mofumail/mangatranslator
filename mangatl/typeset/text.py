@@ -114,6 +114,31 @@ def break_lines(
     return lines[::-1]
 
 
+_BY_HAND = re.compile(r"[\w'’‘]+(?:-\n[\w'’‘]+)+")
+_GRADED = {"rank", "class", "grade", "level", "tier", "type", "side", "mail"}  # "A-rank" has its own hyphen
+MANY_BREAKS = 10  # letters: a shorter word is broken once at most
+
+
+def bad_breaks(text: str) -> list[str]:
+    """The words an agent broke where no letterer would: a single letter left alone ("A-/greed",
+    "would-/n't"), or two breaks in a short word. A stutter ("T-/that") and a word broken at its own
+    hyphen ("S-/rank") are fine."""
+    found = []
+    for m in _BY_HAND.finditer(text.replace("*", "")):
+        pieces = m.group().split("-\n")
+        while len(pieces) > 1 and len(pieces[0]) == 1 and pieces[0].lower() == pieces[1][:1].lower():
+            del pieces[0]  # a stutter
+        # what a possessive or a contraction ends in is no syllable
+        sizes = [len(re.sub(r"['’‘].*|\W", "", piece)) for piece in pieces]
+        if len(pieces) < 2:
+            continue
+        # a syllable of one letter is a vowel
+        opens = pieces[0].lower() in set("aeiou") and pieces[1].lower() not in _GRADED
+        if opens or min(sizes[1:]) < 2 or (len(pieces) > 2 and sum(sizes) < MANY_BREAKS):
+            found.append("-/".join(pieces))
+    return found
+
+
 # --- breaking a word --------------------------------------------------------------------------
 # One syllable of romanized Japanese, as names are written (Hepburn: "shi", "tsu", a closing n or
 # half of a doubled consonant). English words rarely split into these all the way through.

@@ -8,9 +8,9 @@ It reads the chapter(s), keeps a glossary of terms and character notes,
 writes the target language, reviews the rendered pages as a critic, and sends the lettering that
 isn't good enough to sub-agents for another round.
 
-A run costs about **350k tokens per page**, 91% of them cache reads (the latest measured run: 36 pages from
-opening the folder to the export, 12.7M tokens over all agents, December 2026, before the critic loop
-described below; [`eval/usage.py`](eval/usage.py) measures yours).
+A run costs about **85k tokens per page**, 86% of them cache reads (the latest measured run: 36 pages from
+opening the folder to the export, 3.0M tokens over all agents, December 2026;
+[`eval/usage.py`](eval/usage.py) measures yours).
 
 ```bash
 uv run python studio.py                                                  # UI: http://127.0.0.1:7870
@@ -66,8 +66,8 @@ al., AAAI 2021; CC BY-NC 4.0): *Tojime no Siora*, `eval/in/tojime_no_siora/`.
  editor (the English alone)
    get_script, set_script             the script without the Japanese
  critic (every rendered page)
-   start_review            ◄──        the English, what the studio measured, and
-                                      the pages, in one result
+   start_review            ◄──        the English, what the studio measured, the
+                                      pages and their originals, in one result
    review                  ──►        accept, or reject regions, each with why
  letterer (a batch of rejected regions)
    start_fixes             ◄──        each region, why, original beside rendered
@@ -95,10 +95,11 @@ works like a scanlation team:
    rewording what doesn't fit.
 3. An **editor** reads the English alone, start to finish, and rewrites the lines that read stiff
    or translated (text only, so it costs little).
-4. The studio letters every page by itself, and a **critic** judges the result as a reader would: 36
-   pages in one look, three to an image, beside their English. It rejects the regions that aren't
-   good enough, each with what to change; the studio adds those that measure as plainly wrong (they
-   don't fit, cross their outline, cover other text, run off the page).
+4. The studio letters every page by itself, and **critics** judge the result as a reader would: 18
+   pages each in one look, three to an image, beside the originals and with their English. They
+   reject the regions that aren't good enough, each with what to change; the studio adds those that
+   measure as plainly wrong (they don't fit, cross their outline, cover other text, run off the
+   page).
 5. **Letterers** fix the rejected regions, and only those: presets, sizes, line breaks, placement,
    cleaning. The critic then checks each fix against what it asked, close up; what it still rejects
    after two rounds is listed for you at the end.
@@ -114,8 +115,8 @@ claude --agent manga-coordinator      # a session for studio runs; then: transla
 ```
 
 The coordinator is the session you talk to, and it re-reads everything that session loads on every
-turn (52k tokens before it opened the chapter in the measured run), so start it as above rather than
-in your everyday session; `--strict-mcp-config --mcp-config <config with mangatl-studio>` keeps your
+turn (7k tokens started like this; 52k in an everyday session with plugins and other MCP servers),
+so start it as above rather than in your everyday session; `--strict-mcp-config --mcp-config <config with mangatl-studio>` keeps your
 other MCP servers out of it too. [`eval/usage.py`](eval/usage.py) reports what a run cost from Claude
 Code's transcripts (advisor calls apart).
 

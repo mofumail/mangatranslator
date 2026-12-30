@@ -62,10 +62,10 @@ class Cleaning:
 
 @dataclass
 class Fill:
-    """A solid fill over the source lettering, painted with the translation, at its angle."""
+    """A solid fill over the source lettering, painted with the translation."""
 
     color: Color
-    keep_out: Mask | None = None  # what it must not cover (bubbles)
+    keep_out: Mask | None = None  # what it must not cover: bubbles, art in the box
 
 
 @dataclass

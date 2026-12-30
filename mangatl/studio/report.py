@@ -16,6 +16,7 @@ from PIL import ImageFont
 
 from mangatl.typeset.fonts import font_files
 from mangatl.typeset.style import SMALL_TEXT, LetterStyle, default_preset
+from mangatl.typeset.text import bad_breaks
 
 # The problem of a bubble's text under SMALL_TEXT of its size cap (the source dialogue's size): it
 # reads as crowded. Text on the art isn't held to it: its cap is a ceiling, not the source's size.
@@ -48,6 +49,8 @@ def problem_of(region: dict, came_out: dict | None = None) -> str | None:
         found.append(f"{COVERS} {', '.join(o['covers'])}")
     if o.get("off_page"):
         found.append(OFF_PAGE)
+    if broken := bad_breaks(region["translation"]):
+        found.append(f"bad break: {', '.join(broken)}")
     size, cap = region.get("font_size"), region.get("max_font")
     if o.get("rewrapped"):
         found.append("line breaks re-wrapped")

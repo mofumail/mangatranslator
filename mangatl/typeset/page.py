@@ -401,8 +401,8 @@ def render(w: WorkPage) -> tuple[Image.Image, dict[str, dict]]:
     if ts.sfx == "label":
         labels = {r.id: sfx_label(r.ocr, r.translation) for r in w.regions if r.art and not r.dismissed}
     undrawn = {r.id: _undrawn(r, labels.get(r.id)) for r in w.regions}
-    # The flat fills under text on the art all go down before any text: a tilted one can reach past
-    # its box. They are turned as the text is; the source lettering needs none where it stays
+    # The flat fills under text on the art all go down before any text, which can reach past its box;
+    # the source lettering needs none where it stays
     fitted: dict[str, _Fitted | None] = {}
     for r in w.regions:
         if not r.art:
@@ -411,7 +411,7 @@ def render(w: WorkPage) -> tuple[Image.Image, dict[str, dict]]:
             fitted[r.id] = _on_art(w, r)
         fit = fitted.get(r.id)
         if r.art.fill and (fit or undrawn[r.id] == "empty"):
-            image = paint_fill(image, r, fit.setting.rotation if fit else r.art.tilt)
+            image = paint_fill(image, r)
 
     outcomes: dict[str, dict] = {}
     for r in w.regions:
