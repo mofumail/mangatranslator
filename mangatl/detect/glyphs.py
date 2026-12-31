@@ -9,7 +9,7 @@ import numpy as np
 from PIL import Image
 
 from mangatl.common.boxes import Box
-from mangatl.common.images import components
+from mangatl.common.images import components, to_gray
 from mangatl.engine import Model, Models
 
 # SAM-TS-L was tuned on Manga109, whose single pages are ~830 px wide; pages are
@@ -18,6 +18,7 @@ from mangatl.engine import Model, Models
 REFERENCE_SHORT_SIDE = 830
 WINDOW = 1024
 STRIDE = 768
+_SQUARE = np.ones((3, 3), np.uint8)
 # At the reference scale, 7 px covers white letter outlines and anti-aliasing
 REFERENCE_DILATION = 7
 MIN_DILATION = 2
@@ -26,6 +27,36 @@ THRESHOLD = 0.5
 # text scale. Hollow and outlined SFX that the reference scale half-misses come out whole there,
 # but outside text boxes that scale marks hair and hatching
 CLOSER = 2
+# Big brush strokes are found in part: their tips and outlines are missed, and a box cuts through
+# them. LaMa then grows the rest of the stroke back
+SOLID_DARK, SOLID_LIGHT = 70, 225  # gray levels lettering on the art is drawn in
+STROKE_SHARE = 0.4  # of a solid shape found to be letters: all of it is
+# ...but a thin one that runs out of the text's box is as often a line of the drawing (the edge of an
+# arm: 0.78 letters; a ring drawn around a moan: 0.5-0.7) as the outline of a letter (0.89 and up)
+LINE_SHARE, BRUSH = 0.85, 0.6  # BRUSH: half a stroke's width, in dilation radii, from which it isn't thin
+
+
+def solid_shapes(
+    gray: np.ndarray, marked: np.ndarray, share: float, thin: tuple[float, float] | None = None
+) -> np.ndarray:
+    """The solid dark and light shapes of a page that are `marked` for at least this share, whole.
+    Hairlines and screentone don't join two shapes. `thin`: half a width and the share a shape that
+    is nowhere wider needs instead."""
+    found = np.zeros_like(marked)
+    for solid in (gray <= SOLID_DARK, gray >= SOLID_LIGHT):
+        opened = cv2.morphologyEx(solid.astype(np.uint8), cv2.MORPH_OPEN, _SQUARE)
+        labels, stats = components(opened)
+        needed = np.full(len(stats), share)
+        if thin:
+            wide = np.zeros(len(stats), bool)
+            wide[labels[cv2.distanceTransform(opened, cv2.DIST_L2, 5) > thin[0]]] = True
+            needed[~wide] = thin[1]
+        inside = np.bincount(labels[marked], minlength=len(stats))
+        taken = inside >= needed * stats[:, cv2.CC_STAT_AREA]
+        taken[0] = False  # the rest of the page
+        # back to the tips that opening took
+        found |= (cv2.dilate(taken[labels].astype(np.uint8), np.ones((5, 5), np.uint8)) > 0) & solid
+    return found
 
 
 def text_scale(size: tuple[int, int]) -> float:
@@ -127,9 +158,19 @@ class GlyphMap:
             borderMode=cv2.BORDER_REPLICATE,
         )
 
-    def letters_in(self, mask: np.ndarray) -> np.ndarray:
+    def letters(self, box: Box) -> np.ndarray:
+        """The letters inside `box`, at both scales, as a mask of the page."""
+        x1, y1, x2, y2 = box
+        found = np.zeros(self.prob.shape, bool)
+        inside = np.maximum(self.prob[y1:y2, x1:x2], self._closer_probability(box))
+        found[y1:y2, x1:x2] = inside > THRESHOLD
+        return found
+
+    def letters_in(self, mask: np.ndarray, keep_out: np.ndarray | None = None) -> np.ndarray:
         """Each part of `mask` shrunk to the letters in it, grown to cover their edges. A part
-        where the model finds no text stays whole, so text it misses is still erased."""
+        where the model finds no text stays whole, so text it misses is still erased. Strokes that
+        are mostly letters are covered whole, those of a brush also outside `mask`, but not in
+        `keep_out`."""
         shrunk = np.zeros_like(mask)
         x, y, w, h = cv2.boundingRect(mask.astype(np.uint8))
         if not w or not h:
@@ -138,15 +179,20 @@ class GlyphMap:
         r = self.radius
         ox, oy = max(0, x - r), max(0, y - r)
         crop = np.s_[oy : y + h + r, ox : x + w + r]
-        prob = self.prob[crop].copy()
-        inside = prob[y - oy : y - oy + h, x - ox : x - ox + w]
-        np.maximum(inside, self._closer_probability((x, y, x + w, y + h)), out=inside)
+        letters = self.prob > THRESHOLD
+        letters |= self.letters((x, y, x + w, y + h))
         labels, stats = components(mask[crop])
         for label in range(1, len(stats)):
             x, y, w, h = stats[label, :4]
             near = np.s_[max(0, y - r) : y + h + r, max(0, x - r) : x + w + r]
             part = labels[near] == label
-            letters = (prob[near] > THRESHOLD).astype(np.uint8)
-            letters = cv2.dilate(letters, ellipse(r)).astype(bool) & part
-            shrunk[crop][near] |= letters if letters.any() else part
-        return shrunk
+            grown = cv2.dilate(letters[crop][near].astype(np.uint8), ellipse(r)).astype(bool) & part
+            shrunk[crop][near] |= grown if grown.any() else part
+        gray = to_gray(self.image)
+        inside, beyond = (
+            cv2.dilate(solid_shapes(gray, letters & mask, STROKE_SHARE, thin).astype(np.uint8), ellipse(r))
+            > 0
+            for thin in (None, (BRUSH * r, LINE_SHARE))
+        )
+        strokes = (inside & mask) | beyond
+        return shrunk | (strokes if keep_out is None else strokes & (keep_out == 0))

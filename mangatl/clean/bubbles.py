@@ -11,7 +11,7 @@ import numpy as np
 from PIL import Image
 
 from mangatl.clean.lama import inpaint
-from mangatl.common.images import components, snapped, to_bgr
+from mangatl.common.images import components, to_bgr
 from mangatl.common.log import log_message
 from mangatl.detect.glyphs import THRESHOLD, area_scale, dilation_radius, ellipse
 from mangatl.project.model import Cleaning, Region
@@ -133,7 +133,7 @@ def find_paper(
     median = np.median(pixels, axis=0).astype(int)
     near = np.max(np.abs(pixels.astype(int) - median), axis=1) <= TOLERANCE
     colored = float(np.count_nonzero(near)) / float(len(pixels)) < SOLID
-    color = snapped(median)
+    color = tuple(int(c) for c in median)
 
     whole = np.zeros((height, width), np.uint8)
     whole[crop][inside] = 255

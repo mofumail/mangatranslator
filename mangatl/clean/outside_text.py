@@ -13,7 +13,7 @@ from sklearn.cluster import KMeans
 from mangatl.clean import text_color
 from mangatl.clean.lama import inpaint
 from mangatl.common.boxes import Box, bounds, center, clip, groups, holds_center
-from mangatl.common.images import snapped, to_bgr
+from mangatl.common.images import to_bgr
 from mangatl.detect.glyphs import THRESHOLD, GlyphMap
 from mangatl.detect.outside_text import Found, grown
 from mangatl.detect.tilt import tilt
@@ -96,7 +96,7 @@ def erase(
                     background, _around_art(page, bbox, art.detected, background, letters, keep_out)
                 )
         else:
-            image = inpaint(image, glyphs.letters_in(inside), models)
+            image = inpaint(image, glyphs.letters_in(inside, keep_out), models)
     for region in regions:
         assert region.art is not None
         exact = [c for box, c in colors if box == region.art.detected]
@@ -177,7 +177,7 @@ def background_color(image: Image.Image, box: Box) -> tuple[Color | None, bool]:
     off = np.max(np.abs(pixels - median), axis=1)
     # Truly flat only: blurred dark art passes the first test alone and got hard black boxes
     plain = float(np.mean(off <= TOLERANCE)) >= SOLID and float(np.percentile(off, 90)) <= FLAT_P90
-    return snapped(median), plain
+    return tuple(int(c) for c in median), plain  # type: ignore[return-value]
 
 
 # ------------------------------------------------------------------ fills

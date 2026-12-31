@@ -32,7 +32,7 @@ from mangatl.common.log import log_message
 from mangatl.engine import Engine, Priority
 from mangatl.engine.jobs import Cancelled, Job
 from mangatl.pipeline.draft import draft_file
-from mangatl.pipeline.regions import add_text, check_box, clean_up
+from mangatl.pipeline.regions import add_text, check_box, clean_up, restore
 from mangatl.pipeline.work import WorkPage, load, save
 from mangatl.project.model import Region
 from mangatl.project.store import open_project
@@ -331,7 +331,8 @@ class StudioProject(Book):
         out = {}
         for page_id, change in pages.items():
             self.edit(page_id, worker, **change)
-            out[page_id] = words_left(self.page_info(page_id), "links" in change)
+            set_now = {*(change.get("translations") or {}), *(change.get("styles") or {})}
+            out[page_id] = words_left(self.page_info(page_id), set_now, "links" in change)
         return out
 
     def _merged_style(self, r: Region, change: dict | None) -> LetterStyle | None:
@@ -344,6 +345,8 @@ class StudioProject(Book):
         presets = self.config.typesetting.presets
         if style.preset and style.preset not in presets:
             raise StudioError(f"{r.id}: no preset {style.preset!r}; the sheet has {sorted(presets)}")
+        if style.backing and not r.art:
+            raise StudioError(f"{r.id}: a backing goes under text on the art, not in a bubble")
         return None if style == LetterStyle() else style
 
     @staticmethod
@@ -364,16 +367,18 @@ class StudioProject(Book):
         add: list[list[int]] | None = None,
         split: dict[str, list[list[int]]] | None = None,
         merge: list[list[str]] | None = None,
+        restore_art: list[list[int]] | None = None,
         clean: list[list[int]] | None = None,
     ) -> dict:
         """Region editing on the art, in one render: `add` text the detector missed (one box per
         text; text-on-art regions mostly inside the box are replaced), `split` a text-on-art
-        region into several boxes, `merge` text-on-art regions into one, `clean` leftover lettering
-        in boxes. Boxes are page pixels [x1, y1, x2, y2]. Everything is checked before anything
-        changes. Returns the page's info with the new regions (read, not yet translated), what the
-        replaced ones carried and what cleaning did."""
-        if not (add or split or merge or clean):
-            raise StudioError("give add, split, merge or clean")
+        region into several boxes, `merge` text-on-art regions into one, `restore_art` the original
+        in boxes, `clean` leftover lettering in boxes, in that order. Boxes are page pixels
+        [x1, y1, x2, y2]. Everything is checked before anything changes. Returns the page's info
+        with the new regions (read, not yet translated), what the replaced ones carried and what
+        cleaning did."""
+        if not (add or split or merge or restore_art or clean):
+            raise StudioError("give add, split, merge, restore or clean")
         with self._editing(page_id, worker) as w:
             by_id = {r.id: r for r in w.regions}
 
@@ -411,15 +416,17 @@ class StudioProject(Book):
             used = [rid for _, replaced in jobs for rid in replaced]
             if len(used) != len(set(used)):
                 raise StudioError(f"{page_id}: a region can be added over, split or merged once per call")
-            cleans = boxes(clean or [], "clean")
+            restores, cleans = boxes(restore_art or [], "restore"), boxes(clean or [], "clean")
 
             replaced = {rid: {"ocr": by_id[rid].ocr, "translation": by_id[rid].translation} for rid in used}
             new = [rid for places, gone in jobs for rid in add_text(w, places, gone)]
+            if restores:
+                restore(w, restores)
             cleaned = [_cleaned(box, share) for box, share in zip(cleans, clean_up(w, cleans), strict=True)]
-            done = {"added": added, "split": split, "merged": merge, "cleaned": cleans}
+            done = {"added": added, "split": split, "merged": merge, "restored": restores, "cleaned": cleans}
             what = ", ".join(f"{len(v)} {k}" for k, v in done.items() if v)
             info = self._commit(w, f"regions {what} by {worker}")
-            under = [r.id for r in w.regions if any(overlap(r.bbox, box) > 0 for box in cleans)]
+            under = [r.id for r in w.regions if any(overlap(r.bbox, box) > 0 for box in restores + cleans)]
             self.edited(page_id, used + under, art=True)
         return {**_only(info, new), "replaced": replaced, "cleaned": cleaned}
 

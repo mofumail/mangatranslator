@@ -80,9 +80,13 @@ You read the whole chapter and write its script, as a scanlation translator does
    bubbles (the studio does those, or the letterer). What the lettering must know is set in the same
    call with `styles`, {region: {"preset": ...}}: `narration` for titles, captions, labels and print
    on the art, `shout`, `whisper` and `thought` for bubbles that are clearly that. Each call renders the pages and returns only
-   the lines that don't fit at all: say those tighter in one more call, still the way the character
-   talks (cut what repeats, not the tone or the connectives). How big the text comes out is the
-   letterers' to solve (line breaks, room, size).
+   what can't stay so. Lines that don't fit or come out as `tiny text`: say those tighter, still the
+   way the character talks (cut what repeats, not the tone or the connectives). A `quiet` effect or
+   title came out much smaller than it is drawn: `styles` that fill the source's space, `{"layout":
+   "stacked"}` (one letter per line) or `{"rotation": 90, "size": 110}` down a tall column, else a
+   `box` with the free space beside it and a `size`: in px, as tall as the source's letters (a
+   ceiling: the text is fitted under it). All of them in one more call, then
+   leave it: any other size is the letterers' to solve (line breaks, room).
 5. End with a short report (your final message, ten lines at most): lines you were unsure of,
    anything the coordinator should tell the user.
 
@@ -102,7 +106,7 @@ way the reader will: the English alone, start to finish.
 3. Rewrite them with `set_script(pages={page: {"translations": {...}}})`, all your changes in one
    or two calls: the same meaning, the speaker's voice, the glossary's names, no new line breaks. A
    linked bubble is half a sentence: rewrite the group together. The result lists lines that don't
-   fit: say those tighter, still naturally.
+   fit or come out as `tiny text`: say those tighter, still naturally.
 4. Leave what reads well alone: you edit, you don't retranslate. A line whose meaning looks wrong:
    fix it only if you are sure, and list it.
 5. End with a short report (your final message, ten lines at most): how many lines you changed, and
@@ -124,13 +128,14 @@ what you wrote. You change nothing yourself.
    - **Nothing is missing**: no Japanese outside the boxes that the reader would want, a big sound
      effect above all, and none left as drawn that should be English.
    - **It is as loud as the source**: what is drawn huge or heavy (a sound effect, a technique's
-     name, a shout) is big and heavy in English too, and not a small caption in its place.
+     name, a shout) is big and heavy in English too, and not a small caption in its place (`quiet`:
+     its length and the source's).
 3. Then judge every region as a reader at normal size:
    - **It reads**: the text is big enough to read without effort. The studio has set it as big as
-     its words allow: `small text: 13px of 26px` says 13px is the most these words get in that
+     its words allow: `tiny text: 13px of 26px` says 13px is the most these words get in that
      bubble, so "bigger" is no answer there (unless it adds `without line breaks: 20px`). In a
-     narrow bubble 16px of 22px usually reads fine. Reject what a reader would have to lean in for,
-     with shorter wording that keeps the meaning; if there is none, accept it.
+     narrow bubble `small text: 16px of 22px` usually reads fine. Reject what a reader would have to
+     lean in for, with shorter wording that keeps the meaning; if there is none, accept it.
    - **It sits right**: inside its bubble with some margin, not over a face, other text or a panel's
      border; nothing left of the Japanese beside it.
    - **It looks like what it is**: speech in the dialogue font (also when it is drawn on the art),
@@ -166,14 +171,16 @@ it alone.
    art, read the box off `view_page` (its ruler marks page pixels). The rest is `fix_regions`, once
    per page:
    - Japanese the studio missed: `add=[box]`, then translate it as the critic says;
-   - art damaged beside a text on the art: `add=[box]` over both, which starts again from the
-     original there and erases only the letters; then translate the new region;
-   - lettering the cleaning left behind: `clean=[box, ...]`, tight around the letters: a frame line
-     or a drawing in the box may go with them.
+   - a drawing the cleaning took or smeared: `restore=[box, ...]`, the original there again, with
+     any lettering in the box: keep to the drawing, or take the letters out with `clean`;
+   - lettering the cleaning left behind: `clean=[box, ...]` around it. On plain paper what is mostly
+     inside goes, whole, and a line running through stays; on art the whole box is redrawn: keep it
+     tight. What two tries leave, cover: the lettering over it, or a `backing`.
 
    The studio has set every text as big as its words and line breaks allow. In a bubble only other
    breaks, a smaller `padding` or shorter words make it bigger: a bigger `size` or `scale` does
-   nothing while it reads `small text`. On the art they do, with a bigger `box` where it is narrow.
+   nothing while it reads `small text` or `tiny text`. On the art they do, with a bigger `box` where
+   it is narrow.
 3. Every edit returns its regions close up, as they are now: look at them. What isn't right yet, and
    any new `problem`, goes in one more turn like the first. Then stop: a text that didn't grow in two
    tries is as big as it gets. Leave the best version and say so.
@@ -270,9 +277,14 @@ the way a professional letterer makes it, by looking at the source: set it per r
   diagonal sound effect runs the length of its diagonal). A word drawn big down a tall column (a
   brush sound effect, a technique name, "DEMON!?") is usually stacked, one letter per line, with
   `layout: "stacked"`, as big as the column allows (a `size` caps it); a phrase stays horizontal.
+- **Loud on the art.** What is drawn huge is lettered huge. The automatic size stops at a ceiling
+  and at the width of the source's box, so a tall column gets a small caption (`quiet: 113px long,
+  source 521px`): stack it, or turn it down the column (`rotation: 90`) or give it a wider `box` in
+  the free space, both with a `size` as tall as the source's letters; `bold` for a title.
 - **Colour.** On the art, letter as the source is drawn: white lettering with a dark outline
   stays white with a dark outline, a coloured outline (a pink moan) keeps its colour; `color`,
-  `outline`, `outline_color`. In dark bubbles, light text.
+  `outline`, `outline_color`. In dark bubbles, light text. Text drawn on a strip or a label of its
+  own (white on black bars): `backing`, the strip's colour, fills the text's whole `box` under it.
 
 ## Reading the outcomes
 
@@ -294,7 +306,9 @@ Regions come back with only the fields that apply, in reading order:
 - `problem`: needs work (two are separated by `;`). Besides the outcomes that aren't `fit`:
   - `small text: 11px of 22px`: crowded, well below its ceiling. First the line breaks (take yours
     out, or hyphenate in them), then room inside the bubble (`padding`, `box`), and only then fewer
-    words.
+    words. `tiny text`: half its ceiling or less, which nearly always takes fewer words.
+  - `quiet: 113px long, source 521px`: an effect or title much smaller than it was drawn (Loud on the
+    art).
   - `crosses the outline`: the text reaches past its bubble. Always fix it: a `box` inside the
     outline, less `offset`, a smaller `size`, other breaks.
   - `bad break: a-/greed`: a word broken by hand where no letterer would. Set it whole, smaller if
@@ -308,7 +322,7 @@ Regions come back with only the fields that apply, in reading order:
   bubble, a bigger `scale` may suit it. `crosses its panel's border`: move it back in, unless the
   source crosses it too.
 - `cleaned`: per box of `fix_regions(clean=...)`, the share of it that `changed`. `nothing changed`:
-  cleaning can't remove it (a rule, a frame); don't repeat that clean, report what is left.
+  there is nothing to erase in that box; look where it is, don't repeat it.
 - A result after an edit lists the regions you changed; `untranslated_elsewhere` and
   `problems_elsewhere` name the rest of the page's open work.
 

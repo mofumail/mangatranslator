@@ -35,13 +35,15 @@ class LetterStyle(BaseModel):
     italic: bool | None = None  # the whole text italic (spans: *...*)
     align: Literal["center", "left", "right"] | None = None
     line_spacing: float | None = Field(default=None, gt=0)  # multiple of the font's line height
-    rotation: float | None = Field(default=None, ge=-90, le=90)  # degrees, clockwise
+    rotation: float | None = Field(default=None, ge=-180, le=180)  # degrees, clockwise
     # "stacked": one letter per line, as big as the area allows (unless size / scale), the way a
     # word drawn in a tall column is lettered; "horizontal" (the default) undoes a preset's
     layout: Literal["horizontal", "stacked"] | None = None
     color: str | None = Field(default=None, pattern=HEX)  # text colour, "#rrggbb"
     outline: float | None = Field(default=None, ge=0)  # outline width in px (0: none)
     outline_color: str | None = Field(default=None, pattern=HEX)
+    # a solid rectangle of this colour under text on the art, over its whole area (`box`)
+    backing: str | None = Field(default=None, pattern=HEX)
     box: tuple[int, int, int, int] | None = (
         None  # the text area on the page (x1, y1, x2, y2), not the bubble's
     )
@@ -85,6 +87,12 @@ def styled_text(text: str, style: LetterStyle, em_dash: bool) -> str:
         if marker:
             text = "\n".join(f"{marker}{line}{marker}" if line.strip() else line for line in text.split("\n"))
     return text
+
+
+def is_dark(color: tuple[int, ...]) -> bool:
+    """Whether text on this colour (RGB) is white rather than black."""
+    r, g, b = color[:3]
+    return 0.299 * r + 0.587 * g + 0.114 * b < 128
 
 
 def rgb(color: str | None) -> tuple[int, int, int] | None:

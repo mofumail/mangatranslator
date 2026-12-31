@@ -4,6 +4,7 @@ missed, a detection to split or merge, and leftover lettering to clean up.
     ids = add_text(w, [(820, 40, 990, 410)])              # a sound effect the detector missed
     ids = add_text(w, [box_a, box_b], remove=["r7"])      # r7 was two texts: split it
     ids = add_text(w, [union], remove=["r3", "r4"])       # r3 and r4 are one text: merge them
+    restore(w, [(420, 60, 560, 140)])                     # art cleaning took: the original again
     clean_up(w, [(400, 1210, 440, 1236)])                 # a stroke cleaning left behind
 
 Added text goes through what drafting does to text on the art. Nothing else on the page changes: no
@@ -20,9 +21,10 @@ import numpy as np
 from PIL import Image
 
 from mangatl.clean.lama import inpaint
-from mangatl.clean.outside_text import background_color, bubble_mask, erase, paint
-from mangatl.common.boxes import Box, clip, holds_center
-from mangatl.detect.glyphs import THRESHOLD
+from mangatl.clean.outside_text import TOLERANCE, background_color, bubble_mask, erase, paint
+from mangatl.common.boxes import Box, clip, holds_center, overlap
+from mangatl.common.images import components, to_bgr
+from mangatl.detect.glyphs import MIN_DILATION, ellipse
 from mangatl.detect.outside_text import Found
 from mangatl.detect.reading_order import in_reading_order
 from mangatl.ocr.read import read
@@ -33,6 +35,7 @@ MIN_SIDE = 6  # px: a box smaller than this has nothing to read
 MIN_INK = 20  # letter pixels in a box for its letters to set its bounds
 INK_PAD = 3  # px around the letters
 VISIBLE_CHANGE = 8  # a pixel changed by cleaning: some channel by more than this (of 255)
+MOSTLY_IN = 0.5  # of a shape inside a box to clean: it is what the box was drawn around
 
 
 def check_box(box: Iterable[float], size: tuple[int, int]) -> Box:
@@ -51,7 +54,7 @@ def _tight(w: WorkPage, box: Box, keep_out: np.ndarray | None) -> Box:
     """The box shrunk to the letters in it (outside bubbles), so a loosely drawn one reads and erases
     like a detection; the box itself without enough of them."""
     x1, y1, x2, y2 = box
-    ink = w.glyphs.prob[y1:y2, x1:x2] > THRESHOLD
+    ink = w.glyphs.letters(box)[y1:y2, x1:x2]
     if keep_out is not None:
         ink &= keep_out[y1:y2, x1:x2] == 0
     if np.count_nonzero(ink) < MIN_INK:
@@ -83,9 +86,7 @@ def add_text(w: WorkPage, boxes: list[Box], remove: Iterable[str] = ()) -> list[
     image, new = erase(image, found, bubbles, keep_out, panels, w.glyphs, w.models)
     changed = (np.asarray(w.image) != np.asarray(image)).any(axis=2)
     # what a cleaning touch-up took of the art comes back too: only the canvas has those
-    again = np.zeros_like(changed)
-    for x1, y1, x2, y2 in boxes:
-        again[y1:y2, x1:x2] = True
+    again = _inside(boxes, image.size)
     in_bubble = bubble_mask(bubbles, image.size)
     changed |= again if in_bubble is None else again & (in_bubble == 0)
     w.image = image
@@ -120,25 +121,60 @@ def add_text(w: WorkPage, boxes: list[Box], remove: Iterable[str] = ()) -> list[
     return [r.id for r in regions if r in new]
 
 
-def clean_up(w: WorkPage, boxes: list[Box]) -> list[float]:
-    """Erase what cleaning left inside `boxes` (from check_box) on the canvas: the letters found in a
-    box (the whole box when there are none), filled with the surrounding color when that is plain,
-    else inpainted. Returns the share of each box's pixels that visibly changed (0: nothing did; a
-    rule or a frame beside letters stays, as it isn't taken for one)."""
+def restore(w: WorkPage, boxes: list[Box]) -> None:
+    """The original art back inside `boxes` (from check_box), but for the bubbles: what cleaning took
+    of a drawing. Lettering in a box comes back with it."""
     assert w.canvas is not None
-    grow = np.ones((2 * w.glyphs.radius + 1,) * 2, np.uint8)
+    back = _inside(boxes, w.image.size)
+    if (in_bubble := bubble_mask([r for r in w.regions if not r.art], w.image.size)) is not None:
+        back &= in_bubble == 0
+    canvas = np.array(w.canvas)
+    canvas[back] = np.asarray(w.original.convert(w.canvas.mode))[back]
+    w.canvas = Image.fromarray(canvas)
+    for r in w.regions:  # flat fills are painted over the canvas
+        if r.art and r.art.fill and any(overlap(r.bbox, box) > 0 for box in boxes):
+            kept = r.art.fill.keep_out
+            kept = np.zeros(back.shape, np.uint8) if kept is None else kept.copy()
+            kept[back] = 255
+            r.art.fill = replace(r.art.fill, keep_out=kept)
+
+
+def clean_up(w: WorkPage, boxes: list[Box]) -> list[float]:
+    """Erase what cleaning left inside `boxes` (from check_box) on the canvas. On a plain background
+    the shapes that are mostly inside the box and the letters still there, whole; a frame line
+    running through stays (the whole box goes when there is nothing else). On art the whole box is
+    redrawn from its surroundings. Returns the share of each box's pixels that visibly changed."""
+    assert w.canvas is not None
     changed = []
     for box in boxes:
-        x1, y1, x2, y2 = box
-        ink = (w.glyphs.prob[y1:y2, x1:x2] > THRESHOLD).astype(np.uint8)
-        mask = np.zeros((w.canvas.height, w.canvas.width), bool)
-        mask[y1:y2, x1:x2] = cv2.dilate(ink, grow) > 0 if np.count_nonzero(ink) >= 4 else True
+        before, asked = to_bgr(w.canvas), _inside([box], w.image.size)
         color, plain = background_color(w.canvas, box)
         if color is not None and plain:
-            after = paint(w.canvas, mask, color)
+            off = np.abs(before.astype(np.int16) - np.array(color[::-1], np.int16)).max(axis=2) > TOLERANCE
+            # letters cleaned before are gone, whatever the original's letter map says
+            there = np.abs(before.astype(np.int16) - to_bgr(w.original)).max(axis=2) <= VISIBLE_CHANGE
+            found = (w.glyphs.letters(box) & there) | _mostly_in(off, asked)
+            edges = cv2.dilate(found.astype(np.uint8), ellipse(MIN_DILATION)) > 0
+            after = paint(w.canvas, edges & (~off | found) if (found & off).any() else asked, color)
         else:
-            after = inpaint(w.canvas.convert("RGB"), mask, w.models, seam=box).convert("RGBA")
+            after = inpaint(w.canvas.convert("RGB"), asked, w.models, seam=box).convert("RGBA")
         a, b = (np.asarray(im.crop(box)).astype(np.int16)[..., :3] for im in (w.canvas, after))
         changed.append(float((np.abs(a - b).max(axis=2) > VISIBLE_CHANGE).mean()))
         w.canvas = after
     return changed
+
+
+def _inside(boxes: Iterable[Box], size: tuple[int, int]) -> np.ndarray:
+    """Boxes as a mask of the page."""
+    mask = np.zeros((size[1], size[0]), bool)
+    for x1, y1, x2, y2 in boxes:
+        mask[y1:y2, x1:x2] = True
+    return mask
+
+
+def _mostly_in(ink: np.ndarray, asked: np.ndarray) -> np.ndarray:
+    """The connected shapes of `ink` that are mostly inside `asked`, whole."""
+    labels, stats = components(ink)
+    taken = np.bincount(labels[asked], minlength=len(stats)) >= MOSTLY_IN * stats[:, cv2.CC_STAT_AREA]
+    taken[0] = False  # the background
+    return taken[labels]

@@ -24,6 +24,11 @@ from mangatl.typeset.text import bad_breaks
 # and the editor's results leave it out (run 6: a fifth of the translator's turns reworked lines for
 # it, and half the lines flagged were within their ~N).
 SMALL = "small text"
+# ...but for text at about half its cap or less: critics rejected 8 of run 9's 11, and none of those
+# above it. It takes other words, which cost least while they are being written
+TINY, TINY_TEXT = "tiny text", 0.56
+# An effect or title much smaller than it was drawn (typeset.page): the translator's too, once
+QUIET = "quiet"
 UNTRANSLATED = "not translated"
 CROSSES, COVERS, OFF_PAGE = "crosses the outline", "covers", "runs off the page"
 UNPLACED = {"below_min_font": "below minimum size", "kept_original_no_fit": "doesn't fit, original kept"}
@@ -55,7 +60,9 @@ def problem_of(region: dict, came_out: dict | None = None) -> str | None:
     if o.get("rewrapped"):
         found.append("line breaks re-wrapped")
     elif region["kind"] == "bubble" and size and cap and size < SMALL_TEXT * cap:
-        found.append(f"{SMALL}: {size:.0f}px of {cap:.0f}px")
+        found.append(f"{TINY if size < TINY_TEXT * cap else SMALL}: {size:.0f}px of {cap:.0f}px")
+    if o.get("quiet"):
+        found.append("{}: {}px long, source {}px".format(QUIET, *o["quiet"]))
     return "; ".join(found) or None
 
 
@@ -65,9 +72,11 @@ def plainly_wrong(problem: str | None) -> str | None:
     return "; ".join(p for p in (problem or "").split("; ") if p.startswith(wrong)) or None
 
 
-def for_the_words(problem: str | None) -> str | None:
-    """A problem without its small text, which the letterers solve, not the words."""
-    return "; ".join(p for p in (problem or "").split("; ") if not p.startswith(SMALL)) or None
+def for_the_words(problem: str | None, quiet: bool = False) -> str | None:
+    """A problem without what the letterers solve, not the words: small text and, unless asked for,
+    what is `quiet`."""
+    theirs = (SMALL,) if quiet else (SMALL, QUIET)
+    return "; ".join(p for p in (problem or "").split("; ") if not p.startswith(theirs)) or None
 
 
 def hint_of(region: dict, came_out: dict | None = None, has_problem: bool = False) -> str | None:
@@ -158,13 +167,18 @@ def agent_page(info: dict, full: bool = False, drop: tuple[str, ...] = ()) -> di
     return out
 
 
-def words_left(info: dict, links: bool) -> dict:
-    """What a page's words still need: the regions untranslated, those whose text doesn't fit; and
-    its linked sentences, when they were set."""
+def words_left(info: dict, changed: set[str], links: bool) -> dict:
+    """What a page's words still need: the regions untranslated, those whose text doesn't fit or
+    comes out tiny, of those just `changed` the quiet ones; and its linked sentences, when they were
+    set."""
     out: dict[str, Any] = {"translated": f"{info['translated']}/{info['regions_total']}"}
     if untranslated := [rid for rid, problem in info["problems"].items() if problem == UNTRANSLATED]:
         out["untranslated"] = untranslated
-    open_problems = {rid: for_the_words(p) for rid, p in info["problems"].items() if p != UNTRANSLATED}
+    open_problems = {
+        rid: for_the_words(p, quiet=rid in changed)
+        for rid, p in info["problems"].items()
+        if p != UNTRANSLATED
+    }
     if problems := {rid: p for rid, p in open_problems.items() if p}:
         out["problems"] = problems
     if links:

@@ -48,7 +48,7 @@ uv run python eval/rebuild_check.py eval/runs/X                                 
   problem costs twice: its text is re-read, and agents rework what was fine (run 5's "small
   text" on text on the art was a quarter of all result text). Run 6 (18 pages, 6.8M: translator
   48%, coordinator 41%): small text in the translator's `set_script` results drove a fifth of
-  its turns (now only the critic and the letterers see it), and the coordinator lettering pages
+  its turns (now only the critic and the letterers see it, but for `tiny text`), and the coordinator lettering pages
   itself was an eighth of the run. Run 7 (36 pages, 12.7M: letterers 50%, coordinator 35%,
   translator 15%) is why there is a critic loop, below.
   `eval/usage.py` lists Claude Code's advisor calls apart; they aren't the studio's.
@@ -88,6 +88,11 @@ uv run python eval/rebuild_check.py eval/runs/X                                 
   `crosses the outline` is measured on the ink as drawn (box, offset, rotation) against the
   detected bubble, with ~3 px of tolerance (`typeset/draw.py` `_crosses`); `covers r2`, `runs off the
   page` and `crosses its panel's border` on the ink of text on the art (`typeset/page.py` `_misplaced`).
+  Two are told to the translator too, as fixing them then costs a line instead of a round of critic and
+  letterer: `tiny text` (under 0.56 of its cap: critics rejected 8 of run 9's 11, and none of the 11 above it)
+  and `quiet` (an effect or title drawn large, under 0.4 of the source lettering's length: run 9's critics rejected them
+  up to 0.397 and accepted them from 0.403; a cover's label may be flagged for nothing, and speech on the
+  art isn't measured; `typeset/page.py` `_quiet`). The studio only names them.
 - Lettering decisions belong to the agent, as to a professional letterer: the studio measures and
   fits sizes, it doesn't choose presets or stack letters on its own (`LetterStyle.layout`), but for
   text on the art with a speaker, which is `dialogue` (`style.default_preset`). A
@@ -113,6 +118,15 @@ uv run python eval/rebuild_check.py eval/runs/X                                 
   biggest its words allow, so critics never name one. Breaks no letterer would make are a problem
   (`typeset/text.py` `bad_breaks`), letterers get even shares (`Book.batch_to_fix`), and a page whose art
   a letterer changed comes back to the critic whole.
+- What run 9 got wrong (#51): 5.2M for the same 36 pages, 145k per page, half of it letterers and the
+  reviews of their fixes; 17 of 39 rejections were cleaning. Letters are found in part on big brush strokes,
+  so a solid shape that is mostly letters is erased whole, out of its box only when it is a brush's or
+  nearly all letters (`detect/glyphs.py` `letters_in`: thin ones are as often a line of the drawing), and
+  comes back whole where the original lettering stays (`typeset/page.py` `_strokes_back`).
+  `fix_regions(clean=...)` had looked for letters again and found none, so boxes were sent three to five
+  times: now what is mostly in the box goes (plain paper), or the box is redrawn (art). `restore` brings
+  the original back (a staff had been restored with five regions of "WWWW"), `backing` is a solid
+  box under text on the art, and fills have the paper's exact colour (246 isn't white).
 - A flat fill covers its region's whole box, which is grown past the detected text, but for the art in it
   (`clean/outside_text.py` `_around_art`, kept in `Fill.keep_out`). It isn't turned with the text: a turned one
   left the source lettering beside it.

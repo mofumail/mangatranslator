@@ -261,9 +261,11 @@ def set_translations(
       size: the largest size in px the text is fitted at, or scale: that size relative to the
         page's dialogue size (1.2 = 20% bigger)
       align: center | left | right; line_spacing: multiple of normal (1.0)
-      rotation: degrees clockwise (-90..90); layout: "stacked" (one letter per line, as
+      rotation: degrees clockwise (-180..180); layout: "stacked" (one letter per line, as
         big as the area allows: a word drawn down a tall column) | "horizontal"
       color / outline_color: "#rrggbb"; outline: width in px (0 none)
+      backing: "#rrggbb": on the art, a solid rectangle of this colour under the text, as big as
+        its box
       box: [x1, y1, x2, y2] the text area on the page instead of the bubble's
       offset: [dx, dy] move the text block in px; padding: margin to the bubble's edge in px
       hyphenate: false never breaks a word with a hyphen (bubbles too narrow for one do it
@@ -283,6 +285,7 @@ def fix_regions(
     add: list[list[int]] | None = None,
     split: dict[str, list[list[int]]] | None = None,
     merge: list[list[str]] | None = None,
+    restore: list[list[int]] | None = None,
     clean: list[list[int]] | None = None,
 ):
     """Fix what detection and cleaning got wrong on the art, boxes in page pixels [x1, y1, x2,
@@ -290,17 +293,21 @@ def fix_regions(
     read and comes back as a new region to translate; a region on the art mostly inside the
     box, a fragment, is replaced); split: {region_id: [box, box, ...]}
     one text-on-art region that holds several texts; merge: [[region ids]] text-on-art
-    regions that are one text; clean: boxes around leftover lettering to erase. One render;
-    returns the new regions, the replaced ones' source and translation, per cleaned box the
-    share of its pixels that changed, and all of these close up beside the original (a frame
-    line or a drawing in a cleaned box may be gone with the letters)."""
-    info = project.fix_regions(page, worker, add=add, split=split, merge=merge, clean=clean)
+    regions that are one text; restore: boxes where cleaning took a drawing: the original again
+    (with any lettering in the box); clean: boxes around leftover lettering: on plain paper what is
+    mostly inside goes, whole, and a line running through stays; on art all of the box is
+    redrawn. In this order.
+    Returns the new regions, the replaced ones' source and translation, per cleaned box the
+    share of its pixels that changed, and all of these close up beside the original."""
+    info = project.fix_regions(
+        page, worker, add=add, split=split, merge=merge, restore_art=restore, clean=clean
+    )
     out = {**agent_page(info), **{k: info[k] for k in ("replaced", "cleaned") if info[k]}}
     done = sum(1 for c in info["cleaned"] if c["changed"])
     out["summary"] = f"{len(info['regions'])} new regions; {done}/{len(info['cleaned'])} boxes cleaned"
     shown = closeups(project, [(page, r["id"]) for r in info["regions"]])
-    if clean:
-        shown.append(boxes_view(project, page, clean))
+    if boxes := [*(restore or []), *(clean or [])]:
+        shown.append(boxes_view(project, page, boxes))
     return out, *shown
 
 
@@ -384,9 +391,9 @@ def set_script(project: StudioProject, pages: dict[str, dict[str, Any]], worker:
     order], "regions": {region_id: {"source" | "dismissed" | "speaker": ...}}, "links":
     [[region ids of one sentence split across bubbles, in reading order], ...] (a group of one
     unlinks), "translations": {region_id: text}, "speakers": {region_id: name}, "styles":
-    {region_id: {"preset": name}}}}, all optional. Each page is rendered once; returns per page
-    only what the words still need (untranslated regions, lines that don't fit) and, when you set
-    links, the page's linked groups."""
+    {region_id: {"preset": name, ...}}}}, all optional. Each page is rendered once; returns per page
+    only what the words still need (untranslated regions, lines that don't fit or come out tiny,
+    quiet effects) and, when you set links, the page's linked groups."""
     return {**project.set_script(pages, worker), "summary": f"script for {len(pages)} pages"}
 
 

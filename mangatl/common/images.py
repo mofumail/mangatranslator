@@ -4,7 +4,6 @@ import os
 import subprocess
 import sys
 import uuid
-from collections.abc import Sequence
 from pathlib import Path
 
 import cv2
@@ -27,15 +26,6 @@ def components(mask: np.ndarray, connectivity: int = 8) -> tuple[np.ndarray, np.
     height and area."""
     _, labels, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8), connectivity=connectivity)
     return labels, stats
-
-
-def snapped(color: Sequence[int] | np.ndarray) -> tuple[int, ...]:
-    """Almost white and almost black made pure."""
-    if min(color) >= 245:
-        return 255, 255, 255
-    if max(color) <= 10:
-        return 0, 0, 0
-    return tuple(int(c) for c in color)
 
 
 # pyoxipng holds the GIL while it works (seconds on a big page, #40), stalling every other thread

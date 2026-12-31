@@ -29,6 +29,7 @@ from mangatl.studio.report import (  # noqa: E402
     problem_of,
     script_page,
     sentences,
+    words_left,
 )
 from mangatl.typeset.style import LetterStyle  # noqa: E402
 from mangatl.typeset.text import bad_breaks
@@ -55,7 +56,8 @@ def test_problems_an_agent_must_fix():
     assert problem_of(region(outcome="kept_original_no_fit")) == "doesn't fit, original kept"
     assert problem_of(region(outcome="kept_original")) is None  # on purpose (a labelled SFX)
     # codes and numbers alone: every later request re-reads them, the playbook has the advice
-    assert problem_of(region(kind="bubble", font_size=10)) == "small text: 10px of 20px"
+    assert problem_of(region(kind="bubble", font_size=10)) == "tiny text: 10px of 20px"
+    assert problem_of(region(kind="bubble", font_size=12)) == "small text: 12px of 20px"
     assert problem_of(region(kind="bubble"), {"rewrapped": True}) == "line breaks re-wrapped"
     assert problem_of(region(kind="bubble"), {"crosses": True}) == "crosses the outline"
     assert problem_of(region(kind="outside", font_size=10)) is None  # its cap is only a ceiling
@@ -68,16 +70,35 @@ def test_only_what_is_plainly_wrong_is_rejected_without_a_critic():
     assert plainly_wrong(small) == "crosses the outline"
     assert plainly_wrong("covers r2") == "covers r2"
     assert plainly_wrong("doesn't fit, original kept") == "doesn't fit, original kept"
-    for judged in ("small text: 10px of 20px", "line breaks re-wrapped", "not translated", None):
+    for judged in (
+        "small text: 12px of 20px",
+        "tiny text: 10px of 20px",
+        "quiet: 9px long, source 90px",
+        "line breaks re-wrapped",
+        "not translated",
+        None,
+    ):
         assert plainly_wrong(judged) is None
 
 
 def test_small_text_is_left_out_for_those_who_write_the_words():
-    both = str(problem_of(region(kind="bubble", font_size=10), {"crosses": True}))
-    assert both == "crosses the outline; small text: 10px of 20px"
+    both = str(problem_of(region(kind="bubble", font_size=12), {"crosses": True}))
+    assert both == "crosses the outline; small text: 12px of 20px"
     assert for_the_words(both) == "crosses the outline"
-    assert for_the_words("small text: 10px of 20px") is None
+    assert for_the_words("small text: 12px of 20px") is None
     assert for_the_words("below minimum size") == "below minimum size"
+    # but for what only other words solve
+    assert for_the_words("tiny text: 10px of 20px") == "tiny text: 10px of 20px"
+
+
+def test_the_translator_hears_of_a_quiet_effect_when_setting_it():
+    """Run 9: "FLASH" where the source filled the wall took a critic and a letterer to make loud."""
+    quiet = problem_of(region(kind="outside"), {"quiet": (113, 521)})
+    assert quiet == "quiet: 113px long, source 521px"
+    problems = {"r1": quiet, "r2": quiet, "r3": "tiny text: 10px of 20px", "r4": "small text: 12px of 20px"}
+    info = {"translated": 4, "regions_total": 4, "problems": problems, "regions": []}
+    assert words_left(info, {"r1", "r4"}, links=False)["problems"] == {"r1": quiet, "r3": problems["r3"]}
+    assert for_the_words(quiet) is None  # the editor writes words alone
 
 
 def test_the_longest_word_follows_the_bubbles_width_and_its_lettering():

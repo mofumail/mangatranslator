@@ -10,7 +10,7 @@ from typing import Any
 
 import cv2
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from mangatl.clean.bubbles import find_paper
 from mangatl.clean.outside_text import paint_fill
@@ -25,7 +25,7 @@ from mangatl.typeset.fonts import drawable
 from mangatl.typeset.layout import Layout, Setting, lay_out, safe_area
 from mangatl.typeset.sfx_labels import draw_labels, sfx_label
 from mangatl.typeset.shaping import font_pack
-from mangatl.typeset.style import SMALL_TEXT, LetterStyle, resolve, rgb, styled_text
+from mangatl.typeset.style import SMALL_TEXT, LetterStyle, is_dark, resolve, rgb, styled_text
 
 # Font sizes on a 1 MP page, scaled to the page's size: (smallest, biggest), and the bounds of both
 BUBBLE_SIZES, BUBBLE_BOUNDS = (8, 32), (4, 256, 384)
@@ -54,6 +54,13 @@ MIN_EMPHASIS_PARTS = 3  # a lone "..." or "!!" is a few strokes: its size says n
 # wrong?"): a sentence keeps the page's dialogue size, so dialogue stays one size across the page
 GROW_UNDERFILLED, GROW_TARGET_FILL, GROW_MAX = 0.2, 0.3, 1.5
 GROW_MAX_LETTERS = 12
+
+# A sound effect or title whose block is under this share of the source lettering's length, and of its
+# area, is a small caption where something loud was drawn. Run 9's critics rejected effects and titles
+# at up to 0.397 of the length and accepted them from 0.403. Print (more letters) may well be shorter,
+# and an effect drawn small isn't loud: those they rejected were at least 0.35 of the page's size long
+QUIET_LENGTH, QUIET_AREA, QUIET_LETTERS = 0.4, 0.5, 12
+LOUD_LENGTH = 250.0  # px on a 1 MP page: from here on, lettering on the art is drawn large
 
 IN_PANEL = 0.95  # lettering this much inside a panel belongs in it (a sound effect may cross borders)
 USABLE_MASK = 0.35  # a mask covering less of its bubble's box than this doesn't show its outline
@@ -329,6 +336,9 @@ def _on_art(w: WorkPage, r: Region) -> _Fitted | None:
         cap = size_cap(w.page, r, style)
     s = _setting(w, r, style, (smallest, cap), sized)
     s.color = rgb(style.color) or r.art.text_color[:3]  # type: ignore[assignment]
+    if backing := rgb(style.backing):
+        s.color = rgb(style.color) or ((255, 255, 255) if is_dark(backing) else (0, 0, 0))
+        s.outline = style.outline or 0
     padding = _padding(w, style)
     for angle in [style.rotation] if style.rotation is not None else dict.fromkeys((r.art.tilt, 0.0)):
         frames = [(s.width, s.height)]
@@ -344,8 +354,22 @@ def _on_art(w: WorkPage, r: Region) -> _Fitted | None:
         if best:
             _, turned, layout = best
             placed = measure_text(turned, layout, None, None)
+            if quiet := _quiet(w, r, placed["text_box"]):
+                placed["quiet"] = quiet
             return _Fitted(turned, layout, _outcome("fit", turned, layout, cap, placed))
     return None
+
+
+def _quiet(w: WorkPage, r: Region, text_box: list[int]) -> tuple[int, int] | None:
+    """A big sound effect or title set far smaller than it was drawn: its length and the source's (px).
+    Speech on the art is as big as the dialogue, whatever the source."""
+    assert r.art is not None
+    if r.speaker or sum(ch.isalnum() for ch in r.ocr) > QUIET_LETTERS:
+        return None
+    (wide, high), (source_w, source_h) = ((x2 - x1, y2 - y1) for x1, y1, x2, y2 in (text_box, r.art.detected))
+    length, source = max(wide, high), max(source_w, source_h)
+    small = length < QUIET_LENGTH * source and wide * high < QUIET_AREA * source_w * source_h
+    return (length, source) if small and source >= LOUD_LENGTH * w.scale else None
 
 
 def _frame_inside(w: float, h: float, turn: float, frame_h: float) -> tuple[float, float] | None:
@@ -412,6 +436,14 @@ def render(w: WorkPage) -> tuple[Image.Image, dict[str, dict]]:
         fit = fitted.get(r.id)
         if r.art.fill and (fit or undrawn[r.id] == "empty"):
             image = paint_fill(image, r)
+    keeps = {r.id for r in w.regions if r.art and undrawn[r.id] != "empty" and not fitted.get(r.id)}
+    _strokes_back(w, image, keeps)
+
+    pen = ImageDraw.Draw(image)
+    for r in w.regions:
+        if fitted.get(r.id) and (backing := rgb(_style(w, r).backing)):
+            x1, y1, x2, y2 = fitted[r.id].setting.area  # type: ignore[union-attr]
+            pen.rectangle((x1, y1, x2 - 1, y2 - 1), fill=backing)
 
     outcomes: dict[str, dict] = {}
     for r in w.regions:
@@ -425,9 +457,9 @@ def render(w: WorkPage) -> tuple[Image.Image, dict[str, dict]]:
                 continue
             log_message(f"{r.id}: the translation doesn't fit, original lettering kept", show=True)
             outcome = "kept_original_no_fit"
+        outcomes[r.id] = {"outcome": outcome}
         if outcome != "empty":
             image.paste((w.original if r.art else w.image).crop(r.bbox), r.bbox[:2])
-        outcomes[r.id] = {"outcome": outcome}
     if any(labels.values()):
         assert w.page.dialogue_size is not None
         size = max(w.page.dialogue_size, _sizes(BUBBLE_SIZES, BUBBLE_BOUNDS, w.scale)[0])
@@ -437,6 +469,23 @@ def render(w: WorkPage) -> tuple[Image.Image, dict[str, dict]]:
     for region_id, wrong in _misplaced(w, fitted).items():
         outcomes[region_id].update(wrong)
     return image, outcomes
+
+
+def _strokes_back(w: WorkPage, image: Image.Image, stay: set[str]) -> None:
+    """What was erased outside their boxes of the texts on the art that keep their original lettering:
+    strokes are erased whole (detect.glyphs)."""
+    if not any(r.id in stay and r.art and not r.art.fill for r in w.regions):
+        return
+    labels, stats = components((to_bgr(w.original) != to_bgr(w.image)).any(axis=2))
+    theirs = np.zeros(len(stats), bool)
+    for x1, y1, x2, y2 in (r.bbox for r in w.regions if r.id in stay):
+        theirs[labels[y1:y2, x1:x2]] = True
+    theirs[0] = False  # what wasn't erased
+    back = theirs[labels]
+    # (nothing is erased in a bubble, but a stroke may run into the corners of the box around one)
+    for x1, y1, x2, y2 in (r.bbox for r in w.regions if r.art and r.id not in stay):
+        back[y1:y2, x1:x2] = False
+    image.paste(w.original, (0, 0), Image.fromarray(back.astype(np.uint8) * 255))
 
 
 def _misplaced(w: WorkPage, fitted: dict[str, _Fitted | None]) -> dict[str, dict]:

@@ -424,8 +424,13 @@ def test_regions_on_the_art_are_added_split_merged_and_cleaned(engine, tmp_path)
     effect = [640, 580, 835, 805]
     p.fix_regions(page, "letterer", add=[effect])
     whole = np.asarray(p.image(page, "cleaned"))
-    p.fix_regions(page, "letterer", clean=[[640, 580, 700, 640]])
+    p.fix_regions(page, "letterer", clean=[[680, 640, 740, 700]])
     assert not np.array_equal(whole, np.asarray(p.image(page, "cleaned")))
+    # restore: the original there, lettering and all
+    p.fix_regions(page, "letterer", restore_art=[[680, 640, 740, 700]])
+    drawn = np.asarray(p.image(page, "original").convert("RGB"))[640:700, 680:740]
+    assert np.array_equal(np.asarray(p.image(page, "cleaned").convert("RGB"))[640:700, 680:740], drawn)
+    written(p, page)
     (new,) = p.fix_regions(page, "letterer", add=[effect])["regions"]
     assert np.array_equal(whole, np.asarray(p.image(page, "cleaned")))
 
@@ -437,9 +442,11 @@ def test_regions_on_the_art_are_added_split_merged_and_cleaned(engine, tmp_path)
     (cleaned_box,) = p.fix_regions(page, "letterer", clean=[box])["cleaned"]
     assert cleaned_box["box"] == box
     after = written(p, page)
-    # what has nothing left to erase says so, on the box it is true of
-    (again,) = p.fix_regions(page, "letterer", clean=[box])["cleaned"]
-    assert again == {"box": box, "changed": 0, "problem": "nothing changed"}
+    # where there is nothing to erase it says so: inside the bubble, cleaned while drafting
+    mx, my = (bx1 + bx2) // 2, (by1 + by2) // 2
+    empty = [mx - 20, my - 20, mx + 20, my + 20]
+    (nothing,) = p.fix_regions(page, "letterer", clean=[empty])["cleaned"]
+    assert nothing == {"box": empty, "changed": 0, "problem": "nothing changed"}
     assert np.array_equal(after, written(p, page))
     outside_box = np.ones(after.shape[:2], bool)
     outside_box[box[1] : box[3], box[0] : box[2]] = False

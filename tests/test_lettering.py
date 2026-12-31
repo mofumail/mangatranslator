@@ -214,13 +214,17 @@ def in_bubble(region_id: str, box, text: str, **fields) -> Region:
     return Region(box, region_id, mask=mask, cleaning=cleaning, translation=text, **fields)
 
 
-def outcomes(*regions: Region, **typesetting) -> dict[str, dict]:
-    """How regions come out on a blank page of two panels."""
+def rendered(*regions: Region, original=None, **typesetting) -> tuple[Image.Image, dict[str, dict]]:
+    """Regions on a blank page of two panels (cleaned from `original`), and how they come out."""
     settings = Settings().updated({f"typesetting.{k}": v for k, v in typesetting.items()})
     page = Page("1.png", Source("1.png", ""), settings, regions=list(regions), dialogue_size=26)
     page.panels = [(20, 20, 780, 580), (20, 620, 780, 1180)]
     blank = Image.new("RGBA", (800, 1200), "white")
-    return render(WorkPage(page, None, blank, False, blank, blank))[1]  # type: ignore[arg-type]
+    return render(WorkPage(page, None, original or blank, False, blank, blank))  # type: ignore[arg-type]
+
+
+def outcomes(*regions: Region, **typesetting) -> dict[str, dict]:
+    return rendered(*regions, **typesetting)[1]
 
 
 def test_a_narrow_bubble_is_lettered_closer_to_its_edge():
@@ -262,6 +266,51 @@ def test_lettering_on_the_art_says_what_it_runs_into():
     # of two on the art, the later one says so
     twice = outcomes(clear, on_the_art("r3", (420, 120, 700, 300), "KRAKL"))
     assert "covers" not in twice["r2"] and twice["r3"]["covers"] == ["r2"]
+
+
+def test_an_effect_much_smaller_than_it_was_drawn_is_quiet():
+    """Run 9, 023: an effect down the whole panel, lettered across the width of its column."""
+    column = (100, 40, 213, 561)
+
+    def quiet(ocr="ザァアア", box=column, **fields):
+        return outcomes(on_the_art("r1", box, "FWOOOSH", ocr=ocr, **fields))["r1"].get("quiet")
+
+    assert (small := quiet()) and small[0] < 0.4 * small[1] == 0.4 * 521
+    assert quiet(style=LetterStyle(rotation=90))  # down the column, but at the automatic ceiling
+    assert quiet(style=LetterStyle(rotation=90, size=110)) is None
+    assert quiet(style=LetterStyle(layout="stacked")) is None
+    assert quiet(box=(100, 40, 143, 240)) is None  # drawn small, it isn't loud
+    assert quiet(speaker="Pope") is None  # speech is as big as the dialogue
+    assert quiet(ocr="発行所〒一〇一東京都千代田区") is None  # print
+
+
+def test_a_backing_is_a_solid_box_under_the_text():
+    """Run 9, 034: white columns on black strips, imitated with a very thick outline."""
+    box, inside = (400, 100, 700, 300), np.s_[100:300, 400:700]
+
+    def drawn(**style):
+        image, _ = rendered(on_the_art("r1", box, "AT THE FAR END", style=LetterStyle(**style)))
+        return np.asarray(image.convert("RGB")).astype(int)
+
+    page = drawn(backing="#102030")
+    assert (page[100, 400] == (0x10, 0x20, 0x30)).all() and (page[299, 699] == (0x10, 0x20, 0x30)).all()
+    assert (page[inside].min(axis=2) > 250).any()  # its text is white, without an outline
+    page[inside] = 255
+    assert (page == 255).all()  # nothing outside the box
+    assert (drawn(backing="#ffffff")[inside].max(axis=2) < 5).any()  # black on a light one
+    assert (drawn(backing="#102030", color="#ff0000")[inside] == (255, 0, 0)).all(axis=2).any()
+
+
+def test_an_effect_that_stays_is_whole_beside_a_bubble():
+    # its stroke was erased whole, also where it runs into a corner of the box around a round bubble
+    page = np.full((1200, 800, 4), 255, np.uint8)
+    page[370:390, 270:420, :3] = 0
+    beside = in_bubble("r1", (100, 100, 300, 400), "HELLO THERE")
+    effect = on_the_art("r2", (310, 350, 430, 410), "プラーン", ocr="プラーン")
+    image, out = rendered(beside, effect, original=Image.fromarray(page))
+    assert out["r2"]["outcome"] == "kept_original"
+    # (lettering the bubble softens the stroke's edge a little)
+    assert (np.asarray(image)[370:390, 270:420, :3] < 64).all()
 
 
 def test_speech_on_the_art_is_no_bigger_than_the_dialogue():
