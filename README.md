@@ -8,9 +8,10 @@ It reads the chapter(s), keeps a glossary of terms and character notes,
 writes the target language, reviews the rendered pages as a critic, and sends the lettering that
 isn't good enough to sub-agents for another round.
 
-A run costs about **85k to 145k tokens per page**, 85% of them cache reads (the two latest measured runs: the
-same 36 pages from opening the folder to the export, 3.0M and 5.2M tokens over all agents, December 2026; the
-difference is how much the critic sends back. [`eval/usage.py`](eval/usage.py) measures yours).
+A run costs about **106k tokens per page**, 82% of them cache reads (the latest measured run: 36 pages from
+opening the folder to the export, 3.8M tokens over all agents, December 2026; the two before it, on the same
+pages, took 84k and 145k: the difference is how much the critic sends back.
+[`eval/usage.py`](eval/usage.py) measures yours).
 
 ```bash
 uv run python studio.py                                                  # UI: http://127.0.0.1:7870
@@ -153,7 +154,9 @@ saved in the page document and survive re-rendering. Lettering decisions are the
 looking at the source as a letterer would (which preset a bubble calls for, whether a word drawn
 in a tall column is stacked with `layout: "stacked"`); the studio only fits the size, hyphenates a
 word too wide for a narrow bubble, sets text that would come out small closer to its bubble's edge,
-and letters short text that would sit small in a big bubble bigger.
+letters short text that would sit small in a big bubble bigger, and, where nobody chose otherwise,
+letters a sound effect as big as it was drawn, turned down its column when it would be a small
+caption across.
 
 ## Inspector UI
 

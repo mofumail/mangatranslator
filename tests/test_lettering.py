@@ -50,13 +50,16 @@ def test_stacked_words_keep_a_gap_between_them():
 
 def test_a_bubble_keeps_the_line_breaks_written_in_it():
     """Run 6, 008 r3: four lines written for the bubble came out as eight at a bigger size. A
-    bubble keeps them and is set smaller; text on the art still wraps inside long lines."""
+    bubble keeps them and is set smaller; text on the art still wraps inside long lines, when that
+    makes it bigger."""
     text = "TRAINING WITH\nMY MASTER MADE\nME IMMUNE TO\nALL POISONS."
     box = (50, 100, 345, 412)  # its size: 295 x 312
     kept = on_art(text, box, max_size=60, keep_breaks=True)
     assert kept["lines"] == 4 and "rewrapped" not in kept
-    wrapped = on_art(text, box, max_size=60)
-    assert wrapped["lines"] > 4 and wrapped["font_size"] > kept["font_size"]
+    assert on_art(text, box, max_size=60)["lines"] == 4
+    long = text.replace("\nMY", " MY").replace("\nALL", " ALL")
+    kept, wrapped = (on_art(long, box, max_size=60, keep_breaks=keep) for keep in (True, False))
+    assert wrapped["lines"] > 2 and wrapped["font_size"] > kept["font_size"]
 
 
 def test_a_line_too_wide_even_at_the_minimum_size_is_wrapped_and_said():
@@ -170,7 +173,8 @@ def test_words_break_where_a_reader_would_break_them():
         "SATO-SHI",
     ]
     # English the dictionary leaves whole stays whole, and a contraction's ending isn't a syllable
-    assert [first(w) for w in ("STRANGER", "THROUGH", "COULDN'T")] == ["none"] * 3
+    # ...nor is "ed" half a word (run 10, 012: "WAIT-/ED")
+    assert [first(w) for w in ("STRANGER", "THROUGH", "COULDN'T", "WAITED")] == ["none"] * 4
 
 
 def test_text_past_the_bubbles_outline_is_reported():
@@ -275,9 +279,9 @@ def test_an_effect_much_smaller_than_it_was_drawn_is_quiet():
     def quiet(ocr="ザァアア", box=column, **fields):
         return outcomes(on_the_art("r1", box, "FWOOOSH", ocr=ocr, **fields))["r1"].get("quiet")
 
-    assert (small := quiet()) and small[0] < 0.4 * small[1] == 0.4 * 521
-    assert quiet(style=LetterStyle(rotation=90))  # down the column, but at the automatic ceiling
-    assert quiet(style=LetterStyle(rotation=90, size=110)) is None
+    assert (small := quiet(style=LetterStyle(rotation=0))) and small[0] < 0.4 * small[1] == 0.4 * 521
+    assert quiet() is None  # turned along the column, unless told otherwise
+    assert quiet(style=LetterStyle(rotation=90, size=30))
     assert quiet(style=LetterStyle(layout="stacked")) is None
     assert quiet(box=(100, 40, 143, 240)) is None  # drawn small, it isn't loud
     assert quiet(speaker="Pope") is None  # speech is as big as the dialogue
@@ -319,3 +323,86 @@ def test_speech_on_the_art_is_no_bigger_than_the_dialogue():
         outcomes(on_the_art("r1", box, "Once again,", speaker=who))["r1"] for who in ("Pope", None)
     )
     assert said["font_size"] <= 26 < drawn["font_size"]
+
+
+# --- run 10: what its critics rejected, done by the studio -----------------------------------------
+def test_text_turned_in_a_bubble_has_the_bubbles_length():
+    """011 and 012: "CRACK" turned down a narrow bubble was fitted across it, at 9 px."""
+    narrow = (100, 100, 160, 400)
+    across, along = (
+        outcomes(in_bubble("r1", narrow, "CRACKLE", style=LetterStyle(rotation=angle)))["r1"]
+        for angle in (0, 90)
+    )
+    assert along["font_size"] > 1.5 * across["font_size"] and "crosses" not in along
+    x1, y1, x2, y2 = along["text_box"]
+    assert y2 - y1 > 2 * (x2 - x1) and 100 <= x1 and x2 <= 160  # told as it is drawn
+
+
+def test_a_loud_effect_is_as_big_as_it_was_drawn():
+    """006, 014, 019, 023 and 026: effects down a whole panel came out as captions of 64 px."""
+    column = (100, 40, 230, 561)
+
+    def lettered(text="WHAM", **fields):
+        return outcomes(on_the_art("r1", column, text, **{"ocr": "ザァア", **fields}))["r1"]
+
+    out = lettered()
+    x1, y1, x2, y2 = out["text_box"]
+    assert out["font_size"] > 90 and y2 - y1 > 1.5 * (x2 - x1) and "quiet" not in out
+    # speech, print, and what somebody chose stay as they are
+    assert lettered(speaker="Pope")["font_size"] <= 64
+    assert lettered(glyph=(27.0, 12))["font_size"] <= 64
+    x1, y1, x2, y2 = lettered("He's healing now!?")["text_box"]
+    assert y2 - y1 < 2 * (x2 - x1)  # a sentence isn't turned
+    for style in (LetterStyle(rotation=0), LetterStyle(layout="horizontal")):
+        x1, y1, x2, y2 = lettered(style=style)["text_box"]
+        assert x2 - x1 > y2 - y1
+    assert lettered(style=LetterStyle(size=40))["font_size"] <= 40
+
+
+def test_an_effect_detected_in_pieces_is_measured_whole():
+    """006: the English on the first half of an effect whose other half was left blank."""
+    first = on_the_art("r1", (40, 60, 140, 260), "WHAM", ocr="バ", style=LetterStyle(size=30))
+    rest, far = (
+        on_the_art("r2", box, "", ocr="ンッ") for box in ((180, 290, 340, 460), (500, 400, 640, 520))
+    )
+    assert "quiet" not in outcomes(first)["r1"] and "quiet" not in outcomes(first, far)["r1"]
+    assert outcomes(first, rest)["r1"]["quiet"][1] == 400  # from the one's edge to the other's
+
+
+def test_big_speech_on_the_art_is_big_in_english():
+    """023, three runs in a row: a line four times the dialogue's size, lettered as dialogue."""
+    column = (300, 60, 400, 560)
+
+    def said(glyph, box=column, text="I must rewrite it."):
+        return outcomes(on_the_art("r1", box, text, speaker="Pope", glyph=glyph))["r1"]
+
+    plain, big = said((26.0, 12)), said((90.0, 12))
+    assert plain["font_size"] <= 26 < big["font_size"] <= 1.6 * 26 + 1
+    assert big["text_box"][2] - big["text_box"][0] > 100  # wider than its column...
+    at_the_border = said((90.0, 12), (30, 60, 130, 560))["text_box"]
+    assert at_the_border[0] >= 20  # ...but in its panel
+
+
+def test_a_lone_letter_goes_with_its_word():
+    """021: "......I / see." read as a stutter."""
+    for text in ("......I see.", "...... I see."):
+        for width in (56, 60, 64):  # too narrow for one line
+            assert bubble(width, 220, text, max_size=22)[1] == "....../I see."
+    assert bubble(300, 220, "......I see.", max_size=22)[1] == "......I see."
+
+
+def test_lines_that_had_to_be_wrapped_stay_apart():
+    """030: a list of titles, one per line, ran together as one paragraph."""
+    s = Setting("THE FIRST OF THE TITLES\nTHE SECOND", font_pack("Bangers"), (0, 0, 200, 400), (100, 200),
+                200, 400, 8, 40)  # fmt: skip
+    layout = lay_out(s)
+    assert layout is not None and len(layout.lines) == 3
+    first, second, third = (line.y for line in layout.lines)
+    assert third - second > 1.3 * (second - first)
+
+
+def test_a_word_that_is_broken_anyway_still_grows():
+    """017, three runs in a row: "Check-/mate." small in a big bubble."""
+    tall = in_bubble("r1", (100, 80, 217, 520), "Checkmate.")
+    small, grown = (outcomes(tall, grow_short_text=on, hyphenate_narrow=True)["r1"] for on in (False, True))
+    assert small["lines"] == grown["lines"] == 2 and grown["font_size"] > small["font_size"]

@@ -42,7 +42,8 @@ class LetterStyle(BaseModel):
     color: str | None = Field(default=None, pattern=HEX)  # text colour, "#rrggbb"
     outline: float | None = Field(default=None, ge=0)  # outline width in px (0: none)
     outline_color: str | None = Field(default=None, pattern=HEX)
-    # a solid rectangle of this colour under text on the art, over its whole area (`box`)
+    # a solid rectangle of this colour under text on the art: its `box`, else what the source
+    # lettering covered (set when drafting for text on dark plates)
     backing: str | None = Field(default=None, pattern=HEX)
     box: tuple[int, int, int, int] | None = (
         None  # the text area on the page (x1, y1, x2, y2), not the bubble's

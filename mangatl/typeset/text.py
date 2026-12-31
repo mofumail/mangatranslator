@@ -181,7 +181,7 @@ def break_pairs(word: str) -> list[tuple[str, str]]:
         and len(right) >= 2
         and left[-1] not in _BREAK_SEPARATORS
         and right[0] not in _BREAK_SEPARATORS
-        and right.lower() not in ("n't", "n’t")  # could-n't
+        and right.lower() not in ("n't", "n’t", "ed")  # could-n't, wait-ed
     ]
     # A two-letter start only when there is no other way (real-ly, not re-ally)
     pairs = [p for p in pairs if len(p[0]) > 2] or pairs

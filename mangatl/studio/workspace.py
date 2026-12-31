@@ -453,7 +453,7 @@ class StudioProject(Book):
                 image, outcomes = render(replace(w, page=page))
                 o = outcomes[region_id]
                 tried = {"translation": r.translation, "kind": r.kind, **o}
-                problem = problem_of(tried, o)
+                problem = problem_of(tried, o, w.page.dialogue_size)
                 measured = {k: v for k, v in o.items() if k not in FLAGS}
                 hint = hint_of(tried, o, bool(problem))
                 results.append({"variant": n, **measured, "problem": problem, "hint": hint})
@@ -818,7 +818,7 @@ def region_info(w: WorkPage, r: Region, order: int, o: dict, linked: list[str]) 
         region["style"] = r.style.model_dump(exclude_none=True)
     if r.dismissed:
         return region
-    problem = problem_of(region, o)
+    problem = problem_of(region, o, w.page.dialogue_size)
     if problem:
         region["problem"] = problem
     if hint := hint_of(region, o, bool(problem)):

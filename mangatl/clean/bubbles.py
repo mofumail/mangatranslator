@@ -37,6 +37,8 @@ MIN_LETTER_AREA = 20  # pixels at the text model's scale
 # many dilation radii away from the text. On 380 sample bubbles the nearest blush stroke was
 # 1.57 away, and the one missed letter (a 。) was 1.31 away
 ART_DISTANCE = 1.5
+# ...and, this close to the fill's own edge (kernel), the outline: this much darker than the paper
+RIM, RIM_CONTRAST = 5, 40
 
 _SQUARE = np.ones((3, 3), np.uint8)
 
@@ -139,7 +141,7 @@ def find_paper(
     whole[crop][inside] = 255
     art = np.zeros((height, width), bool)
     if not colored:  # else the "ink" is shading, which would stay as islands in a flat fill
-        art[crop] = _art(prob, ~light, inside, (width, height))
+        art[crop] = _art(prob, ~light, inside, (width, height)) | _rim(prob, lightness, inside, w.scale)
     return Cleaning(whole, color, colored, _ink_color(page, ink, color)), art
 
 
@@ -202,6 +204,15 @@ def _art(prob: np.ndarray, ink: np.ndarray, filled: np.ndarray, size: tuple[int,
     kept = (nearest >= ART_DISTANCE * radius) & (area >= MIN_LETTER_AREA * area_scale(size))
     kept[0] = False
     return kept[labels]
+
+
+def _rim(prob: np.ndarray, lightness: np.ndarray, filled: np.ndarray, scale: float) -> np.ndarray:
+    """What is darker than the paper along the edge of the fill, off the letters: the bubble's own
+    outline, which a fill a pixel too wide would break where it is thin."""
+    paper = np.median(lightness[filled])
+    edge = cv2.erode(filled.astype(np.uint8), _kernel(RIM, scale)) == 0
+    letters = cv2.dilate((prob > THRESHOLD).astype(np.uint8), _kernel(RIM, scale)) > 0
+    return filled & edge & ~letters & (lightness < paper - RIM_CONTRAST)
 
 
 def _ink_color(page: np.ndarray, ink: np.ndarray, paper: tuple[int, ...]) -> tuple[int, ...] | None:

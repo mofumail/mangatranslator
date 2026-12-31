@@ -82,11 +82,11 @@ You read the whole chapter and write its script, as a scanlation translator does
    on the art, `shout`, `whisper` and `thought` for bubbles that are clearly that. Each call renders the pages and returns only
    what can't stay so. Lines that don't fit or come out as `tiny text`: say those tighter, still the
    way the character talks (cut what repeats, not the tone or the connectives). A `quiet` effect or
-   title came out much smaller than it is drawn: `styles` that fill the source's space, `{"layout":
-   "stacked"}` (one letter per line) or `{"rotation": 90, "size": 110}` down a tall column, else a
-   `box` with the free space beside it and a `size`: in px, as tall as the source's letters (a
-   ceiling: the text is fitted under it). All of them in one more call, then
-   leave it: any other size is the letterers' to solve (line breaks, room).
+   title came out much smaller than it is drawn, though the studio letters effects as big as they
+   were drawn and turns them down a tall column: give it a `box` over all of the source (an effect
+   in pieces: around every piece) and a `size`, in px, as tall as the source's letters. All of them
+   in one more call, and none left `quiet`: a critic rejects each. Any other size is the letterers'
+   to solve (line breaks, room).
 5. End with a short report (your final message, ten lines at most): lines you were unsure of,
    anything the coordinator should tell the user.
 
@@ -126,7 +126,8 @@ what you wrote. You change nothing yourself.
    - **Nothing of the art is gone**: no drawing, frame line or face painted over or smeared beside
      the text, no remains of the Japanese (its small readings too).
    - **Nothing is missing**: no Japanese outside the boxes that the reader would want, a big sound
-     effect above all, and none left as drawn that should be English.
+     effect above all, and none left as drawn that should be English. Small print on an object (a
+     bottle's label) may stay.
    - **It is as loud as the source**: what is drawn huge or heavy (a sound effect, a technique's
      name, a shout) is big and heavy in English too, and not a small caption in its place (`quiet`:
      its length and the source's).
@@ -261,8 +262,8 @@ the way a professional letterer makes it, by looking at the source: set it per r
 - **Size.** `scale` relative to the page's dialogue size (or `size` in px). Keep one size for
   ordinary dialogue across the page; go bigger for emphasis, smaller for asides. The size is a
   ceiling: the text is fitted at or below it.
-- **Never rotate or stack text in a bubble**, however tall it is. `rotation` there is only a slight
-  tilt, for a bubble drawn tilted.
+- **Never rotate or stack speech in a bubble**, however tall it is. `rotation` there is for a bubble
+  drawn tilted, or for a label or an effect found as a bubble: it is fitted at that angle, no `box` needed.
 - **Inside the outline.** A `box` on a bubble stays inside its outline: `box` / `offset` are for where
   the bubble's centre is wrong (a tail, an overlap with art).
 - **Shape.** `align` left/right for text that hugs one side of a bubble or a caption; `line_spacing`
@@ -277,14 +278,15 @@ the way a professional letterer makes it, by looking at the source: set it per r
   diagonal sound effect runs the length of its diagonal). A word drawn big down a tall column (a
   brush sound effect, a technique name, "DEMON!?") is usually stacked, one letter per line, with
   `layout: "stacked"`, as big as the column allows (a `size` caps it); a phrase stays horizontal.
-- **Loud on the art.** What is drawn huge is lettered huge. The automatic size stops at a ceiling
-  and at the width of the source's box, so a tall column gets a small caption (`quiet: 113px long,
-  source 521px`): stack it, or turn it down the column (`rotation: 90`) or give it a wider `box` in
-  the free space, both with a `size` as tall as the source's letters; `bold` for a title.
+- **Loud on the art.** What is drawn huge is lettered huge. The studio sets a short effect or title
+  as big as it was drawn and turns it down a tall column; your own `size`, `box`, `rotation` or
+  `layout` replaces that. What still reads `quiet: 113px long, source 521px`: a wider `box`, with a
+  `size` as tall as the source's letters; `bold` for a title.
 - **Colour.** On the art, letter as the source is drawn: white lettering with a dark outline
   stays white with a dark outline, a coloured outline (a pink moan) keeps its colour; `color`,
   `outline`, `outline_color`. In dark bubbles, light text. Text drawn on a strip or a label of its
-  own (white on black bars): `backing`, the strip's colour, fills the text's whole `box` under it.
+  own (white on black bars) has its `backing` from the start, the strip's colour under the text and
+  over what is left of the strips: never `clean` those away.
 
 ## Reading the outcomes
 

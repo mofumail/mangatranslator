@@ -42,8 +42,9 @@ SENT = ("translation", "speaker")
 
 
 # --- one region -----------------------------------------------------------------------------------
-def problem_of(region: dict, came_out: dict | None = None) -> str | None:
-    """What needs work ("; " between two). `came_out`: the region's outcome from its last render."""
+def problem_of(region: dict, came_out: dict | None = None, dialogue: float | None = None) -> str | None:
+    """What needs work ("; " between two). `came_out`: the region's outcome from its last render;
+    `dialogue`: the page's dialogue size, at which a shout under its own cap still isn't small."""
     o = came_out or {}
     if not region["translation"]:
         return UNTRANSLATED
@@ -59,7 +60,7 @@ def problem_of(region: dict, came_out: dict | None = None) -> str | None:
     size, cap = region.get("font_size"), region.get("max_font")
     if o.get("rewrapped"):
         found.append("line breaks re-wrapped")
-    elif region["kind"] == "bubble" and size and cap and size < SMALL_TEXT * cap:
+    elif region["kind"] == "bubble" and size and cap and size < min(SMALL_TEXT * cap, dialogue or cap):
         found.append(f"{TINY if size < TINY_TEXT * cap else SMALL}: {size:.0f}px of {cap:.0f}px")
     if o.get("quiet"):
         found.append("{}: {}px long, source {}px".format(QUIET, *o["quiet"]))

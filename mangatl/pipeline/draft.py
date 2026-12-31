@@ -29,7 +29,7 @@ from mangatl.pipeline.work import WorkPage, opened, save
 from mangatl.project.model import Page, Source
 from mangatl.project.store import Project
 from mangatl.settings import Settings
-from mangatl.typeset.page import measure
+from mangatl.typeset.page import measure, measure_on_art
 
 
 def detect(w: WorkPage) -> None:
@@ -55,6 +55,7 @@ def draft(w: WorkPage, glyph_size: float | None = None, cancel: Event | None = N
     check(cancel)
     read(w, w.regions)
     measure(w, glyph_size)
+    measure_on_art(w, w.regions)
 
 
 def draft_file(

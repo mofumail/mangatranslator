@@ -33,8 +33,12 @@ AUTO_BREAKS_GAIN = 1.2  # text this much bigger without the agent's line breaks:
 # Lettering fonts disagree on their built-in line spacing (CC Wild Words is 0.86 em, so lines of
 # capitals nearly touch): tight ones are opened up to this many ems between baselines
 LINE_HEIGHT_EM = 1.0
+PARAGRAPH_GAP = 0.4  # lines between the agent's own lines, once one of them had to be wrapped
 STACK_TRACKING = 0.90  # letters of a stack, closer than the font's vertical advance
 STACK_WORD_GAP = 0.5  # stacked words are set apart by this share of the font size
+# A lone letter after leading dots belongs to its word ("...I / SEE" reads as a stutter; "... / I SEE"
+# doesn't), for text at most this much smaller
+_DANGLING, DANGLING_SHARE = re.compile(r"(\W*[.…]{2,}) ?((\w)\s.+)", re.DOTALL), 0.7
 CONSTRICTED = 0.70  # a bubble this much narrower at its centroid than at its widest is two in one
 
 
@@ -116,6 +120,25 @@ def without_breaks(text: str) -> str:
 
 
 def _automatic(s: Setting, text: str) -> Layout | None:
+    best = _wrapped(s, text)
+    if best and "\n" in text and (kept := _biggest(s, text, keep=True)) and kept.size >= best.size:
+        return kept  # wrapping its lines gains nothing
+    m = _DANGLING.fullmatch(text)
+    if best and m and _dangles(best, m.group(3)):
+        parts = f"{m.group(1)}\n{m.group(2)}"
+        for apart in (_wrapped(s, parts), _biggest(s, parts, keep=True)):
+            if apart and not _dangles(apart, m.group(3)) and apart.size >= DANGLING_SHARE * best.size:
+                return apart
+    return best
+
+
+def _dangles(layout: Layout, letter: str) -> bool:
+    """Whether this letter ends the first line, after its dots, or has the second to itself."""
+    first, *rest = ("".join(run for run, _ in line.runs) for line in layout.lines)
+    return bool(rest) and (first.endswith(letter) or rest[0] == letter)
+
+
+def _wrapped(s: Setting, text: str) -> Layout | None:
     clean = _biggest(s, text)
     if clean is not None and clean.size >= s.max_size:
         return clean
@@ -177,22 +200,28 @@ def _block(
         return s.font.width(line, size)
 
     lines = text.split("\n") if keep else []
+    starts: list[int] = []  # of the agent's own lines, which would run together where one is wrapped
     for paragraph in [] if keep else text.split("\n"):
         tokens = words(paragraph, detach, lambda word: measure(word) > width, min_word)
         wrapped = break_lines(tokens, width, measure, detach)
         if wrapped is None:
             return None
+        starts.append(len(lines))
         lines += wrapped
     ascent, descent, leading = s.font.metrics(size)
     step = (-ascent + descent + leading) * s.line_spacing * max(1.0, LINE_HEIGHT_EM / s.font.line_em)
     widths = [measure(line) for line in lines]
-    height = -ascent + descent + (len(lines) - 1) * step
+    gaps = np.zeros(len(lines))
+    if len(lines) > len(starts) > 1 and not s.keep_breaks:
+        gaps[starts[1:]] = PARAGRAPH_GAP * step
+    gaps = np.cumsum(gaps)
+    height = -ascent + descent + (len(lines) - 1) * step + float(gaps[-1])
     if max(widths) > width or height > s.height:
         return None
     first = -height / 2 - ascent
     placed = [
-        Line(segments(line), w, -w / 2, first + i * step)
-        for i, (line, w) in enumerate(zip(lines, widths, strict=True))
+        Line(segments(line), w, -w / 2, first + i * step + float(gap))
+        for i, (line, w, gap) in enumerate(zip(lines, widths, gaps, strict=True))
     ]
     return Layout(size, placed, max(widths), height, ascent, descent)
 
@@ -201,14 +230,16 @@ def _leaves(s: Setting, layout: Layout, safe: np.ndarray) -> bool:
     """Whether a letter comes out of where a bubble's letters may be."""
     x, y = s.center
     return any(
-        ink_past(_moved(s.font.ink(line.runs, layout.size), x + line.x, y + line.y), safe)
+        ink_past(_moved(s.font.ink(line.runs, layout.size), x + line.x, y + line.y, s), safe)
         for line in layout.lines
     )
 
 
-def _moved(path: skia.Path, x: float, y: float) -> skia.Path:
+def _moved(path: skia.Path, x: float, y: float, s: Setting) -> skia.Path:
     out = skia.Path()
     out.addPath(path, x, y)
+    if s.rotation:
+        out.transform(skia.Matrix.RotateDeg(s.rotation, skia.Point(*s.center)))
     return out
 
 

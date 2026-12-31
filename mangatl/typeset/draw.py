@@ -106,7 +106,15 @@ def measure(s: Setting, layout: Layout, mask: np.ndarray | None, outline: np.nda
     cx, cy = _center(s)
     x1, y1 = cx - layout.width / 2, cy - layout.height / 2
     x2, y2 = cx + layout.width / 2, cy + layout.height / 2
-    out: dict = {"text_box": [round(v) for v in (x1, y1, x2, y2)], "lines": len(layout.lines)}
+    turn = math.radians(s.rotation)
+    tilt = np.array([[math.cos(turn), math.sin(turn)], [-math.sin(turn), math.cos(turn)]])
+
+    def placed(points: np.ndarray) -> np.ndarray:
+        return (points - (cx, cy)) @ tilt + (cx, cy) if s.rotation else points
+
+    corners = placed(np.array([(x1, y1), (x2, y1), (x2, y2), (x1, y2)]))
+    block = [*corners.min(axis=0), *corners.max(axis=0)]
+    out: dict = {"text_box": [round(v) for v in block], "lines": len(layout.lines)}
     if layout.rewrapped:
         out["rewrapped"] = True
     if layout.auto_size:
@@ -121,9 +129,7 @@ def measure(s: Setting, layout: Layout, mask: np.ndarray | None, outline: np.nda
                 for x in [cx + layout.x(line, s.align)]
             ]
         out["fill"] = round(layout.width * layout.height / area, 2)
-        out["margin"] = round(
-            min(_margin(distance, a - ox, b - oy, c - ox, d - oy) for a, b, c, d in boxes), 1
-        )
+        out["margin"] = round(min(_margin(distance, placed(_edge(box)) - (ox, oy)) for box in boxes), 1)
     if outline is not None and _crosses(s, layout, outline):
         out["crosses"] = True
     return out
@@ -151,14 +157,20 @@ def _edge_distance(
     return cv2.distanceTransform(inside, cv2.DIST_L2, 3), origin, filled and (area or filled)
 
 
-def _margin(distance: np.ndarray, x1: float, y1: float, x2: float, y2: float) -> float:
-    """The smallest distance along a line's box."""
+def _edge(box: tuple[float, float, float, float]) -> np.ndarray:
+    """Points along the edge of a line's box."""
+    x1, y1, x2, y2 = box
+    sides = [(x, y) for x in np.linspace(x1, x2, 8) for y in (y1, y2)]
+    return np.array(sides + [(x, y) for y in np.linspace(y1, y2, 4) for x in (x1, x2)])
+
+
+def _margin(distance: np.ndarray, points: np.ndarray) -> float:
+    """The smallest distance at these points."""
     h, w = distance.shape
-    if x1 < 0 or y1 < 0 or x2 > w - 1 or y2 > h - 1:
+    if (points < 0).any() or (points > (w - 1, h - 1)).any():
         return 0.0
-    xs, ys = np.round(np.linspace(x1, x2, 8)).astype(int), np.round(np.linspace(y1, y2, 4)).astype(int)
-    sides = distance[ys[0], xs], distance[ys[-1], xs], distance[ys, xs[0]], distance[ys, xs[-1]]
-    return float(min(side.min() for side in sides))
+    xs, ys = np.round(points).astype(int).T
+    return float(distance[ys, xs].min())
 
 
 def ink(s: Setting, layout: Layout) -> skia.Path:

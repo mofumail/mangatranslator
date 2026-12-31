@@ -23,6 +23,10 @@ COLOR_PAGE = 0.05
 # tinted paper, and mixed red and black captions, at most 0.36
 HUE_SHARE = 0.6
 MARGIN = 4  # px looked at around the text
+# Letters that are for this share this much darker (or lighter) than what is between them are dark
+# (or light), whatever their outlines tell: dark blue print on a label came out white
+SEEN_SHARE, SEEN_CONTRAST = 0.7, 60
+TINTED = 25  # levels between its channels from which dark or light lettering has a color of its own
 _CROSS = np.ones((3, 3), np.uint8)
 
 
@@ -31,19 +35,18 @@ def is_color_page(image: Image.Image) -> bool:
     return bool(((hsv[..., 1] > 60) & (hsv[..., 2] > 40)).mean() >= COLOR_PAGE)
 
 
-def text_color(
-    image: Image.Image, box: Box, background: Color, color_page: bool, prob: np.ndarray | None
-) -> Color:
-    """The color of the text in `box`. On a color page: the hue of the letters the text map
-    (`prob`) marks, else what the outlines tell; `background`: the color around the text."""
+def text_color(image: Image.Image, box: Box, background: Color, color_page: bool, prob: np.ndarray) -> Color:
+    """The color of the text in `box`: the hue of the letters the text map (`prob`) marks, else
+    black or white as they are, or as their outlines tell; `background`: the color around the text."""
     padded = clip((box[0] - MARGIN, box[1] - MARGIN, box[2] + MARGIN, box[3] + MARGIN), image.size)
     with_margin = np.asarray(image.crop(padded).convert("RGB"))
+    # Outlines only tell dark from light, so colored letters with dark outlines would come out black
+    marked = prob[padded[1] : padded[3], padded[0] : padded[2]]
+    if found := _hue(with_margin, marked) or _seen(with_margin, marked):
+        return found
     if not color_page:
         return _on_gray_page(with_margin)
-    # Outlines only tell dark from light, so colored letters with dark outlines would come out black
-    assert prob is not None
-    hue = _hue(with_margin, prob[padded[1] : padded[3], padded[0] : padded[2]])
-    return hue or _on_color_page(np.asarray(image.crop(box).convert("RGB")), background)
+    return _on_color_page(np.asarray(image.crop(box).convert("RGB")), background)
 
 
 def _saturation(color) -> int:
@@ -247,6 +250,22 @@ def _hue(rgb: np.ndarray, prob: np.ndarray) -> Color | None:
     hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
     colored = core & (hsv[..., 1] >= 60) & (hsv[..., 2] >= 60)
     return _median(rgb[colored]) if colored.sum() >= HUE_SHARE * core.sum() else None
+
+
+def _seen(rgb: np.ndarray, prob: np.ndarray) -> Color | None:
+    """Black, white or their tint, when most of the marked letters' cores are clearly darker or
+    lighter than what is between them."""
+    letters = (prob > THRESHOLD).astype(np.uint8)
+    core, between = cv2.erode(letters, _CROSS) > 0, cv2.dilate(letters, np.ones((5, 5), np.uint8)) == 0
+    if core.sum() < 30 or between.sum() < 0.05 * between.size:
+        return None
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY).astype(int)
+    off = gray[core] - int(np.median(gray[between]))
+    darker, lighter = np.mean(off < -SEEN_CONTRAST), np.mean(off > SEEN_CONTRAST)
+    if max(darker, lighter) < SEEN_SHARE:
+        return None
+    color = _median(rgb[core])
+    return color if max(color) - min(color) >= TINTED else BLACK if darker > lighter else WHITE
 
 
 def _evident(glyphs: list[_Glyph]) -> bool:

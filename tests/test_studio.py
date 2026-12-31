@@ -58,6 +58,8 @@ def test_problems_an_agent_must_fix():
     # codes and numbers alone: every later request re-reads them, the playbook has the advice
     assert problem_of(region(kind="bubble", font_size=10)) == "tiny text: 10px of 20px"
     assert problem_of(region(kind="bubble", font_size=12)) == "small text: 12px of 20px"
+    loud = region(kind="bubble", font_size=27, max_font=66)  # run 10, 011: a shout bigger than speech
+    assert problem_of(loud, None, 22) is None and problem_of(loud, None, 30) == "tiny text: 27px of 66px"
     assert problem_of(region(kind="bubble"), {"rewrapped": True}) == "line breaks re-wrapped"
     assert problem_of(region(kind="bubble"), {"crosses": True}) == "crosses the outline"
     assert problem_of(region(kind="outside", font_size=10)) is None  # its cap is only a ceiling

@@ -20,8 +20,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from mangatl.clean.lama import inpaint
-from mangatl.clean.outside_text import TOLERANCE, background_color, bubble_mask, erase, paint
+from mangatl.clean.outside_text import TOLERANCE, background_color, bubble_mask, erase, paint, without
 from mangatl.common.boxes import Box, clip, holds_center, overlap
 from mangatl.common.images import components, to_bgr
 from mangatl.detect.glyphs import MIN_DILATION, ellipse
@@ -30,6 +29,7 @@ from mangatl.detect.reading_order import in_reading_order
 from mangatl.ocr.read import read
 from mangatl.pipeline.work import WorkPage
 from mangatl.project.model import Region
+from mangatl.typeset.page import measure_on_art
 
 MIN_SIDE = 6  # px: a box smaller than this has nothing to read
 MIN_INK = 20  # letter pixels in a box for its letters to set its bounds
@@ -118,6 +118,7 @@ def add_text(w: WorkPage, boxes: list[Box], remove: Iterable[str] = ()) -> list[
             regions.insert(current.index(order[k - 1]) + 1 if k else 0, r)
     w.page.regions = regions
     read(w, new)
+    measure_on_art(w, new)
     return [r.id for r in regions if r in new]
 
 
@@ -157,7 +158,7 @@ def clean_up(w: WorkPage, boxes: list[Box]) -> list[float]:
             edges = cv2.dilate(found.astype(np.uint8), ellipse(MIN_DILATION)) > 0
             after = paint(w.canvas, edges & (~off | found) if (found & off).any() else asked, color)
         else:
-            after = inpaint(w.canvas.convert("RGB"), asked, w.models, seam=box).convert("RGBA")
+            after = without(w.canvas.convert("RGB"), asked, w.models, seam=box).convert("RGBA")
         a, b = (np.asarray(im.crop(box)).astype(np.int16)[..., :3] for im in (w.canvas, after))
         changed.append(float((np.abs(a - b).max(axis=2) > VISIBLE_CHANGE).mean()))
         w.canvas = after

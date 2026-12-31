@@ -264,8 +264,8 @@ def set_translations(
       rotation: degrees clockwise (-180..180); layout: "stacked" (one letter per line, as
         big as the area allows: a word drawn down a tall column) | "horizontal"
       color / outline_color: "#rrggbb"; outline: width in px (0 none)
-      backing: "#rrggbb": on the art, a solid rectangle of this colour under the text, as big as
-        its box
+      backing: "#rrggbb": on the art, a solid rectangle of this colour under the text (its box, else
+        over the source lettering)
       box: [x1, y1, x2, y2] the text area on the page instead of the bubble's
       offset: [dx, dy] move the text block in px; padding: margin to the bubble's edge in px
       hyphenate: false never breaks a word with a hyphen (bubbles too narrow for one do it
