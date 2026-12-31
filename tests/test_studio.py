@@ -21,6 +21,7 @@ from mangatl.studio.report import (  # noqa: E402
     STATIC,
     agent_page,
     agent_region,
+    consistency,
     fixed_page,
     for_the_words,
     hint_of,
@@ -93,13 +94,13 @@ def test_small_text_is_left_out_for_those_who_write_the_words():
     assert for_the_words("tiny text: 10px of 20px") == "tiny text: 10px of 20px"
 
 
-def test_the_translator_hears_of_a_quiet_effect_when_setting_it():
-    """Run 9: "FLASH" where the source filled the wall took a critic and a letterer to make loud."""
+def test_the_translator_hears_only_what_its_words_solve():
+    """Run 11: told of `quiet` effects, the translator sized them for nine turns, at 150-200k each."""
     quiet = problem_of(region(kind="outside"), {"quiet": (113, 521)})
     assert quiet == "quiet: 113px long, source 521px"
     problems = {"r1": quiet, "r2": quiet, "r3": "tiny text: 10px of 20px", "r4": "small text: 12px of 20px"}
     info = {"translated": 4, "regions_total": 4, "problems": problems, "regions": []}
-    assert words_left(info, {"r1", "r4"}, links=False)["problems"] == {"r1": quiet, "r3": problems["r3"]}
+    assert words_left(info, links=False)["problems"] == {"r3": problems["r3"]}
     assert for_the_words(quiet) is None  # the editor writes words alone
 
 
@@ -111,6 +112,11 @@ def test_the_longest_word_follows_the_bubbles_width_and_its_lettering():
     assert longest_word(120, 40, normal, font) == pytest.approx(plain / 2, abs=1)
     assert longest_word(120, 20, LetterStyle(caps=True), font) < plain  # capitals are wider
     assert longest_word(1, 20, normal, font) == 1
+
+
+def test_a_blank_piece_of_an_effect_is_no_work_left():
+    piece = region(kind="outside", translation="", outcome="empty")
+    assert problem_of(piece) == "not translated" and problem_of(piece, {"piece_of": "r9"}) is None
 
 
 def test_a_script_line_gives_a_narrow_bubbleslongest_word():
@@ -221,6 +227,7 @@ def test_each_role_reads_its_own_part_of_the_playbook():
     # the coordinator's and the critic's are re-read on the most expensive turns
     assert len(parts["coordinator"]) < 3500 and len(parts["critic"]) < 5000
     assert "## Writing for the bubble" in parts["translator"] and "## Lettering" not in parts["translator"]
+    assert "## Reading the outcomes" not in parts["translator"]  # run 11: it lettered the chapter
     assert "## Lettering" in parts["letterer"] and "## Reading the outcomes" in parts["letterer"]
     # text only: how English reads, not how it is lettered
     assert "## Natural English" in parts["editor"] and "## Natural English" in parts["translator"]
@@ -326,11 +333,27 @@ def test_the_consistency_pass_reads_a_sentence_across_linked_bubbles_and_line_br
         ("001", {"id": "r1", "ocr": "トルティ", "translation": "Mister", "linked_with": ["r2"]}),
         ("001", {"id": "r2", "ocr": "ヤーノ様", "translation": "Tortiyano!", "linked_with": ["r1"]}),
         ("001", {"id": "r3", "ocr": "毒だ", "translation": "It's\nnerve\npoison"}),
+        ("001", {"id": "r4", "ocr": "転移者", "translation": "vital\nother-\nworlder--"}),
     ]
     assert sentences(regions) == [
         ("001", "r1+r2", "トルティヤーノ様", "Mister Tortiyano!"),
         ("001", "r3", "毒だ", "It's nerve poison"),
+        ("001", "r4", "転移者", "vital other-worlder--"),
     ]
+
+
+def test_a_term_broken_over_two_lines_is_still_the_term():
+    """Run 11: "other-/worlder" was reported missing."""
+    glossary = [
+        {"source": "転移者", "english": "other-worlder"},
+        {"source": "失格", "english": "disqualified"},
+    ]
+    page = {"page": "011", "regions": []}
+    for rid, ocr, text in (("r1", "転移者", "Other-\nworlder--"), ("r2", "失格", "disquali-\nfied!")):
+        page["regions"].append({"id": rid, "ocr": ocr, "translation": text, "kind": "bubble", "speaker": "A"})
+    assert consistency(glossary, [page])["glossary_missing"] == []
+    page["regions"][0]["translation"] = "traveller"
+    assert len(consistency(glossary, [page])["glossary_missing"]) == 1
 
 
 def test_a_rejected_region_goes_round_until_it_is_accepted(tmp_path):

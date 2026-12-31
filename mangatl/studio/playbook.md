@@ -26,7 +26,9 @@ are short; so are yours to them.
    drafted as sections, pages named `<file>#1`, `<file>#2`, ...
 2. The translator: one subagent, `manga-translator`. A book of more than about 40 pages: sections
    of 30-40 pages, one translator after another, each told its pages.
-3. The editor: one `manga-editor` for the chapter, or per section while the next is translated.
+3. The editor: one `manga-editor` for the chapter, or per section while the next is translated. Then
+   `check_consistency`: fix with `set_script` what is really wrong (names, terms), before the critics
+   see it.
 4. The critics: `project_status` says how many `critics` to start. Start them all at the same time
    (`manga-critic`); they find their own pages.
 5. The letterers (`manga-letterer`), when the critics are done: as many as `project_status` says
@@ -35,8 +37,7 @@ are short; so are yours to them.
    last critic. What it still rejects is `left to the user`.
    A subagent that returned without finishing (its pages are still under `working`): launch another
    and tell it to pass `instead_of` with the first one's worker name.
-7. `check_consistency`: fix with `set_script` what is really wrong (names, terms). Then
-   `export_project(cbz=true)`, and tell the user: pages done, what is unresolved, where the output
+7. `export_project(cbz=true)`, and tell the user: pages done, what is unresolved, where the output
    is.
 
 If this setup lacks these agents: a general subagent each, on the strongest model for the
@@ -59,10 +60,11 @@ You read the whole chapter and write its script, as a scanlation translator does
      same way; the script's order is the order the reader meets the lines;
    - sentences split over bubbles: `links`, each group the bubbles of one sentence in reading
      order (`[["r2", "r7"]]`); the result shows the page's groups, and the script marks a linked
-     bubble with `(+r7)`;
+     bubble with `(+r7)`. Also a sound effect in pieces (パ here, ッ there): link them, its English in
+     the first, the others left blank;
    - misread OCR (`source`), detections that aren't text (`dismissed`, with why), and the
      `speaker` of every bubble and of speech drawn on the art (that is what letters it as dialogue:
-     other text on the art gets the sound-effect font);
+     other text on the art, and a sound in a bubble, gets the sound-effect font);
    - the regions on the art, with `fix_regions` (one call per page; boxes in page pixels, read
      off `view_page`'s ruler): `add` a box around each text the detector missed (sound effects, signs:
      every untranslated Japanese on the page counts); a box over a fragment the detector caught
@@ -72,21 +74,23 @@ You read the whole chapter and write its script, as a scanlation translator does
 3. Set down what others need: `set_glossary` (names romanized and consistent, terms with their
    English); `update_notes` for the letterers: the lettering conventions of this chapter (which
    kinds of lines are shouts, whispers, thoughts, captions; the sound-effect policy), and with
-   `update_notes(page=...)` what a page's letterer must know ("r5 is whispered"). Keep them short:
+   `update_notes(page=...)` what a page's critic and letterer must know ("r5 is whispered", "r3 is
+   ambiguous on purpose"): your report doesn't reach them. Keep them short:
    the critic and every letterer read the chapter notes. A translator continuing a book from an earlier section adds to what is there:
    `update_notes(mode="append")`, and `set_glossary` with only new terms.
 4. Translate the chapter in reading order with `set_script`, several pages per call (4-6),
    following Natural English and Writing for the bubble, with no line breaks or hyphenation in
    bubbles (the studio does those, or the letterer). What the lettering must know is set in the same
-   call with `styles`, {region: {"preset": ...}}: `narration` for titles, captions, labels and print
-   on the art, `shout`, `whisper` and `thought` for bubbles that are clearly that. Each call renders the pages and returns only
-   what can't stay so. Lines that don't fit or come out as `tiny text`: say those tighter, still the
-   way the character talks (cut what repeats, not the tone or the connectives). A `quiet` effect or
-   title came out much smaller than it is drawn, though the studio letters effects as big as they
-   were drawn and turns them down a tall column: give it a `box` over all of the source (an effect
-   in pieces: around every piece) and a `size`, in px, as tall as the source's letters. All of them
-   in one more call, and none left `quiet`: a critic rejects each. Any other size is the letterers'
-   to solve (line breaks, room).
+   call with `presets`, {region: name}: `narration` for titles, captions, labels and print on the
+   art, `shout`, `whisper` and `thought` for bubbles that are clearly that. Each call returns only
+   what the words must solve: lines that don't fit or come out as `tiny text`, and what it
+   `ignored` (the rest of the call counted: send only that again). Say those lines tighter, still
+   the way the character talks (cut what repeats, not the tone or the connectives), all of them in
+   one more call.
+   Then you are done: the lettering isn't yours. The studio sizes, turns and places every text, the
+   critics look at every lettered page beside its original, and the letterers fix what they reject.
+   So no look at the lettered pages, no reading the script again (the editor does), and no `clean`
+   or `restore`: each such turn re-reads everything you have seen.
 5. End with a short report (your final message, ten lines at most): lines you were unsure of,
    anything the coordinator should tell the user.
 
@@ -257,7 +261,8 @@ the way a professional letterer makes it, by looking at the source: set it per r
   Cloud bubble: `thought`. Small lettering or a dotted bubble: `whisper`. Rectangular caption box
   (`shape: rectangle`): `narration`.
 - **Preset on the art.** Text on the art gets the sound-effect font by default (Bangers, or the
-  sheet's `outside` preset), and `dialogue` when it has a speaker. Titles, teasers, captions, labels
+  sheet's `outside` preset), and `dialogue` when it has a speaker, bold where it is drawn big. A sound
+  in a bubble, katakana nobody says, gets `sfx`, turned down a narrow one. Titles, teasers, captions, labels
   and print need `narration` (a title also `bold` and a `size`).
 - **Size.** `scale` relative to the page's dialogue size (or `size` in px). Keep one size for
   ordinary dialogue across the page; go bigger for emphasis, smaller for asides. The size is a
@@ -275,11 +280,11 @@ the way a professional letterer makes it, by looking at the source: set it per r
   write the hyphen yourself (`SAC-\nCHAN`).
 - **Placing text on the art.** A `box` moves the English anywhere (free space beside a narrow
   column); the original lettering is still erased. `rotation` follows lettering at an angle (a
-  diagonal sound effect runs the length of its diagonal). A word drawn big down a tall column (a
-  brush sound effect, a technique name, "DEMON!?") is usually stacked, one letter per line, with
-  `layout: "stacked"`, as big as the column allows (a `size` caps it); a phrase stays horizontal.
+  diagonal sound effect runs the length of its diagonal). A word drawn big down a tall column is
+  turned down it by the studio, and so is print whose words don't fit across; `layout: "stacked"`
+  sets it one letter per line instead, as big as the column allows (a `size` caps it).
 - **Loud on the art.** What is drawn huge is lettered huge. The studio sets a short effect or title
-  as big as it was drawn and turns it down a tall column; your own `size`, `box`, `rotation` or
+  as big as it was drawn, turns it down a tall column and moves it off a bubble; your own `size`, `box`, `rotation` or
   `layout` replaces that. What still reads `quiet: 113px long, source 521px`: a wider `box`, with a
   `size` as tall as the source's letters; `bold` for a title.
 - **Colour.** On the art, letter as the source is drawn: white lettering with a dark outline
@@ -294,7 +299,7 @@ Regions come back with only the fields that apply, in reading order:
 - `outcome`: `fit` (good), `below_min_font` (only fits very small), `kept_original_no_fit` (does not
   fit; the Japanese was put back), `kept_original` (the drawn lettering kept on purpose, e.g. a
   sound effect it labelled), `dismissed` (not text; shown as drawn), `empty` (no translation yet),
-  `failed`.
+  `failed`. `piece_of: r9`: blank on purpose, its English is in r9.
 - `fits`, `longest_word`: the script's `~20/7`: about how many characters fit in the bubble at full
   size, and the letters of the longest word that fits on a line.
 - `font_size` and `max_font`: the size the text came out at and its ceiling for this region.

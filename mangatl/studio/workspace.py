@@ -66,7 +66,7 @@ WORK_CACHE = 8  # stored pages kept loaded (a page's images and masks)
 MAX_PREVIEWS = 4
 TAKEN_OVER = 0.6  # a text-on-art region this much inside an added box is replaced by it
 REGION_FIELDS = {"speaker", "source", "dismissed", "link"}  # what annotate_regions sets
-SCRIPT_FIELDS = {"order", "regions", "links", "translations", "speakers", "styles"}
+SCRIPT_FIELDS = {"order", "regions", "links", "translations", "speakers", "presets"}
 SCRIPT_REGION_FIELDS = REGION_FIELDS - {"link"}  # set_script links sentences with `links`
 
 # What a render says of a region that only its problem and hint tell an agent
@@ -314,25 +314,35 @@ class StudioProject(Book):
 
     def set_script(self, pages: dict[str, dict], worker: str) -> dict:
         """The translator's pass over several pages: per page any of order, regions (speaker,
-        source, dismissed), links, translations, speakers (as edit), one render each. Returns per
-        page only what the words still need (report.words_left)."""
-        for page_id, change in pages.items():
+        source, dismissed), links, translations, speakers (as edit) and presets ({region: name}: how
+        it is lettered beyond that isn't the script's), one render each. What isn't among these is
+        left out and said, not refused: the script of six pages was sent twice for a preset's name.
+        Returns per page only what the words still need (report.words_left)."""
+        for page_id in pages:
             self.drafted(page_id)
-            if extra := set(change) - SCRIPT_FIELDS:
-                raise StudioError(
-                    f"{page_id}: unknown fields {sorted(extra)}; allowed: {sorted(SCRIPT_FIELDS)}"
-                )
-            for rid, fields in (change.get("regions") or {}).items():
-                if extra := set(fields) - SCRIPT_REGION_FIELDS:
-                    allowed = f"allowed: {sorted(SCRIPT_REGION_FIELDS)}"
-                    if "link" in extra:
-                        allowed += "; link sentences with the page's links: [[ids in reading order]]"
-                    raise StudioError(f"{page_id} {rid}: unknown fields {sorted(extra)}; {allowed}")
-        out = {}
+        out, known = {}, self.config.typesetting.presets
         for page_id, change in pages.items():
-            self.edit(page_id, worker, **change)
-            set_now = {*(change.get("translations") or {}), *(change.get("styles") or {})}
-            out[page_id] = words_left(self.page_info(page_id), set_now, "links" in change)
+            ignored = [
+                f"{key}: a page takes {sorted(SCRIPT_FIELDS)}" for key in change.keys() - SCRIPT_FIELDS
+            ]
+            regions = {}
+            for rid, fields in (change.get("regions") or {}).items():
+                for key in fields.keys() - SCRIPT_REGION_FIELDS:
+                    instead = "the page's links" if key == "link" else sorted(SCRIPT_REGION_FIELDS)
+                    ignored.append(f"{rid} {key}: use {instead}")
+                if kept := {key: v for key, v in fields.items() if key in SCRIPT_REGION_FIELDS}:
+                    regions[rid] = kept
+            styles = {}
+            for rid, preset in (change.get("presets") or {}).items():
+                if preset is None or preset in known:
+                    styles[rid] = {"preset": preset}
+                else:
+                    ignored.append(f"{rid} preset {preset!r}: the sheet has {sorted(known)}")
+            given = {key: change[key] for key in SCRIPT_FIELDS - {"presets", "regions"} if key in change}
+            self.edit(page_id, worker, **given, regions=regions, styles=styles)
+            out[page_id] = words_left(self.page_info(page_id), "links" in change)
+            if ignored:
+                out[page_id]["ignored"] = ignored
         return out
 
     def _merged_style(self, r: Region, change: dict | None) -> LetterStyle | None:
@@ -417,6 +427,13 @@ class StudioProject(Book):
             if len(used) != len(set(used)):
                 raise StudioError(f"{page_id}: a region can be added over, split or merged once per call")
             restores, cleans = boxes(restore_art or [], "restore"), boxes(clean or [], "clean")
+            for r in w.regions:  # (redrawing between them took a drawing with it: run 11's cat ear)
+                if r.art and r.style and r.style.backing:
+                    if any(share_in(r.art.detected, box) >= TAKEN_OVER for box in cleans):
+                        raise StudioError(
+                            f"{page_id} clean: {r.id} stands on dark strips its backing covers; "
+                            "nothing to clean there"
+                        )
 
             replaced = {rid: {"ocr": by_id[rid].ocr, "translation": by_id[rid].translation} for rid in used}
             new = [rid for places, gone in jobs for rid in add_text(w, places, gone)]
@@ -800,12 +817,12 @@ def region_info(w: WorkPage, r: Region, order: int, o: dict, linked: list[str]) 
         "speaker": r.speaker,
         "dismissed": r.dismissed,
         "linked_with": [other for other in linked if other != r.id] if r.link else None,
-        **{key: o.get(key) for key in ("fill", "margin", "lines")},
+        **{key: o.get(key) for key in ("fill", "margin", "lines", "piece_of")},
     }
     region.update({key: value for key, value in told.items() if value is not None})
     ts = w.config.typesetting
-    style = resolve(r.style, ts.presets, r.kind, r.speaker)
-    region["preset"] = style.preset or default_preset(r.kind, r.speaker)
+    style = resolve(r.style, ts.presets, r.kind, r.speaker, r.ocr)
+    region["preset"] = style.preset or default_preset(r.kind, r.speaker, r.ocr)
     if not r.art:
         x1, y1, x2, y2 = r.bbox
         cap = o.get("max_font") or size_cap(w.page, r, style)

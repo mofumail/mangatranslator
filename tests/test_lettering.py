@@ -218,12 +218,15 @@ def in_bubble(region_id: str, box, text: str, **fields) -> Region:
     return Region(box, region_id, mask=mask, cleaning=cleaning, translation=text, **fields)
 
 
-def rendered(*regions: Region, original=None, **typesetting) -> tuple[Image.Image, dict[str, dict]]:
-    """Regions on a blank page of two panels (cleaned from `original`), and how they come out."""
+def rendered(
+    *regions: Region, original=None, canvas=None, **typesetting
+) -> tuple[Image.Image, dict[str, dict]]:
+    """Regions on a page of two panels (cleaned from `original` to `canvas`: blank), and how they come
+    out."""
     settings = Settings().updated({f"typesetting.{k}": v for k, v in typesetting.items()})
     page = Page("1.png", Source("1.png", ""), settings, regions=list(regions), dialogue_size=26)
     page.panels = [(20, 20, 780, 580), (20, 620, 780, 1180)]
-    blank = Image.new("RGBA", (800, 1200), "white")
+    blank = canvas or Image.new("RGBA", (800, 1200), "white")
     return render(WorkPage(page, None, original or blank, False, blank, blank))  # type: ignore[arg-type]
 
 
@@ -367,6 +370,72 @@ def test_an_effect_detected_in_pieces_is_measured_whole():
     )
     assert "quiet" not in outcomes(first)["r1"] and "quiet" not in outcomes(first, far)["r1"]
     assert outcomes(first, rest)["r1"]["quiet"][1] == 400  # from the one's edge to the other's
+
+
+def test_letters_measured_in_strokes_are_as_loud_as_their_room():
+    """Run 11, 002 r12: six letters across the panel, 81 brush strokes of 37 px, came out at 75 px."""
+    wide = (40, 60, 616, 266)
+    brush, print_ = (
+        outcomes(on_the_art("r1", wide, "VWOOOOSH", ocr="ギュオオオオ", glyph=glyph))["r1"]
+        for glyph in ((27.0, 81), (27.0, 12))
+    )
+    assert brush["font_size"] > 1.5 * print_["font_size"]
+    x1, _, x2, _ = brush["text_box"]
+    assert x2 - x1 > 0.7 * 576
+
+
+def test_a_short_huge_effect_runs_down_its_column():
+    """Run 11, 002 r13: ANNG small across a column its three letters filled, too short to be `quiet`."""
+    out = outcomes(on_the_art("r1", (100, 40, 212, 260), "ANNG", ocr="リィッ", glyph=(100.0, 10)))["r1"]
+    x1, y1, x2, y2 = out["text_box"]
+    assert out["font_size"] > 70 and y2 - y1 > 1.5 * (x2 - x1)
+
+
+def test_only_the_letters_touch_the_art():
+    """The area around a text was enlarged and shrunk with it: a turned effect softened the screentone
+    of most of its page (ch6 012)."""
+    tone = np.random.default_rng(1).integers(0, 2, (1200, 800), np.uint8) * 255
+    page = Image.fromarray(tone).convert("RGBA")
+    text = on_the_art("r1", (100, 40, 230, 561), "WHAM", ocr="ザァア")
+    image, out = rendered(text, original=page, canvas=page)
+    changed = (np.asarray(image) != np.asarray(page)).any(axis=2)
+    x1, y1, x2, y2 = out["r1"]["text_box"]
+    assert changed[y1:y2, x1:x2].any()
+    changed[y1 - 16 : y2 + 16, x1 - 16 : x2 + 16] = False
+    assert not changed.any()
+
+
+def test_print_that_fits_no_other_way_goes_down_its_column():
+    """Run 11: credits and book titles in 26 px columns stayed in Japanese until the translator turned
+    each of them, in four turns."""
+    title = on_the_art("r1", (100, 40, 126, 500), "No Longer Allowed in Another World", ocr="異世界失格" * 3)
+    out = outcomes(title)["r1"]
+    x1, y1, x2, y2 = out["text_box"]
+    assert out["outcome"] == "fit" and y2 - y1 > 5 * (x2 - x1)
+
+
+def test_an_effect_over_a_bubble_moves_off_it():
+    """Run 11, 002 r14: KRAKL on top of the line in the bubble its strokes ran behind."""
+    says = in_bubble("r2", (180, 100, 380, 420), "You who slew my father")
+    effect = on_the_art("r1", (130, 140, 230, 340), "KRAKL", ocr="バチ", glyph=(90.0, 11))
+    out = outcomes(effect, says)["r1"]
+    assert "covers" not in out and out["text_box"][2] <= 215
+    # not where its style puts it
+    effect.style = LetterStyle(rotation=0)
+    assert outcomes(effect, says)["r1"]["text_box"][2] > 215
+
+
+def test_a_piece_of_an_effect_says_whose_it_is():
+    """Run 11: ッ left blank on purpose stood as "not translated" until the end."""
+    first = on_the_art("r1", (40, 60, 140, 260), "FLASH", ocr="パ")
+    near = on_the_art("r2", (180, 290, 240, 360), "", ocr="ッ")
+    far = on_the_art("r3", (500, 500, 640, 620), "", ocr="ッ")
+    out = outcomes(first, near, far)
+    assert out["r2"]["piece_of"] == "r1" and "piece_of" not in out["r3"]
+    own = on_the_art("r2", (180, 290, 240, 360), "", ocr="ゴゴゴ")  # an effect of its own, forgotten
+    assert "piece_of" not in outcomes(first, own)["r2"]
+    first.link = far.link = "r1+r3"  # the translator says so
+    assert outcomes(first, far)["r3"]["piece_of"] == "r1"
 
 
 def test_big_speech_on_the_art_is_big_in_english():

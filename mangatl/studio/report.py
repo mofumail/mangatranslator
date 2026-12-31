@@ -27,7 +27,8 @@ SMALL = "small text"
 # ...but for text at about half its cap or less: critics rejected 8 of run 9's 11, and none of those
 # above it. It takes other words, which cost least while they are being written
 TINY, TINY_TEXT = "tiny text", 0.56
-# An effect or title much smaller than it was drawn (typeset.page): the translator's too, once
+# An effect or title much smaller than it was drawn (typeset.page). Run 11's translator was told, and
+# sized them itself in nine more turns, half of the run's tokens; the critics rejected what it made
 QUIET = "quiet"
 UNTRANSLATED = "not translated"
 CROSSES, COVERS, OFF_PAGE = "crosses the outline", "covers", "runs off the page"
@@ -47,7 +48,7 @@ def problem_of(region: dict, came_out: dict | None = None, dialogue: float | Non
     `dialogue`: the page's dialogue size, at which a shout under its own cap still isn't small."""
     o = came_out or {}
     if not region["translation"]:
-        return UNTRANSLATED
+        return None if o.get("piece_of") else UNTRANSLATED
     if region["outcome"] in UNPLACED:
         return UNPLACED[region["outcome"]]
     found = [CROSSES] if o.get("crosses") else []
@@ -73,11 +74,9 @@ def plainly_wrong(problem: str | None) -> str | None:
     return "; ".join(p for p in (problem or "").split("; ") if p.startswith(wrong)) or None
 
 
-def for_the_words(problem: str | None, quiet: bool = False) -> str | None:
-    """A problem without what the letterers solve, not the words: small text and, unless asked for,
-    what is `quiet`."""
-    theirs = (SMALL,) if quiet else (SMALL, QUIET)
-    return "; ".join(p for p in (problem or "").split("; ") if not p.startswith(theirs)) or None
+def for_the_words(problem: str | None) -> str | None:
+    """A problem without what the letterers solve, not the words: small text and what is `quiet`."""
+    return "; ".join(p for p in (problem or "").split("; ") if not p.startswith((SMALL, QUIET))) or None
 
 
 def hint_of(region: dict, came_out: dict | None = None, has_problem: bool = False) -> str | None:
@@ -129,7 +128,7 @@ def agent_region(region: dict, drop: tuple[str, ...] = ()) -> dict:
     hidden = {"order", *drop}
     preset = region.get("preset")
     if preset in (
-        default_preset(region["kind"], region.get("speaker")),
+        default_preset(region["kind"], region.get("speaker"), region.get("ocr") or ""),
         region.get("style", {}).get("preset"),
     ):
         hidden.add("preset")
@@ -168,18 +167,13 @@ def agent_page(info: dict, full: bool = False, drop: tuple[str, ...] = ()) -> di
     return out
 
 
-def words_left(info: dict, changed: set[str], links: bool) -> dict:
+def words_left(info: dict, links: bool) -> dict:
     """What a page's words still need: the regions untranslated, those whose text doesn't fit or
-    comes out tiny, of those just `changed` the quiet ones; and its linked sentences, when they were
-    set."""
+    comes out tiny; and its linked sentences, when they were set."""
     out: dict[str, Any] = {"translated": f"{info['translated']}/{info['regions_total']}"}
     if untranslated := [rid for rid, problem in info["problems"].items() if problem == UNTRANSLATED]:
         out["untranslated"] = untranslated
-    open_problems = {
-        rid: for_the_words(p, quiet=rid in changed)
-        for rid, p in info["problems"].items()
-        if p != UNTRANSLATED
-    }
+    open_problems = {rid: for_the_words(p) for rid, p in info["problems"].items() if p != UNTRANSLATED}
     if problems := {rid: p for rid, p in open_problems.items() if p}:
         out["problems"] = problems
     if links:
@@ -259,7 +253,8 @@ def fixed_page(info: dict, rejected: dict[str, dict], note: str | None) -> list[
 
 def sentences(regions: list[tuple[str, dict]]) -> list[tuple[str, str, str, str]]:
     """(page, ids, source, English) per sentence: linked bubbles together, in reading order, line
-    breaks read as spaces; what the consistency pass checks names and terms in."""
+    breaks read as spaces, but for those after a hyphen; what the consistency pass checks names and
+    terms in."""
     groups: dict[tuple, list[dict]] = {}
     for page, r in regions:
         groups.setdefault((page, frozenset([r["id"], *r.get("linked_with", [])])), []).append(r)
@@ -268,7 +263,7 @@ def sentences(regions: list[tuple[str, dict]]) -> list[tuple[str, str, str, str]
             page,
             "+".join(r["id"] for r in rs),
             "".join(r["ocr"] for r in rs),
-            " ".join(" ".join(r["translation"] for r in rs).split()),
+            " ".join(re.sub(r"(?<=\w)-\s*\n\s*(?=\w)", "-", " ".join(r["translation"] for r in rs)).split()),
         )
         for (page, _), rs in groups.items()
     ]
@@ -280,13 +275,18 @@ def consistency(glossary: list[dict], infos: list[dict]) -> dict:
     lines without a speaker."""
     regions = [(info["page"], r) for info in infos for r in info["regions"] if not r.get("dismissed")]
     units = sentences(regions)
+
+    def bare(text: str) -> str:
+        return re.sub(r"(?<=\w)-(?=\w)", "", text)
+
     missing, variants = [], defaultdict(set)
     for e in glossary:
-        english = re.escape(e["english"])
+        # hyphens don't count: a term broken over two lines ("disquali-/fied") is the term
+        english = re.escape(e["english"].replace("-", ""))
         for page, ids, source, text in units:
-            if e["source"] in source and text and not re.search(rf"\b{english}\b", text, re.I):
+            if e["source"] in source and text and not re.search(rf"\b{english}\b", bare(text), re.I):
                 missing.append(f"{page} {ids}: source has {e['source']} but not '{e['english']}': {text}")
-            for m in re.finditer(rf"\b{english}\w+\b", text, re.I):
+            for m in re.finditer(rf"\b{english}\w+\b", bare(text), re.I):
                 variants[e["english"]].add(f"{m[0]} ({page} {ids})")
     honorific = re.compile(r"\b\w+-(san|kun|chan|sama|senpai|sensei|dono|tan)\b", re.I)
     speakers: dict[str, int] = defaultdict(int)

@@ -14,7 +14,7 @@ from PIL import Image, ImageDraw
 
 from mangatl.clean.bubbles import find_paper
 from mangatl.clean.outside_text import paint_fill
-from mangatl.common.boxes import Box, bounds, center, clip, share_in
+from mangatl.common.boxes import Box, bounds, center, clip, overlap, share_in
 from mangatl.common.images import components, to_bgr, to_gray
 from mangatl.common.log import log_message
 from mangatl.detect.glyphs import THRESHOLD
@@ -26,12 +26,22 @@ from mangatl.typeset.fonts import drawable
 from mangatl.typeset.layout import Layout, Setting, lay_out, safe_area
 from mangatl.typeset.sfx_labels import draw_labels, sfx_label
 from mangatl.typeset.shaping import font_pack
-from mangatl.typeset.style import SMALL_TEXT, LetterStyle, is_dark, resolve, rgb, styled_text
+from mangatl.typeset.style import (
+    SMALL_TEXT,
+    LetterStyle,
+    default_preset,
+    is_dark,
+    resolve,
+    rgb,
+    styled_text,
+)
 
 # Font sizes on a 1 MP page, scaled to the page's size: (smallest, biggest), and the bounds of both
 BUBBLE_SIZES, BUBBLE_BOUNDS = (8, 32), (4, 256, 384)
 ART_SIZES, ART_BOUNDS = (10, 64), (4, 512, 640)
-PADDING = 4.0  # px on a 1 MP page, from the text to the edge of its area
+PADDING = 4.0  # px on a 1 MP page, from the text to the edge of its area...
+BIG_PADDING = 0.2  # ...and at least this share of the size of text bigger than the page's dialogue...
+BIG_PADDING_COST = 0.85  # ...unless that leaves it smaller than this share of the size
 TIGHT_PADDING = 2.5  # ...in a bubble where it comes out small otherwise (typesetting.tighten_narrow)
 FALLBACK_PADDING = 0.08  # ...in a bubble whose mask leaves no room: a share of its box
 OUTLINE_RATIO = 0.15  # of the font size, for text on the art and in bubbles it shows through
@@ -63,11 +73,17 @@ GROW_MAX_LETTERS = 12
 QUIET_LENGTH, QUIET_AREA, QUIET_LETTERS = 0.4, 0.5, 12
 ROOM_BESIDE = 0.35  # of its width, on each side of speech on the art too narrow for its words...
 BIG_SPEECH = 1.6  # ...to be set at up to this many times the dialogue's size
+OVER_BUBBLE = 0.25  # of an effect's height (or area): a bubble covering this much of it is in its way
+PRINT = 1.1  # print that goes down its column is this many times the source's size at most
 TURNED_WORDS = 2  # a sentence isn't read sideways
-TURN_GAIN = 1.5  # such a caption in a column is turned to run along it when it gets this much bigger
+TURN_GAIN = 1.5  # what is drawn loud in a column is turned to run along it when it gets this much bigger
 LOUD_GLYPH = 1.5  # times the page's lettering: letters this big are drawn, not printed
 EFFECT_LETTERS = 6  # a sound effect or short title; longer ones have more than one column
-LOUD_LENGTH = 250.0  # px on a 1 MP page: from here on, lettering on the art is drawn large
+PIECE_LETTERS = 2  # of an effect's piece that was detected on its own
+AS_DRAWN = 1.5  # an effect's letters are as big as its own, this much bigger where there is room
+LOUD_LENGTH = 250.0  # px on a 1 MP page: from here on, lettering on the art is drawn large...
+HUGE_GLYPH = 3.0  # ...and at this many times the page's lettering, however short it is
+STROKES = 5  # ink parts per letter: a brush's strokes, not print (3 or 4)
 
 IN_PANEL = 0.95  # lettering this much inside a panel belongs in it (a sound effect may cross borders)
 USABLE_MASK = 0.35  # a mask covering less of its bubble's box than this doesn't show its outline
@@ -202,7 +218,12 @@ class _Fitted:
 
 
 def _style(w: WorkPage, r: Region) -> LetterStyle:
-    return resolve(r.style, w.config.typesetting.presets, r.kind, r.speaker)
+    """How the region is lettered; big speech on the art is heavy too, unless its style says."""
+    style = resolve(r.style, w.config.typesetting.presets, r.kind, r.speaker, r.ocr)
+    if r.art and r.speaker and style.bold is None:
+        if (source_ratio(w.page, r) or 0) >= EMPHASIS_MIN_RATIO:
+            return style.model_copy(update={"bold": True})
+    return style
 
 
 def _setting(w: WorkPage, r: Region, style: LetterStyle, sizes: tuple[int, int], sized: bool) -> Setting:
@@ -252,6 +273,16 @@ def _in_bubble(w: WorkPage, r: Region) -> _Fitted | None:
     (tall, narrow bubbles), as a letterer would (typesetting.tighten_narrow)."""
     style = _style(w, r)
     fit = _with_margin(w, r, style)
+    sound = (r.style and r.style.preset) or default_preset(r.kind, r.speaker, r.ocr)
+    if sound == "sfx" and not _placed(style):  # down its column, when that is clearly bigger
+        turned = _with_margin(w, r, style.model_copy(update={"rotation": 90.0}))
+        if turned and (fit is None or turned.layout.size >= TURN_GAIN * fit.layout.size):
+            return turned
+    if fit and style.padding is None and not style.box and fit.layout.size > (w.page.dialogue_size or 0):
+        wide = max(_padding(w), BIG_PADDING * fit.layout.size)
+        roomy = _with_margin(w, r, style.model_copy(update={"padding": wide}))
+        if roomy and roomy.layout.size >= BIG_PADDING_COST * fit.layout.size:
+            return roomy if len(roomy.layout.lines) == len(fit.layout.lines) else fit
     if not w.config.typesetting.tighten_narrow or style.padding is not None or style.box:
         return fit
     if fit and fit.layout.size >= SMALL_TEXT * fit.outcome["max_font"]:
@@ -260,6 +291,11 @@ def _in_bubble(w: WorkPage, r: Region) -> _Fitted | None:
     if closer is None or closer.outcome.get("crosses"):
         return fit
     return closer if fit is None or closer.layout.size > fit.layout.size else fit
+
+
+def _placed(style: LetterStyle) -> bool:
+    """Whether the size or the direction of a text is its style's."""
+    return bool(style.size or style.scale or style.box or style.layout) or style.rotation is not None
 
 
 def _with_margin(w: WorkPage, r: Region, style: LetterStyle) -> _Fitted | None:
@@ -390,7 +426,7 @@ def _on_art(w: WorkPage, r: Region) -> _Fitted | None:
     letters = _letters(r)
     if not sized and 0 < letters <= EFFECT_LETTERS and _is_loud(w, r):  # as big as it was drawn
         x1, y1, x2, y2 = r.art.detected
-        drawn = min(x2 - x1, y2 - y1, math.hypot(x2 - x1, y2 - y1) / letters)
+        drawn = min(x2 - x1, y2 - y1, AS_DRAWN * math.hypot(x2 - x1, y2 - y1) / letters)
         s.max_size = cap = max(cap, round(drawn * GLYPH_TO_CAPS / s.font.cap_height))
     s.color = rgb(style.color) or r.art.text_color[:3]  # type: ignore[assignment]
     if backing := rgb(style.backing):
@@ -399,18 +435,25 @@ def _on_art(w: WorkPage, r: Region) -> _Fitted | None:
     padding = _padding(w, style)
     if r.speaker and not sized and not style.box and not s.stacked and not backing:
         s = _wider(w, r, s, padding)
-    angles = [style.rotation] if style.rotation is not None else dict.fromkeys((r.art.tilt, 0.0))
+    chosen, column = _placed(style), s.height > s.width
+    if not chosen and not backing and not r.speaker:
+        s = _off_bubbles(w, r, s)
+    angles = [style.rotation] if style.rotation is not None else [*dict.fromkeys((r.art.tilt, 0.0))]
     laid = next((found for angle in angles if (found := _laid_out(s, s.area, angle, padding))), None)
+    if laid is None and column and not chosen:  # print whose words are too long for it goes down it
+        print_size = round(PRINT * r.glyph[0] * GLYPH_TO_CAPS / s.font.cap_height) if r.glyph else s.max_size
+        small = replace(s, max_size=max(s.min_size, min(s.max_size, print_size)))
+        own = replace(small, area=r.art.detected, center=center(r.art.detected))  # where it was, if it fits
+        laid = _laid_out(own, own.area, 90.0, 0.0) or _laid_out(small, s.area, 90.0, padding)
     if laid is None:
         return None
     quiet = _quiet(w, r, laid[1])
-    chosen = sized or style.box or style.layout or style.rotation is not None
-    if quiet and not chosen and len(s.text.split()) <= TURNED_WORDS:
+    if _is_loud(w, r) and not chosen and len(s.text.split()) <= TURNED_WORDS:
         along = _laid_out(s, s.area, 90.0, padding)
         if along and along[1].size > laid[1].size:
-            heard = _quiet(w, r, along[1]) is None
-            if heard or along[1].size >= TURN_GAIN * laid[1].size:
-                laid, quiet = along, None if heard else quiet
+            still = _quiet(w, r, along[1])
+            if (quiet and not still) or (column and along[1].size >= TURN_GAIN * laid[1].size):
+                laid, quiet = along, still
     placed = measure_text(*laid, None, None)
     if quiet:
         placed["quiet"] = quiet
@@ -439,13 +482,41 @@ def _wider(w: WorkPage, r: Region, s: Setting, padding: float) -> Setting:
     return replace(s, area=area, center=center(area), max_size=big, **_inset(area, padding))
 
 
+def _off_bubbles(w: WorkPage, r: Region, s: Setting) -> Setting:
+    """An effect drawn partly over a bubble, moved off it sideways, as its English would cover what is
+    said there. It stays where its panel or another text leaves no room."""
+    x1, y1, x2, y2 = s.area
+    bubbles = [b for b in w.regions if not b.art]
+    for b in bubbles:
+        covered = np.flatnonzero(b.inside[y1:y2, x1:x2].mean(axis=0) > OVER_BUBBLE * 255)  # (not its tail)
+        if not len(covered):
+            continue
+        right = center(b.bbox)[0] > center(s.area)[0]
+        shift = int(covered[0]) - (x2 - x1) if right else int(covered[-1]) + 1
+        area = x1 + shift, y1, x2 + shift, y2
+        left, _, end, _ = w.page.panels[r.panel] if r.panel is not None else (0, 0, *w.image.size)
+        if area[0] < left or area[2] > end:
+            return s
+        free = not any(o.art and o is not r and overlap(o.art.detected, area) for o in w.regions)
+        free &= all((o.inside[y1:y2, area[0] : area[2]] > 0).mean() < OVER_BUBBLE for o in bubbles)
+        return replace(s, area=area, center=center(area)) if free else s
+    return s
+
+
 def _is_loud(w: WorkPage, r: Region) -> bool:
     """Whether this is a sound effect or a title drawn big. Speech on the art is as big as the
     dialogue, whatever its length, and print is read, not heard: long, or a column of small letters."""
-    if r.speaker or _letters(r) > QUIET_LETTERS or _long_side(_drawn(w, r)) < LOUD_LENGTH * w.scale:
+    if r.speaker or _letters(r) > QUIET_LETTERS:
         return False
-    typical = w.page.glyph_size or w.page.dialogue_size
-    return not r.glyph or not typical or r.glyph[0] >= LOUD_GLYPH * typical
+    drawn, typical = _drawn(w, r), w.page.glyph_size or w.page.dialogue_size
+    long = _long_side(drawn) >= LOUD_LENGTH * w.scale
+    if not r.glyph or not typical:
+        return long
+    size, parts = r.glyph
+    if (letters := _letters(r)) and parts >= STROKES * letters:  # measured in pieces: by their room
+        x1, y1, x2, y2 = drawn
+        size = max(size, min(x2 - x1, y2 - y1, math.hypot(x2 - x1, y2 - y1) / letters))
+    return size >= (LOUD_GLYPH if long else HUGE_GLYPH) * typical
 
 
 def _letters(r: Region) -> int:
@@ -456,17 +527,27 @@ def _drawn(w: WorkPage, r: Region) -> Box:
     """What the source lettering of a text on the art covered, with the pieces of it that were
     detected on their own and left blank (the small ッ of a long effect)."""
     assert r.art is not None
-    art = [x for x in w.regions if x.art and not x.dismissed and x.panel == r.panel and not x.speaker]
-    told = [x for x in art if x.translation.strip()]
-    pieces = [r.art.detected]
-    for x in art:
-        if not x.translation.strip() and told:
-            near = min(told, key=lambda t: _gap(x.art.detected, t.art.detected))  # type: ignore[union-attr]
-            piece, whole = x.art.detected, r.art.detected  # type: ignore[union-attr]
-            close = 2 * _gap(piece, whole) <= _long_side(whole)
-            if near is r and close and _long_side(piece) <= _long_side(whole):
-                pieces.append(piece)
-    return bounds(pieces)
+    return bounds([r.art.detected, *(x.art.detected for x in w.regions if x.art and _whole_of(w, x) is r)])
+
+
+def _whole_of(w: WorkPage, x: Region) -> Region | None:
+    """The translated text on the art that a blank one is a piece of: the one it is linked with, else
+    the nearest in its panel, when it is close to that, no bigger and of PIECE_LETTERS at most (ッ, ンッ:
+    more may well be an effect of its own that nobody translated)."""
+    if not x.art or x.dismissed or x.speaker or x.translation.strip():
+        return None
+    told = [t for t in w.regions if t.art and not t.dismissed and not t.speaker and t.translation.strip()]
+    if x.link:
+        return next((t for t in told if t.link == x.link), None)
+    if _letters(x) > PIECE_LETTERS:
+        return None
+    piece = x.art.detected
+    beside = [(_gap(piece, t.art.detected), t) for t in told if t.art and t.panel == x.panel]
+    if not beside:
+        return None
+    gap, near = min(beside, key=lambda found: found[0])
+    long = _long_side(near.art.detected)  # type: ignore[union-attr]
+    return near if 2 * gap <= long and _long_side(piece) <= long else None
 
 
 def _long_side(box: Box) -> int:
@@ -574,6 +655,8 @@ def render(w: WorkPage) -> tuple[Image.Image, dict[str, dict]]:
             log_message(f"{r.id}: the translation doesn't fit, original lettering kept", show=True)
             outcome = "kept_original_no_fit"
         outcomes[r.id] = {"outcome": outcome}
+        if whole := _whole_of(w, r):
+            outcomes[r.id]["piece_of"] = whole.id
         if outcome != "empty":
             image.paste((w.original if r.art else w.image).crop(r.bbox), r.bbox[:2])
     if any(labels.values()):

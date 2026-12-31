@@ -2,6 +2,7 @@
 
 import pytest
 
+from mangatl.settings import PRESETS as SHEET
 from mangatl.typeset.style import LetterStyle, resolve, rgb, styled_text
 
 PRESETS = {
@@ -17,6 +18,16 @@ def test_a_region_without_style_takes_the_kind_default():
     # what somebody says is dialogue wherever it is drawn; a preset it names still wins
     assert resolve(None, PRESETS, "outside", "Pope") == PRESETS["dialogue"]
     assert resolve(LetterStyle(preset="shout"), PRESETS, "outside", "Pope").bold
+
+
+def test_a_sound_in_a_bubble_is_a_sound_effect():
+    """Run 11, 011 r7: パキーッ in a spiky bubble was lettered as speech."""
+    assert resolve(None, SHEET, "bubble", None, "パキーッ!") == SHEET["sfx"]
+    assert resolve(None, SHEET, "bubble", "Tama", "ハッ!") == SHEET["dialogue"]  # somebody's cry
+    for speech in ("……", "ッ", "センセーが必要"):
+        assert resolve(None, SHEET, "bubble", None, speech) == SHEET["dialogue"]
+    older = {k: v for k, v in SHEET.items() if k != "sfx"}
+    assert resolve(None, older, "bubble", None, "パキーッ!") == SHEET["dialogue"]
 
 
 def test_own_fields_win_over_the_preset():

@@ -51,7 +51,6 @@ ROLE_SECTIONS = {
         "Translator",
         "Natural English",
         "Writing for the bubble",
-        "Reading the outcomes",
         "Limits of this version",
     ),
     "editor": ("Editor", "Natural English", "Writing for the bubble"),
@@ -255,7 +254,7 @@ def set_translations(
     speakers: {region_id: who says it}.
     styles: {region_id: style}, merged into the region's style (a field set to null clears it;
     null for the region clears its style). Style fields, all optional:
-      preset: a preset of the style sheet (dialogue, shout, thought, whisper, narration, ...);
+      preset: a preset of the style sheet (dialogue, shout, thought, whisper, narration, sfx, ...);
         the other fields override it
       font: a font pack (list_fonts); caps; bold / italic: the whole text
       size: the largest size in px the text is fitted at, or scale: that size relative to the
@@ -390,10 +389,10 @@ def set_script(project: StudioProject, pages: dict[str, dict[str, Any]], worker:
     """The translator's pass over several pages: {page: {"order": [every region id, in reading
     order], "regions": {region_id: {"source" | "dismissed" | "speaker": ...}}, "links":
     [[region ids of one sentence split across bubbles, in reading order], ...] (a group of one
-    unlinks), "translations": {region_id: text}, "speakers": {region_id: name}, "styles":
-    {region_id: {"preset": name, ...}}}}, all optional. Each page is rendered once; returns per page
-    only what the words still need (untranslated regions, lines that don't fit or come out tiny,
-    quiet effects) and, when you set links, the page's linked groups."""
+    unlinks), "translations": {region_id: text}, "speakers": {region_id: name}, "presets":
+    {region_id: name}}}, all optional. Each page is rendered once; returns per page only what the
+    words still need (untranslated regions, lines that don't fit or come out tiny), what it
+    `ignored` and, when you set links, the page's linked groups."""
     return {**project.set_script(pages, worker), "summary": f"script for {len(pages)} pages"}
 
 

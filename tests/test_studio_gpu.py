@@ -93,9 +93,16 @@ def test_an_agent_translates_a_page_over_mcp(engine, tmp_path):
             done = json.loads(text)[PAGE]
             assert done["translated"] == f"{len(translations)}/{len(translations)}"
             assert "untranslated" not in done and done["links"] == [[first, second]]
-            wrong = {PAGE: {"regions": {first: {"link": second}}}}
-            result, text = await call("set_script", project=pid, pages=wrong, worker="translator")
-            assert result.is_error and "links" in text  # sentences are linked with links, not a partner id
+            wrong = {
+                PAGE: {
+                    "regions": {first: {"link": second}},
+                    "presets": {first: "loud"},
+                    "styles": {first: {"size": 40}},
+                }
+            }
+            _, text = await call("set_script", project=pid, pages=wrong, worker="translator")
+            ignored = "; ".join(json.loads(text)[PAGE]["ignored"])  # the rest of the call counts
+            assert "the page's links" in ignored and "'loud'" in ignored and "styles" in ignored
             unlink = {PAGE: {"links": [[first], [second]]}}
             _, text = await call("set_script", project=pid, pages=unlink, worker="translator")
             assert json.loads(text)[PAGE]["links"] == []

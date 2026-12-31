@@ -24,6 +24,7 @@ PRESETS = {
     "thought": LetterStyle(font="CC Wild Words", caps=True, italic=True),
     "whisper": LetterStyle(font="CC Wild Words", caps=True, scale=0.85),
     "narration": LetterStyle(font="Anime Ace", caps=True),
+    "sfx": LetterStyle(font="Bangers", caps=True),
 }
 
 
@@ -57,7 +58,8 @@ class TypesettingSettings(_Section):
     # Sound effects: keep the artist's lettering with an English label beside it, or redraw
     sfx: Literal["label", "redraw"] = "label"
     # The chapter's style sheet: named lettering that regions refer to (Region.style). "dialogue"
-    # applies to bubbles and "outside" to text on the art unless a region names another preset.
+    # applies to bubbles, "outside" to text on the art and "sfx" to a sound in a bubble unless a region
+    # names another preset.
     presets: dict[str, LetterStyle] = PRESETS
     base_size: float | None = Field(default=None, gt=0)  # the chapter's dialogue size (px); None: per page
     synthetic_styles: bool = True  # bold / italic drawn from the regular font when a pack lacks them

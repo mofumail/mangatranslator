@@ -21,6 +21,7 @@ HEX = r"^#[0-9a-fA-F]{6}$"
 # long words are then broken with a hyphen (typeset.layout), and what is still small is a problem
 # for the letterer (studio.workspace)
 SMALL_TEXT = 0.75
+_SOUND = re.compile(r"[゠-ヿ\W]*[ァ-ヺ][゠-ヿ\W]*[ァ-ヺ][゠-ヿ\W]*")  # two or more katakana, no other letters
 
 
 class LetterStyle(BaseModel):
@@ -62,19 +63,27 @@ class LetterStyle(BaseModel):
         return base.model_copy(update=self.model_dump(exclude_none=True))
 
 
-def default_preset(kind: str, speaker: str | None) -> str:
+def default_preset(kind: str, speaker: str | None, source: str = "") -> str:
     """The preset of a region that names none: "dialogue" for what somebody says, in a bubble or
-    drawn on the art; "outside" for the rest of the text on the art (sound effects)."""
-    return "outside" if kind == "outside" and not speaker else "dialogue"
+    drawn on the art; "outside" for the rest of the text on the art (sound effects), "sfx" for a
+    sound in a bubble: katakana nobody says."""
+    if speaker:
+        return "dialogue"
+    return "outside" if kind == "outside" else "sfx" if _SOUND.fullmatch(source) else "dialogue"
 
 
 def resolve(
-    own: LetterStyle | None, presets: dict[str, LetterStyle], kind: str, speaker: str | None = None
+    own: LetterStyle | None,
+    presets: dict[str, LetterStyle],
+    kind: str,
+    speaker: str | None = None,
+    source: str = "",
 ) -> LetterStyle:
     """The style a region renders with: its own fields over its preset (or the default one, when the
-    sheet has it)."""
+    sheet has it; a sheet without "sfx" letters a sound in a bubble as dialogue)."""
     own = own or LetterStyle()
-    return own.over(presets.get(own.preset or default_preset(kind, speaker)))
+    preset = own.preset or default_preset(kind, speaker, source)
+    return own.over(presets.get(preset) or (presets.get("dialogue") if preset == "sfx" else None))
 
 
 def styled_text(text: str, style: LetterStyle, em_dash: bool) -> str:

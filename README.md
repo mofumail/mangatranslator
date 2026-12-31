@@ -8,9 +8,10 @@ It reads the chapter(s), keeps a glossary of terms and character notes,
 writes the target language, reviews the rendered pages as a critic, and sends the lettering that
 isn't good enough to sub-agents for another round.
 
-A run costs about **106k tokens per page**, 82% of them cache reads (the latest measured run: 36 pages from
-opening the folder to the export, 3.8M tokens over all agents, December 2026; the two before it, on the same
-pages, took 84k and 145k: the difference is how much the critic sends back.
+A run costs about **106k tokens per page**, 83% of them cache reads (the latest measured run: 36 pages from
+opening the folder to the export, 3.8M tokens over all agents, December 2026; the three before it, on the same
+pages, took 84k, 145k and 106k: the difference is how much the critic sends back, and how long the translator
+runs.
 [`eval/usage.py`](eval/usage.py) measures yours).
 
 ```bash
@@ -127,7 +128,7 @@ Code's transcripts (advisor calls apart).
 |---|---|
 | Project | `get_playbook` (one role's part), `start_chapter` (open a folder, draft it, wait), `list_projects`, `redraft`, `project_status` |
 | Reading | `get_script` (by panel, with length budgets; one speaker; or the English alone), `view_pages` (3 or 12 pages per image), `view_page` (a layer, or original beside rendered for review), `view_regions` (several close up in one image), `get_page`, `region_history` |
-| Translating | `set_script` (several pages: order, corrected source, speakers, links, dismissals, translations), `set_translations` (with speakers and styles), `annotate_regions`, `set_order` |
+| Translating | `set_script` (several pages: order, corrected source, speakers, links, dismissals, translations, presets), `set_translations` (with speakers and styles), `annotate_regions`, `set_order` |
 | Regions | `fix_regions` (text on the art: add what the detector missed, split, merge; bring back art the cleaning took, clean up leftover lettering) |
 | Lettering | `preview_region` (up to four variants side by side, nothing saved), `get_style_sheet`, `set_style_sheet`, `list_fonts` |
 | Chapter | `get_notes`, `update_notes` (chapter or page notes), `set_glossary`, `check_consistency` (glossary misses, name variants, honorifics, lines without a speaker) |

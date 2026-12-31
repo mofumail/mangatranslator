@@ -88,17 +88,18 @@ uv run python eval/rebuild_check.py eval/runs/X                                 
   `crosses the outline` is measured on the ink as drawn (box, offset, rotation) against the
   detected bubble, with ~3 px of tolerance (`typeset/draw.py` `_crosses`); `covers r2`, `runs off the
   page` and `crosses its panel's border` on the ink of text on the art (`typeset/page.py` `_misplaced`).
-  Two are told to the translator too, as fixing them then costs a line instead of a round of critic and
+  One is told to the translator too, as fixing it then costs a line instead of a round of critic and
   letterer: `tiny text` (under 0.56 of its cap: critics rejected 8 of run 9's 11, and none of the 11 above it;
-  never of text at the page's dialogue size or above) and `quiet` (an effect or title drawn large, under 0.4
+  never of text at the page's dialogue size or above). `quiet` is the critic's (an effect or title drawn large, under 0.4
   of the source lettering's length, its separately detected pieces included: run 9's critics rejected them up to
   0.397 and accepted them from 0.403; only lettering 1.5x the page's size counts, so not small print,
   and speech on the art isn't measured; `typeset/page.py` `_quiet`).
 - Lettering decisions belong to the agent, as to a professional letterer: the studio measures and
   fits sizes, it doesn't choose presets or stack letters on its own (`LetterStyle.layout`), but for
-  text on the art with a speaker, which is `dialogue` (`style.default_preset`), and a sound effect or
-  title drawn loud: up to 6 source letters are set as big as they were drawn, and one or two English
-  words that would be `quiet` across are turned down their column. A `size`, `scale`, `box`, `rotation`
+  text on the art with a speaker, which is `dialogue`, katakana nobody says in a bubble, which is `sfx`
+  (`style.default_preset`), and a sound effect or title drawn loud: up to 6 source letters are set as big
+  as they were drawn, one or two English words are turned down their column where that makes them 1.5x
+  bigger, and an effect over a bubble moves off it. Print too wide for its column goes down it. A `size`, `scale`, `box`, `rotation`
   or `layout` of the agent's replaces that. A
   bubble keeps the agent's `\n` lines as written (`Setting.keep_breaks`) and only
   wraps them further when they don't fit at the minimum size, reported as `line breaks re-wrapped`;
@@ -148,6 +149,19 @@ uv run python eval/rebuild_check.py eval/runs/X                                 
   erased past their box too, the pink moans of djn came back with their rings filled in white
   (`_dark_ink`). Not solvable in code: a line too long for a 49 px lobe (005), a dash that is as likely
   part of the drawing (029).
+- What run 11 got wrong (#53): 3.8M again, 106k per page, though rejections fell to 16 and the letterers'
+  cost halved: the translator's rose to 1.95M, 1.55M of it in nine turns after the script was written, in
+  which it sized, turned and moved text and looked at the lettered pages, as the playbook had it do for
+  `quiet` effects. The critics rejected what it made; the studio's own lettering of the same words was
+  better. So `set_script` takes `presets` by name and nothing else of a style, leaves out what it doesn't
+  know and says so (`ignored`: one wrong preset had the script of six pages sent twice), and doesn't tell
+  of `quiet`. New rules (`typeset/page.py`): an effect's size is the room each letter has when it is
+  measured in brush strokes (`STROKES`), text bigger than the dialogue keeps a margin in keeping with its
+  size (`BIG_PADDING`), big speech on the art is bold. A small blank piece of an effect (ッ), or one linked
+  to it, isn't "not translated" (`_whole_of`). `clean` over text with a `backing` is refused: between its
+  strips is art (034's cat ear). Letters are drawn on a layer of their own (`typeset/draw.py`): the art
+  around a turned text was resampled with it, most of a page for a tall one. Tried and dropped: erasing white brush strokes whole, as is done with dark
+  ones; it took white hair and cloth with it (009).
 - A flat fill covers its region's whole box, which is grown past the detected text, but for the art in it
   (`clean/outside_text.py` `_around_art`, kept in `Fill.keep_out`). It isn't turned with the text: a turned one
   left the source lettering beside it.

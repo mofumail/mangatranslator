@@ -12,8 +12,8 @@ from PIL import Image
 from mangatl.common.boxes import Box, clip
 from mangatl.typeset.layout import Layout, Setting, ink_past, pixels
 
-SAMPLING = 4  # text is drawn this much bigger, then the area scaled down
-TILT_MARGIN = 8  # px around a tilted text's area
+SAMPLING = 4  # text is drawn this much bigger, then scaled down
+SYNTHETIC = 0.25  # of the font size: how far a slant or a weight drawn by hand reaches past the letters
 SLANT = -0.2  # a font without an italic: the regular, slanted ~11 degrees
 OUTLINE_PX = (1.0, 6.0)  # an outline is no thinner or wider than this
 OUTLINE_REF = 36.0  # the font size at which it is outline_ratio of it
@@ -36,23 +36,20 @@ def _outline_width(s: Setting, size: float) -> float:
 
 
 def draw(image: Image.Image, s: Setting, layout: Layout) -> None:
-    """The text drawn on the image, about its centre."""
-    x1, y1, x2, y2 = s.area
-    turned = abs(s.rotation) > 0.01
-    margin = math.ceil(max(abs(v) for v in s.offset))
-    if turned:
-        reach = max(x2 - x1, y2 - y1) * math.sin(math.radians(abs(s.rotation))) / 2
-        margin += math.ceil(reach) + TILT_MARGIN
-    left, top, right, bottom = clip((x1 - margin, y1 - margin, x2 + margin, y2 + margin), image.size)
+    """The text drawn on the image (RGBA), about its centre. Only the letters touch it: the art around
+    them isn't resampled."""
+    bounds = ink(s, layout).computeTightBounds()
+    around = _outline_width(s, layout.size) + SYNTHETIC * layout.size + 2
+    sides = bounds.left() - around, bounds.top() - around, bounds.right() + around, bounds.bottom() + around
+    left, top, right, bottom = clip(sides, image.size)
+    if right <= left or bottom <= top:
+        return
     size = right - left, bottom - top
-    crop = image.crop((left, top, right, bottom)).convert("RGBA")
-    crop = crop.resize((size[0] * SAMPLING, size[1] * SAMPLING), Image.Resampling.LANCZOS)
-
-    surface = skia.Surface(*crop.size)
+    surface = skia.Surface(size[0] * SAMPLING, size[1] * SAMPLING)
     cx, cy = ((c - o) * SAMPLING for c, o in zip(_center(s), (left, top)))
     with surface as canvas:
-        canvas.drawImage(skia.Image.frombytes(crop.tobytes(), crop.size, skia.kRGBA_8888_ColorType), 0, 0)
-        if turned:
+        canvas.clear(skia.ColorTRANSPARENT)
+        if abs(s.rotation) > 0.01:
             canvas.translate(cx, cy)
             canvas.rotate(s.rotation)
             cx = cy = 0.0
@@ -60,7 +57,8 @@ def draw(image: Image.Image, s: Setting, layout: Layout) -> None:
     drawn = surface.makeImageSnapshot().convert(
         alphaType=skia.kUnpremul_AlphaType, colorType=skia.kRGBA_8888_ColorType
     )
-    image.paste(Image.fromarray(drawn).resize(size, Image.Resampling.LANCZOS), (left, top))
+    letters = Image.fromarray(drawn).resize(size, Image.Resampling.BOX)
+    image.alpha_composite(letters, (left, top))
 
 
 def _draw_lines(canvas: skia.Canvas, s: Setting, layout: Layout, cx: float, cy: float) -> None:
