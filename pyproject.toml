@@ -28,6 +28,7 @@ dependencies = [
     "uvicorn>=0.30",
     "onnxruntime>=1.31.1",
     "mcp>=2.3.0",
+    "rich>=14.0.0",
 ]
 
 [tool.uv]

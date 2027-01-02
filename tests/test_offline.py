@@ -1,6 +1,7 @@
 """The offline mode without its models: the rules an English line has to pass, the passes held to
 them with a stand-in for the language model, and the lettering remedies with one for the studio."""
 
+import io
 import re
 import sys
 from collections.abc import Callable
@@ -10,10 +11,14 @@ import pytest
 
 pytest.importorskip("PIL")
 
+from rich.console import Console  # noqa: E402
+
+from mangatl.common.log import log_message  # noqa: E402
 from mangatl.offline import script  # noqa: E402
 from mangatl.offline.effects import WORDS, draws_out, in_two, kana, known, look_alikes, may_be  # noqa: E402
 from mangatl.offline.lettering import cost, drawn_out, put_right, remedies  # noqa: E402
 from mangatl.offline.llm import MODELS, BadAnswer, Files, Llm, LlmError, command, files, together  # noqa: E402
+from mangatl.offline.progress import Progress  # noqa: E402
 from mangatl.offline.words import Line, refused, tidy, wordless  # noqa: E402
 
 TERMS = [{"source": "リーフ", "english": "Leaf"}, {"source": "リーフ草", "english": "leafwort"}]
@@ -451,3 +456,71 @@ def test_text_moves_off_what_it_covers_and_stays_on_the_page():
     outcome = {"text_box": [0, 0, 50, 50], "font_size": 20}
     moves = [change["offset"] for change in remedies(region, outcome, page) if "size" not in change]
     assert moves == [[0, 64], [94, 0]]  # below it, or past it: to the left or above is off the page
+
+
+def shown(progress: Progress) -> str:
+    """What is on the screen now."""
+    console = Console(file=(out := io.StringIO()), width=80)
+    console.print(progress._shown())
+    return out.getvalue()
+
+
+def test_progress_shows_the_step_that_runs_and_what_it_is_at():
+    out = io.StringIO()
+    with Progress(Console(file=out, force_terminal=True, width=80)) as progress:
+        progress.title = "chapter-06, 18 pages"
+        with progress.step("draft", 18):
+            print("a library's chatter")
+            log_message("routine", show=True)
+        with progress.step("look", 18, 6) as step:
+            step.add("007.jpg: [somebody] runs")
+            log_message("the card is full", warn=True)
+            screen = shown(progress)
+        after = shown(progress)
+    assert (
+        re.search("✓ +Draft the pages", screen)
+        and "7/18 pages" in screen
+        and "007.jpg: [somebody] runs" in screen
+    )
+    assert "18 pages" in after and "007.jpg" not in after
+    assert max(map(len, screen.splitlines())) <= 80 and "…" not in screen
+    assert "! the card is full" in out.getvalue()
+    assert "chatter" not in out.getvalue() and "routine" not in out.getvalue()
+    print("seen again")  # (the screen is given back)
+
+
+def test_progress_shows_where_a_run_was_stopped():
+    progress = Progress(Console(file=io.StringIO()))
+    with pytest.raises(KeyboardInterrupt), progress, progress.step("look", 18, 6):
+        raise KeyboardInterrupt
+    assert re.search("✗ +Look at each page .* 6/18 pages", shown(progress))
+
+
+def test_progress_goes_up_and_guesses_the_time_left_by_this_runs_pace(monkeypatch):
+    now = [0.0]
+    monkeypatch.setattr("mangatl.offline.progress.time.monotonic", lambda: now[0])
+    progress = Progress(Console(file=io.StringIO()))
+    assert progress.far() == (0.0, None)
+    shares = {key: step.share for key, step in progress.steps.items()}
+    with progress.step("draft", 10) as step:  # at twice the usual time
+        for done in range(1, 11):
+            now[0] += shares["draft"] * 2 / 10
+            step.at(done)
+    part, left = progress.far()
+    assert left is not None and left == pytest.approx(2 * (sum(shares.values()) - shares["draft"]))
+    with progress.step("start the model"):  # can't be counted: it fills with time, but not to the end
+        now[0] += shares["start the model"]
+        assert part < progress.far()[0]
+        now[0] += 1000
+        assert progress.far()[0] < 1
+    with progress.step("look", 10, 10):
+        pass  # done by an earlier run: it took no time, which says nothing of this one's pace
+    again = progress.far()[1]
+    assert again is not None and again > left * 0.5
+
+
+def test_progress_without_a_terminal_is_a_line_per_step():
+    out = io.StringIO()
+    with Progress(Console(file=out)) as progress, progress.step("edit", 1, counted=False) as step:
+        step.result = "3 lines rewritten"
+    assert out.getvalue() == "Edit the English: 3 lines rewritten, 0s\n"

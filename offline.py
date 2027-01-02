@@ -18,6 +18,10 @@ import os
 import signal
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from mangatl.offline.progress import Progress
 
 ROOT = Path(__file__).resolve().parent
 
@@ -58,29 +62,21 @@ def main() -> int:
         os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
     sys.path.insert(0, str(ROOT))
 
-    from mangatl.engine import Engine
-    from mangatl.offline.llm import Llm, LlmError
-    from mangatl.offline.run import translate_folder
-    from mangatl.project.store import close_projects
-    from mangatl.typeset.fontconfig import start_fontconfig_quietly
+    from mangatl.offline.progress import Progress
 
-    start_fontconfig_quietly()
     for sign in (signal.SIGTERM, signal.SIGHUP):  # killed, or its terminal closed: as Ctrl-C, which
         signal.signal(sign, lambda *_: sys.exit(1))  # stops the model's server with it
     output.mkdir(parents=True, exist_ok=True)
     known = json.loads(args.glossary.read_text()) if args.glossary else None
-    engine = Engine(ROOT / "models", offline=not args.download)
-    llm = Llm(args.model, output / "llama-server.log", args.llm_url)
     try:
-        report = translate_folder(
-            source, output, engine, llm, overrides=args.set, tries=args.retries, known=known
-        )
-    except (LlmError, ValueError) as e:
+        with Progress() as progress:
+            report = run(args, source, output, known, progress)
+    except Stopped as e:
         print(f"offline: {e}", file=sys.stderr)
         return 1
-    finally:
-        engine.close()
-        close_projects()
+    except KeyboardInterrupt:
+        print("Stopped. The same command goes on from here.", file=sys.stderr)
+        return 130
     notes = report.pop("notes")
     (output / "glossary.json").write_text(json.dumps(notes, ensure_ascii=False, indent=1))
     (output / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=1))
@@ -90,6 +86,41 @@ def main() -> int:
     for page, error in report["errors"].items():
         print(f"not drafted: {page}: {error}", file=sys.stderr)
     return 1 if report["errors"] else 0
+
+
+class Stopped(Exception):
+    """The run can't go on, for a reason worth telling without a traceback."""
+
+
+def run(
+    args: argparse.Namespace, source: Path, output: Path, known: dict | None, progress: "Progress"
+) -> dict:
+    # (here, as loading torch takes seconds, and is a start to be seen too)
+    from mangatl.engine import Engine
+    from mangatl.offline.llm import Llm, LlmError
+    from mangatl.offline.run import translate_folder
+    from mangatl.project.store import close_projects
+    from mangatl.typeset.fontconfig import start_fontconfig_quietly
+
+    start_fontconfig_quietly()
+    engine = Engine(ROOT / "models", offline=not args.download)
+    llm = Llm(args.model, output / "llama-server.log", args.llm_url)
+    try:
+        return translate_folder(
+            source,
+            output,
+            engine,
+            llm,
+            overrides=args.set,
+            tries=args.retries,
+            known=known,
+            progress=progress,
+        )
+    except (LlmError, ValueError) as e:
+        raise Stopped(e) from e
+    finally:
+        engine.close()
+        close_projects()
 
 
 if __name__ == "__main__":

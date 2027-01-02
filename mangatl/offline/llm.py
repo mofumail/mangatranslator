@@ -43,6 +43,9 @@ IMAGE_BATCH = 1536  # tokens: an image is read in one piece, and comes to some m
 IMAGE_TOKENS = 1120  # ...and in how many tokens: the most Gemma takes, for small faces and lettering
 
 
+Tick = Callable[[int, int], object]  # told how many of how many are done
+
+
 class LlmError(RuntimeError):
     """The model can't be started, or doesn't answer."""
 
@@ -93,10 +96,10 @@ def files(name: str) -> Files:
         return Files(gguf)
     mmproj, draft = (LLM_DIR / part if part else None for part in (known.mmproj, known.draft))
     if mmproj and not mmproj.is_file():
-        log_message(f"No vision projector {mmproj}: the model won't see the pages", show=True)
+        log_message(f"No vision projector {mmproj}: the model won't see the pages", warn=True)
         mmproj = None
     if draft and not draft.is_file():
-        log_message(f"No draft model {draft}: the model writes half as fast", show=True)
+        log_message(f"No draft model {draft}: the model writes half as fast", warn=True)
         draft = None
     return Files(gguf, mmproj, draft)
 
@@ -162,14 +165,10 @@ class Llm:
         return self
 
     def __exit__(self, *_: object) -> None:
-        if self._process is not None:
-            self._process.terminate()
-            try:
-                self._process.wait(timeout=20)
-            except subprocess.TimeoutExpired:
-                self._process.kill()
-                self._process.wait()
-            self._process = None
+        process, self._process = self._process, None  # (first: a question it fails doesn't start another)
+        if process is not None:
+            process.kill()  # (it has nothing to lose, and told to stop it finishes its answers first)
+            process.wait()
 
     def _start(self) -> None:
         if not BINARY.is_file():
@@ -183,7 +182,7 @@ class Llm:
             # (one that has a draft model fits a 12 GB card, if little else is on it)
             if model.draft is None or not self._up(model, whole=True):
                 if model.draft:
-                    log_message("The card is too full for all of the model: it will be slower", show=True)
+                    log_message("The card is too full for all of the model: it will be slower", warn=True)
                 if not self._up(model, whole=False):
                     raise LlmError(f"llama-server stopped: see {self.log}")
         except BaseException:
@@ -196,7 +195,9 @@ class Llm:
         port, since = free_port(), time.monotonic()
         url = f"http://127.0.0.1:{port}"
         with open(self.log, "a") as out:
-            self._process = subprocess.Popen(command(model, port, whole), stdout=out, stderr=out)
+            # (out of reach of Ctrl-C, at which it would stop answering without an end: __exit__ stops it)
+            flags = command(model, port, whole)
+            self._process = subprocess.Popen(flags, stdout=out, stderr=out, start_new_session=True)
         while not _healthy(url):
             if self._process.poll() is not None:
                 return False
@@ -212,12 +213,15 @@ class Llm:
         with self._starting:
             if self.url != url:  # (another question saw to it)
                 return True
+            if (process := self._process) is None:
+                return False
             try:
-                if self._process is None or self._process.wait(timeout=DYING_S) is None:
-                    return False
+                process.wait(timeout=DYING_S)
             except subprocess.TimeoutExpired:  # it lives: the question failed for another reason
                 return False
-            log_message("The model's server stopped: started again, with less of it on the card", show=True)
+            if self._process is not process:  # it was stopped
+                return False
+            log_message("The model's server stopped: started again, with less of it on the card", warn=True)
             return self._up(files(self.name), whole=False)
 
     def ask(
@@ -276,10 +280,17 @@ class Llm:
         return choice["message"]["content"], choice.get("finish_reason") != "length"
 
 
-def together[A, B](do: Callable[[A], B], questions: Sequence[A]) -> list[B]:
+def together[A, B](do: Callable[[A], B], questions: Sequence[A], tick: Tick | None = None) -> list[B]:
     """What `do` gives for each, in their order, asked side by side: for what doesn't build on each other."""
-    with ThreadPoolExecutor(AT_ONCE) as pool:
-        return list(pool.map(do, questions))
+    answers, pool = [], ThreadPoolExecutor(AT_ONCE)
+    try:
+        for answer in pool.map(do, questions):
+            answers.append(answer)
+            if tick:
+                tick(len(answers), len(questions))
+    finally:  # (stopped in the middle, it doesn't wait for the answers: the server is stopped next)
+        pool.shutdown(wait=len(answers) == len(questions), cancel_futures=True)
+    return answers
 
 
 def _data_url(image: Image.Image) -> str:

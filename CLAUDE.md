@@ -198,6 +198,11 @@ uv run python eval/rebuild_check.py eval/runs/X                                 
 - Sound effects: read close up without a list, the model makes them up (ガッ as シュッ five times), and overrules
   right reads. It chooses among look-alikes of what the OCR read (`effects.may_be`), and a read that is in the table
   stands. The edit pass must quote the line it changes (`now`), or its rewrites slip to neighbours.
+- The terminal is `offline/progress.py`'s (rich) while a run goes: `log_message(show=True)` is the line under the
+  steps (draft and start only), `warn=True` stays above them, and prints of libraries go to the log. A new step
+  goes in `STEPS` with its usual seconds, which the time left is guessed from. `together` doesn't wait for its
+  answers when it is stopped, and the server is in a session of its own: at Ctrl-C it stopped answering without
+  ending, and the run hung on it.
 - State is in `<output>/.mangatl/<project>/offline.json`, saved after each step: a stopped run goes on.
   Delete the output folder to start over after changing a prompt.
 - One card: the studio's models are unloaded (`Engine.release`) before the language model loads, and it takes
@@ -205,7 +210,8 @@ uv run python eval/rebuild_check.py eval/runs/X                                 
 
 ## Layout
 - `mangatl/offline/`: run.py (the steps), script.py (what the model is asked), prompts.md, words.py, effects.py,
-  lettering.py (a problem's remedies, tried and kept when they measure better), llm.py (llama-server)
+  lettering.py (a problem's remedies, tried and kept when they measure better), llm.py (llama-server),
+  progress.py (what the terminal shows)
 - `mangatl/studio/`: tools.py (MCP tools: names, checks, what a result shows), workspace.py (projects:
   drafts, edits, renders with outcomes, export), book.py (a project's files without its pages:
   state, claims, reviews, notes, glossary, activity), report.py (what agents are told about a

@@ -145,6 +145,29 @@ all of it on the same card) does the reading and writing, and measured rules do 
 | critic | what the studio measures: small, crossing its outline, covering other text, off the page, lettered too quietly |
 | letterers | each of these has its remedies (padding, hyphens, size, a move, a bigger box); every one is rendered and the best kept. Where none helps, the model writes shorter words, up to `--retries` rounds |
 
+It shows how far it is:
+
+```
+chapter-06, 18 pages
+
+✓  Draft the pages                                   18 pages  55s
+✓  Start the model                                              3s
+✓  Meet the characters  5 seen                                  9s
+⠹  Look at each page    ━━━━━━━━━━━━━━━╺━━━━━━━━━━  11/18 pages  28s
+   Write the notes
+   Translate
+   Edit the English
+   Letter the pages
+   Fix the lettering
+
+012.jpg: The demon begs for his life while the boy looks down at him.
+
+━━━━━━━━━━━━━━━━━╺━━━━━━━━━━━━━━━━━━━━━━━━  43%  1:35, about 2:05 left
+```
+
+Every step goes through all pages before the next one starts (drafting one by one, most others several at a
+time), so the finished pages come together, at the end. Ctrl-C stops it at once. What else there is to know of a run is in `logs/mangatranslator.log`.
+
 Beside the pages it writes `script.md`, `glossary.json` and `report.json` (what was fixed, what is left). A
 stopped run goes on where it was with the same command, and its project opens in the studio, to look at or to
 touch up: `uv run python studio.py --workspace translated/chapter-06/.mangatl`.
@@ -297,7 +320,8 @@ mangatl/studio/       tools.py (MCP tools), workspace.py (projects: drafts, edit
                       (a project's files, claims, reviews, notes, glossary), report.py (what agents
                       are told), images.py (what they are shown), web.py + static/ (UI), playbook.md
 mangatl/offline/      run.py (the steps), script.py (what the model is asked), prompts.md, words.py (rules for a
-                      line), effects.py (sound effects), lettering.py (remedies), llm.py (llama.cpp)
+                      line), effects.py (sound effects), lettering.py (remedies), llm.py (llama.cpp),
+                      progress.py (what the terminal shows)
 mangatl/pipeline/     draft.py (a file drafted, long strips cut into sections), work.py (a stored
                       page loaded to work on), regions.py (regions edited by hand)
 mangatl/detect/       bubbles, text on the art, tilt, panels and reading order

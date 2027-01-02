@@ -18,9 +18,9 @@ from __future__ import annotations
 
 import json
 import shutil
-import time
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -33,12 +33,14 @@ from mangatl.ocr.read import FAILED, SKIPPED
 from mangatl.offline import script
 from mangatl.offline.lettering import WORKER, Report, Wordy, put_right
 from mangatl.offline.llm import BadAnswer, Llm, together
+from mangatl.offline.progress import Progress, Step
 from mangatl.offline.words import Line, letters, wordless
 from mangatl.studio.images import MAX_VIEW_REGIONS, closeups, contact_sheet
 from mangatl.studio.workspace import Studio, StudioProject
 
 WORKSPACE = ".mangatl"  # in the output folder
-DRAFT_WAIT_S = 24 * 3600
+DRAFT_LOOK_S = 0.25  # how often the draft is asked how far it is
+NOTES_PARTS = 3  # noted, proofread, speakers
 FALSE_LETTERS = 3  # a detection the model sees no text in is dropped only when this little was read
 LOOK_AT_ONCE = 8  # pages (four are answered at a time: llm.AT_ONCE)
 BEFORE_LINES = 5  # of the page before, told when looking at the next
@@ -93,55 +95,40 @@ def translate_folder(
     overrides: Sequence[str] = (),
     tries: int = 3,
     known: dict[str, Any] | None = None,
-    log: Any = lambda text: log_message(text, show=True),
+    progress: Progress,
 ) -> dict[str, Any]:
     """Every page of `source`, translated, into `output` (the same names, as PNG). `known`: names and
     terms settled before (script.take_notes). Returns what was done and what is left."""
-    since = time.monotonic()
     studio = Studio(engine, output / WORKSPACE, overrides)
     project = studio.open(source)
     if not project.files:
         raise ValueError(f"no page images in {source}")
-    times: dict[str, float] = {}
-
-    def timed(step: str) -> None:
-        nonlocal since
-        now = time.monotonic()
-        times[step], since = round(now - since, 1), now
-        log(f"{step}: {times[step]:.0f}s")
-
+    progress.title = f"{source.name}, {len(project.files)} pages"
     llm.warm()
-    project.start_draft(None, redo=False)
-    project.wait_draft(DRAFT_WAIT_S)
+    with progress.step("draft", len(project.files), len(_files(project)), hears=True) as step:
+        _draft(project, step)
+        engine.release()  # the card is the language model's from here on
     pages = [p for p in project.pages if project.is_drafted(p)]
-    timed("draft")
-    engine.release()  # the card is the language model's from here on
 
     done = Done.load(project.dir / "offline.json")
     lines = read_lines(project, pages, done)
-    with llm:
-        timed("start the model")
-        _meet(llm, project, pages, lines, done)
-        timed("meet")
-        _look(llm, project, pages, lines, done)
-        timed("look")
-        _notes(llm, project, lines, done, known or {})
-        timed("notes")
-        for batch in _translate(llm, lines, done, tries):
-            log(f"translated {batch[0].page} to {batch[-1].page}")
-        timed("translate")
-        if not done.edited:
-            rewritten = script.edit(llm, lines, done.scenes, done.notes)
-            for line, was, why in rewritten:
-                log_message(f"Edited {line.page} {line.region}: {was!r} → {line.english!r} ({why})")
-            done.edited = True
-            done.save(lines)
-            log(f"edited {len(rewritten)} lines")
-        timed("edit")
-        letter(project, lines)
-        timed("letter")
-        report = _put_right(llm, project, pages, lines, done, tries)
-        timed("put right")
+    with ExitStack() as running:
+        with progress.step("start the model", hears=True):
+            running.enter_context(llm)
+        with progress.step("meet") as step:
+            _meet(llm, project, pages, lines, done, step)
+        with progress.step("look", len(pages), len(done.scenes)) as step:
+            _look(llm, project, pages, lines, done, step)
+        with progress.step("notes", NOTES_PARTS, NOTES_PARTS if done.notes else 0, counted=False) as step:
+            _notes(llm, project, lines, done, known or {}, step)
+        with progress.step("translate", len(pages), len(done.translated)) as step:
+            _translate(llm, pages, lines, done, tries, step)
+        with progress.step("edit", 1, int(done.edited), counted=False) as step:
+            _edit(llm, lines, done, step)
+        with progress.step("letter", len(pages)) as step:
+            letter(project, lines, step)
+        with progress.step("put right", tries, counted=False) as step:
+            report = _put_right(llm, project, pages, lines, done, tries, step)
     return {
         "pages": finish(project, output),
         "notes": {k: done.notes[k] for k in ("people", "terms")},
@@ -151,7 +138,7 @@ def translate_folder(
         "fixed": report.fixed,
         "left": report.left,
         "blank": [f"{line.page} {line.region}: {line.source}" for line in lines if _unsaid(line)],
-        "seconds": times,
+        "seconds": progress.seconds(),
     }
 
 
@@ -177,18 +164,35 @@ def read_lines(project: StudioProject, pages: Sequence[str], done: Done) -> list
     return lines
 
 
-def _meet(llm: Llm, project: StudioProject, pages: Sequence[str], lines: list[Line], done: Done) -> None:
+def _draft(project: StudioProject, step: Step) -> None:
+    """The studio's draft, file after file."""
+    project.start_draft(None, redo=False)
+    at = None
+    while project.job is not None and project.job.active:
+        project.wait_draft(DRAFT_LOOK_S)
+        states = {f: project.meta["pages"][f].get("draft") for f in project.files}
+        step.done = sum(state in ("drafted", "error") for state in states.values())
+        file = next((f for f, state in states.items() if state == "drafting"), None)
+        if file != at:  # (then what the studio tells of it, which step.now gets from the log)
+            at, step.now = file, file or ""
+
+
+def _meet(
+    llm: Llm, project: StudioProject, pages: Sequence[str], lines: list[Line], done: Done, step: Step
+) -> None:
     """Who is in the chapter, seen a section at a time."""
     if done.cast or not llm.sees:
         return
     for k in range(0, len(pages), MEET_PAGES):
         part = pages[k : k + MEET_PAGES]
+        step.now = f"{part[0]} to {part[-1]}, side by side"
         images = [spread(project, part[n : n + SPREAD]) for n in range(0, len(part), SPREAD)]
         try:
             script.meet(llm, images, [line for line in lines if line.page in part and said(line)], done.cast)
         except BadAnswer as e:
-            log_message(f"Who is on {part[0]} to {part[-1]}: {e}", show=True)
+            log_message(f"Who is on {part[0]} to {part[-1]}: {e}", warn=True)
     done.save([])
+    step.result = f"{len(done.cast)} seen"
 
 
 def spread(project: StudioProject, pages: Sequence[str]) -> Image.Image:
@@ -202,7 +206,9 @@ def spread(project: StudioProject, pages: Sequence[str]) -> Image.Image:
     return sheet
 
 
-def _look(llm: Llm, project: StudioProject, pages: Sequence[str], lines: list[Line], done: Done) -> None:
+def _look(
+    llm: Llm, project: StudioProject, pages: Sequence[str], lines: list[Line], done: Done, step: Step
+) -> None:
     """The pages looked at, LOOK_AT_ONCE side by side."""
     of = {page_id: [line for line in lines if line.page == page_id] for page_id in pages}
 
@@ -214,12 +220,14 @@ def _look(llm: Llm, project: StudioProject, pages: Sequence[str], lines: list[Li
             scene = script.look(llm, image, of[page_id], done.cast, before)
             _read_again(llm, project, page_id, of[page_id], scene)
         except BadAnswer as e:  # (its lines are translated as read, their speakers unknown)
-            log_message(f"Looking at {page_id}: {e}", show=True)
+            log_message(f"Looking at {page_id}: {e}", warn=True)
+        step.add(f"{page_id}: {scene}")
         return scene
 
     todo = [p for p in pages if p not in done.scenes]
     for k in range(0, len(todo), LOOK_AT_ONCE):
         part = todo[k : k + LOOK_AT_ONCE]
+        step.now = f"{part[0]} to {part[-1]}"
         for page_id, scene in zip(part, together(one, part), strict=True):
             done.scenes[page_id] = scene
             script.word_effects(of[page_id])
@@ -240,21 +248,27 @@ def _read_again(llm: Llm, project: StudioProject, page_id: str, lines: list[Line
         script.read_close(llm, image, part, scene)
 
 
-def _notes(llm: Llm, project: StudioProject, lines: list[Line], done: Done, known: dict[str, Any]) -> None:
+def _notes(
+    llm: Llm, project: StudioProject, lines: list[Line], done: Done, known: dict[str, Any], step: Step
+) -> None:
     if not done.notes:
         told = [line for line in lines if said(line)]
+        step.now = "the story, the people, the names and terms"
         done.notes = script.take_notes(llm, told, done.scenes, done.cast, known)
         done.forget("notes")
         script.name_speakers(lines, done.notes["people"])
+        step.at(1, now="reading the Japanese through for misread letters")
         changed = script.proofread(llm, told, done.scenes, done.notes)
+        step.at(2, now="who says each line, by its words")
         for change in [*changed, *script.who_says(llm, told, done.notes)]:
             log_message(f"Corrected {change}")
         done.save(lines)
+    step.result = f"{len(done.notes['people'])} people, {len(done.notes['terms'])} terms"
     project.update_notes(script.notes_text(done.notes, None), "replace")
     project.set_glossary(script.glossary(done.notes), replace=True)
 
 
-def _translate(llm: Llm, lines: list[Line], done: Done, tries: int):
+def _translate(llm: Llm, pages: Sequence[str], lines: list[Line], done: Done, tries: int, step: Step) -> None:
     todo = [line for line in lines if line.page not in done.translated]
     for line in todo:
         if line.kind != "sound":  # (those have theirs from the table)
@@ -266,9 +280,21 @@ def _translate(llm: Llm, lines: list[Line], done: Done, tries: int):
         done.translated = [p for p in done.scenes if p in done.translated or _all_said(lines, p)]
         done.edited = False
         done.save(batch)
-        yield batch
+        step.at(pages.index(batch[-1].page) + 1, now=f"{batch[-1].page}: {batch[-1].english}")
     done.translated = list(done.scenes)
     done.save(lines)
+
+
+def _edit(llm: Llm, lines: list[Line], done: Done, step: Step) -> None:
+    if done.edited:
+        return
+    step.now = "reading the English as a whole"
+    rewritten = script.edit(llm, lines, done.scenes, done.notes, step.at)
+    for line, was, why in rewritten:
+        log_message(f"Edited {line.page} {line.region}: {was!r} → {line.english!r} ({why})")
+    done.edited = True
+    done.save(lines)
+    step.result = f"{len(rewritten)} lines rewritten"
 
 
 def said(line: Line, all_of_it: bool = False) -> bool:
@@ -289,7 +315,7 @@ def _false(line: Line) -> bool:
     return line.kind == "nothing" and line.art and letters(line.source) <= FALSE_LETTERS
 
 
-def letter(project: StudioProject, lines: Sequence[Line]) -> None:
+def letter(project: StudioProject, lines: Sequence[Line], step: Step) -> None:
     """The script put on the pages: speakers, dismissals, English and presets, a render per page."""
     pages: dict[str, list[Line]] = {}
     for line in lines:
@@ -313,6 +339,7 @@ def letter(project: StudioProject, lines: Sequence[Line]) -> None:
                 for line in mine
             },
         )
+        step.add(page_id)
 
     with ThreadPoolExecutor(LETTER_AT_ONCE) as pool:
         list(pool.map(one, pages))
@@ -335,7 +362,13 @@ def style_of(line: Line, region: dict) -> dict[str, Any] | None:
 
 
 def _put_right(
-    llm: Llm, project: StudioProject, pages: Sequence[str], lines: list[Line], done: Done, tries: int
+    llm: Llm,
+    project: StudioProject,
+    pages: Sequence[str],
+    lines: list[Line],
+    done: Done,
+    tries: int,
+    step: Step,
 ) -> Report:
     at = {(line.page, line.region): line for line in lines}
 
@@ -346,7 +379,10 @@ def _put_right(
         wanted = [(at[text.page, text.region], text.room, text.word) for text in wordy]
         return script.shorter(llm, wanted, lines, done.notes, n)
 
-    return put_right(project, pages, reword, tries)
+    report = put_right(project, pages, reword, tries, step.at)
+    left = sum(len(regions) for regions in report.left.values())
+    step.result = f"{len(report.fixed)} fixed, {left} left"
+    return report
 
 
 # --- the output -----------------------------------------------------------------------------------

@@ -181,17 +181,25 @@ def _moved(region: dict, outcome: dict, page: dict, size: float) -> Iterator[dic
 
 
 # --- the loop -------------------------------------------------------------------------------------
-def put_right(project: Lettered, pages: Sequence[str], reword: Reword, tries: int) -> Report:
+def put_right(
+    project: Lettered,
+    pages: Sequence[str],
+    reword: Reword,
+    tries: int,
+    tick: Callable[[float, int, str], object] = lambda done, of, now: None,
+) -> Report:
     """Every problem on these pages solved as far as it can be: in each round the remedies of every
     flagged text, then shorter words for what still doesn't fit; over when nothing is flagged,
-    nothing helps any more, or after `tries` rounds."""
+    nothing helps any more, or after `tries` rounds. `tick`: told how many rounds of how many are done,
+    and what was solved last."""
     report, waiting = Report(), list(pages)
     for n in range(1, tries + 1):
         changed: set[str] = set()
         wordy: list[Wordy] = []
         with ThreadPoolExecutor(PAGES_AT_ONCE) as pool:
             solved = pool.map(lambda page_id: _remedied(project, page_id), waiting)
-            for page_id, fixed in zip(waiting, solved, strict=True):
+            for k, (page_id, fixed) in enumerate(zip(waiting, solved, strict=True), 1):
+                tick(n - 1 + k / len(waiting), tries, next(reversed(report.fixed), ""))
                 report.fixed += fixed
                 changed |= {page_id} if fixed else set()
         for page_id in waiting:
@@ -202,7 +210,7 @@ def put_right(project: Lettered, pages: Sequence[str], reword: Reword, tries: in
                     changed.add(text.page)
         # a text nothing helped may still be worded shorter next time
         waiting = [p for p in waiting if p in changed or any(text.page == p for text in wordy)]
-        log_message(f"Lettering, round {n}: {len(changed)} pages changed", show=True)
+        log_message(f"Lettering, round {n}: {len(changed)} pages changed")
         if not waiting:
             break
     for page_id in pages:

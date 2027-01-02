@@ -22,7 +22,7 @@ from PIL import Image
 
 from mangatl.common.log import log_message
 from mangatl.offline.effects import draws_out, in_two, kana, known, may_be
-from mangatl.offline.llm import BadAnswer, together
+from mangatl.offline.llm import BadAnswer, Tick, together
 from mangatl.offline.words import LABEL, MAX_EFFECT, Line, dropped, letters, refused, tidy, wordless
 
 KINDS = ("speech", "shout", "whisper", "thought", "narration", "sound", "print", "nothing")
@@ -254,7 +254,7 @@ def take_notes(
             labels["items"] = {"type": "string", "enum": [*cast] or [""]}
             answer = llm.ask(prompt("notes"), question, shape, max_tokens=NOTES_TOKENS)
         except BadAnswer as e:
-            log_message(f"Notes on {mine[0].page} to {mine[-1].page}: {e}", show=True)
+            log_message(f"Notes on {mine[0].page} to {mine[-1].page}: {e}", warn=True)
             continue
         notes["story"] = " ".join(filter(None, (notes["story"], answer["story"].strip())))
         _merge(notes, answer, "".join(line.source for line in lines))
@@ -353,7 +353,7 @@ def who_says(llm: Asks, lines: list[Line], notes: dict[str, Any]) -> list[str]:
             shape = _numbered(range(1, len(batch) + 1), answers)
             return llm.ask(prompt("who"), question, shape, max_tokens=_tokens(len(batch)))
         except BadAnswer as e:  # (the speakers stay as they were seen)
-            log_message(f"Speakers of {batch[0].page} to {batch[-1].page}: {e}", show=True)
+            log_message(f"Speakers of {batch[0].page} to {batch[-1].page}: {e}", warn=True)
             return None
 
     parts = list(batches(spoken, WHO_LINES))
@@ -421,7 +421,7 @@ def proofread(llm: Asks, lines: list[Line], scenes: dict[str, str], notes: dict[
         try:
             answer = llm.ask(prompt("proof"), question, shape, max_tokens=NOTES_TOKENS)
         except BadAnswer as e:  # (the script stands as it was read)
-            log_message(f"Proofreading {section[0].page} to {section[-1].page}: {e}", show=True)
+            log_message(f"Proofreading {section[0].page} to {section[-1].page}: {e}", warn=True)
             continue
         for found in answer["misread"]:
             line = section[found["line"] - 1] if 1 <= found["line"] <= len(section) else None
@@ -525,7 +525,7 @@ def translate(
             shape = _numbered(numbers.values(), TEXT)
             answer = llm.ask(prompt("translate"), question, shape, max_tokens=_tokens(len(batch)))
         except BadAnswer as e:  # (left blank, every line of it is asked for again)
-            log_message(f"Translating {batch[0].page} to {batch[-1].page}: {e}", show=True)
+            log_message(f"Translating {batch[0].page} to {batch[-1].page}: {e}", warn=True)
             answer = dict.fromkeys(map(str, numbers.values()), "")
         for line in batch:
             line.english = tidy(answer[str(numbers[id(line)])], line)
@@ -560,7 +560,7 @@ def repair(
             shape = _numbered(range(1, len(wrong) + 1), TEXT)
             answer = llm.ask(prompt("repair"), question, shape, (), WARMER * n, _tokens(len(wrong)))
         except BadAnswer as e:
-            log_message(f"Repair {n}: {e}", show=True)
+            log_message(f"Repair {n}: {e}", warn=True)
             continue
         for k, (line, _) in enumerate(wrong, 1):
             was, line.english = line.english, tidy(answer[str(k)], line)
@@ -568,14 +568,14 @@ def repair(
                 line.english = was  # no better: the first answer saw more of the story
     for line in batch:
         if why := refused(line, terms):
-            log_message(f"{line.page} {line.region}: after {tries} tries, {why}: {line.english!r}", show=True)
+            log_message(f"{line.page} {line.region}: after {tries} tries, {why}: {line.english!r}", warn=True)
             if dropped(line):
                 line.english = ""
 
 
 # --- editing --------------------------------------------------------------------------------------
 def edit(
-    llm: Asks, lines: list[Line], scenes: dict[str, str], notes: dict[str, Any]
+    llm: Asks, lines: list[Line], scenes: dict[str, str], notes: dict[str, Any], tick: Tick | None = None
 ) -> list[tuple[Line, str, str]]:
     """Have the stiff lines rewritten; returns (line, its English before, why). A rewrite that breaks
     a rule, or says the same, isn't taken, nor one of a part of a sentence: it is rewritten as if it
@@ -592,11 +592,11 @@ def edit(
             answer = llm.ask(prompt("edit"), question, REWRITES, max_tokens=_tokens(len(batch)))
             return answer["rewrites"]
         except BadAnswer as e:
-            log_message(f"Editing {batch[0].page} to {batch[-1].page}: {e}", show=True)
+            log_message(f"Editing {batch[0].page} to {batch[-1].page}: {e}", warn=True)
             return []
 
     parts = list(batches(told, EDIT_LINES))
-    for batch, rewrites in zip(parts, together(rewritten, parts), strict=True):
+    for batch, rewrites in zip(parts, together(rewritten, parts, tick), strict=True):
         for rewrite in rewrites:
             if not 1 <= rewrite["line"] <= len(batch):
                 continue
@@ -647,7 +647,7 @@ def shorter(
         shape = _numbered(range(1, len(wanted) + 1), three)
         answer = llm.ask(prompt("shorten"), question, shape, (), WARMER * n, _tokens(len(wanted), 200))
     except BadAnswer as e:
-        log_message(f"Shorter words, round {n}: {e}", show=True)
+        log_message(f"Shorter words, round {n}: {e}", warn=True)
         return [[] for _ in wanted]
     terms, out = glossary(notes), []
     for k, (line, *_) in enumerate(wanted, 1):

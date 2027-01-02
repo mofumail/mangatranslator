@@ -130,7 +130,7 @@ class Engine:
                     return True
             except Exception as e:
                 self._missing.add(model)
-                log_message(f"{model.value} can't be downloaded, going on without it: {e}", show=True)
+                log_message(f"{model.value} can't be downloaded, going on without it: {e}", warn=True)
         return False
 
     @contextmanager
@@ -203,7 +203,7 @@ class Engine:
                         free = self.memory.free_mb()
                         log_message(
                             f"VRAM tight: {free:.0f} MB free for {keep.value} (wants {need_mb:.0f} MB)",
-                            show=True,
+                            warn=True,
                         )
                     return
                 self._unload(min(idle, key=lambda m: (self.specs[m].keep, self._loaded[m].last_used)))

@@ -92,7 +92,7 @@ def manga_ocr(crop: Image.Image, models: Models) -> str:
         with models.use(Model.MANGA_OCR) as manga_ocr:
             return manga_ocr(crop).strip()
     except Exception as e:
-        log_message(f"manga-ocr failed: {e}", show=True)
+        log_message(f"manga-ocr failed: {e}", warn=True)
         return ""
 
 
