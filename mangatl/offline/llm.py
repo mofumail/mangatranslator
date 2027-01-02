@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import json
+import shutil
 import socket
 import subprocess
 import threading
@@ -134,6 +135,15 @@ def command(model: Files, port: int, whole: bool) -> list[str]:
     ]
 
 
+def _bound() -> list[str]:
+    """What has the system stop the server when this process is gone, however it ended: killed, it can't do
+    that itself, and the server would keep the card from the run that goes on. (It goes by the thread
+    that starts it, and the others end before the run does.)"""
+    setpriv = shutil.which("setpriv")
+    lasts = threading.current_thread() is threading.main_thread()
+    return [setpriv, "--pdeathsig", "KILL"] if setpriv and lasts else []
+
+
 def free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -233,7 +243,7 @@ class Llm:
         url = f"http://127.0.0.1:{port}"
         with open(self.log, "a") as out:
             # (out of reach of Ctrl-C, at which it would stop answering without an end: __exit__ stops it)
-            flags = command(model, port, whole)
+            flags = [*_bound(), *command(model, port, whole)]
             self._process = subprocess.Popen(flags, stdout=out, stderr=out, start_new_session=True)
         while not _healthy(url):
             if self._process.poll() is not None:

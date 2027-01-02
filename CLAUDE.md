@@ -203,9 +203,11 @@ uv run python eval/rebuild_check.py eval/runs/X                                 
   goes in `STEPS` with its usual seconds, which the time left is guessed from. `together` doesn't wait for its
   answers when it is stopped, and the server is in a session of its own: at Ctrl-C it stopped answering without
   ending, and the run hung on it.
-- State is in `<output>/.mangatl/<project>/offline/`, a file per story named by a hash of its pages, saved after
-  each step: a stopped run goes on, and a story cut otherwise is done again. Delete the output folder to start
-  over after changing a prompt.
+- State is in `offline_data/<run>/` (`runs.py`): run.json (what was asked, how far it is), the studio project, and in
+  its `offline/` a file per story named by a hash of its pages, written whole after each step. Every start is a new
+  run; `--resume <run>` goes on with one, so after changing a prompt start anew. Tested with `kill -9` in drafting,
+  looking and translating. The server dies with its run (`llm._bound`): after a `kill -9` it had kept 9 GB of the card.
+  Test runs leave their folder in offline_data/: delete those you started, and no other.
 - Collections (`stories.py`): nothing the model is told goes from one story to another, and a step has all stories
   asked about side by side (`together`) before the next step starts. A missed border (two
   stories share a cast, and lines of one may go to the people of the other: 057 of the test collection) costs less than
@@ -220,7 +222,7 @@ uv run python eval/rebuild_check.py eval/runs/X                                 
   about 9 GB. Don't run it beside the GPU tests or the harness.
 
 ## Layout
-- `mangatl/offline/`: run.py (the steps), stories.py (where a collection's stories begin), script.py (what the
+- `mangatl/offline/`: run.py (the steps), runs.py (each run's folder, name and lock), stories.py (where a collection's stories begin), script.py (what the
   model is asked), prompts.md, words.py, effects.py,
   lettering.py (a problem's remedies, tried and kept when they measure better), llm.py (llama-server),
   progress.py (what the terminal shows)

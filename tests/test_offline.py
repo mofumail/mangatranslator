@@ -3,10 +3,13 @@ them with a stand-in for the language model, and the lettering remedies with one
 
 import http.server
 import io
+import json
+import os
 import re
 import sys
 import threading
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -16,8 +19,9 @@ pytest.importorskip("PIL")
 from PIL import Image  # noqa: E402
 from rich.console import Console  # noqa: E402
 
+import offline  # noqa: E402
 from mangatl.common.log import log_message  # noqa: E402
-from mangatl.offline import script, stories  # noqa: E402
+from mangatl.offline import runs, script, stories  # noqa: E402
 from mangatl.offline.effects import WORDS, draws_out, in_two, kana, known, look_alikes, may_be  # noqa: E402
 from mangatl.offline.lettering import cost, drawn_out, put_right, remedies  # noqa: E402
 from mangatl.offline.llm import (  # noqa: E402
@@ -40,6 +44,110 @@ TERMS = [{"source": "リーフ", "english": "Leaf"}, {"source": "リーフ草", 
 
 def line(source: str = "頼む", english: str = "", **kw) -> Line:
     return Line(kw.pop("page", "1.png"), kw.pop("region", "r1"), source, english=english, **kw)
+
+
+# --- runs -----------------------------------------------------------------------------------------
+@pytest.fixture
+def start(tmp_path, monkeypatch):
+    """Runs offline.py with these arguments; `start.does`: what its translating does."""
+    monkeypatch.setattr(runs, "RUNS", tmp_path / "offline_data")
+    monkeypatch.setattr("signal.signal", lambda *_: None)
+    monkeypatch.setattr("os.environ", dict(os.environ))
+    (tmp_path / "raws").mkdir()
+    done = {"pages": [], "notes": {}, "stories": ["1.jpg"], "left": {}, "fixed": [], "blank": []}
+
+    def main(*args: str) -> int:
+        monkeypatch.setattr("sys.argv", ["offline.py", *args])
+        return offline.main()
+
+    def whole(run, download, progress):
+        (tmp_path / "out").mkdir(exist_ok=True)
+        main.seen.append(run)
+        with progress.step("draft", 4) as step:
+            step.add()
+            main.does()
+        return {**done, "errors": {}, "seconds": {}}
+
+    main.seen, main.does = [], lambda: None
+    main.folders = (str(tmp_path / "raws"), str(tmp_path / "out"))
+    monkeypatch.setattr(offline, "translate", whole)
+    return main
+
+
+def stop() -> None:
+    raise KeyboardInterrupt
+
+
+def test_every_start_is_a_run_of_its_own(start):
+    assert start(*start.folders) == start(*start.folders) == 0
+    first, second = start.seen
+    assert (
+        first.id != second.id
+        and first.id.startswith("raws-")
+        and {first.id, second.id} == {run.id for run in runs.every() if run.finished}
+    )
+
+
+def test_a_stopped_run_is_gone_on_with_as_it_was_asked_for(start, tmp_path, capsys):
+    (names := tmp_path / "glossary.json").write_text('{"people": [], "terms": [{"japanese": "魔界"}]}')
+    start.does = stop
+    asked = ("--glossary", str(names), "--set", "ocr.passes=1", "--retries", "0", "--model", "m.gguf")
+    assert start(*start.folders, *asked) == 130
+    stopped = runs.every()[0]
+    assert f"--resume {stopped.id}" in capsys.readouterr().err and 0 < stopped.far < 1
+    names.unlink()
+    start.does = lambda: None
+    assert start("--resume") == 0  # the last that isn't finished
+    first, again = start.seen
+    assert (again.id, again.settings, again.known) == (first.id, ["ocr.passes=1"], first.known)
+    assert again.retries == 0 and again.model == str(Path("m.gguf").resolve()) and runs.every()[0].finished
+    assert start("--resume", first.id[:-1], "--model", "gemma-26b") == 0  # a finished one, by name
+    assert start.seen[-1].model == "gemma-26b"
+
+
+def test_a_new_start_tells_of_the_run_that_was_stopped(start, capsys):
+    start.does = stop
+    start(*start.folders)
+    stopped = runs.every()[0].id
+    capsys.readouterr()
+    start.does = lambda: None
+    start(*start.folders)
+    assert f"--resume {stopped}" in capsys.readouterr().out
+
+
+def test_a_run_that_did_nothing_leaves_nothing(start, monkeypatch):
+    monkeypatch.setattr(offline, "translate", lambda *_: stop())
+    assert start(*start.folders) == 130 and runs.every() == []
+
+
+def test_what_cant_be_gone_on_with_is_told(start, capsys):
+    def refused(*args: str) -> str:
+        with pytest.raises(SystemExit):
+            start(*args)
+        return capsys.readouterr().err
+
+    assert "no run that isn't finished" in refused("--resume") and "no run nope" in refused(
+        "--resume", "nope"
+    )
+    start(*start.folders)
+    start(*start.folders)
+    first, second = runs.every()
+    assert "may be" in refused("--resume", "raws")
+    assert "leave them out" in refused("--resume", first.id, "--set", "ocr.passes=1")
+    with first.held():
+        assert "running already" in refused("--resume", first.id) and "running" in str(first)
+        assert start(*start.folders) == 0 and f"{first.id} is running too" in capsys.readouterr().err
+        runs.every()[0].discard()
+    assert not first.running and "needed" in refused()
+    (second.dir / "run.json").write_text('{"of": "another version"}')
+    assert [run.id for run in runs.every()] == [first.id]
+
+
+def test_what_is_kept_is_whole_or_as_it_was(tmp_path):
+    runs.keep(file := tmp_path / "done.json", {"a": "あ"})
+    with pytest.raises(TypeError):
+        runs.keep(file, {"a": object()})
+    assert json.loads(file.read_text()) == {"a": "あ"}
 
 
 # --- stories --------------------------------------------------------------------------------------

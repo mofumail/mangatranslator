@@ -35,8 +35,9 @@ GOES_ON, BEGINS, BETWEEN, NONE = "goes on", "begins", "between", "none"
 
 HEADER = """\
 # The stories of this folder, each by its first page. Every story is translated by itself, with people and
-# terms of its own. To correct it, add pages or take some out, and run the same command again: only the
-# stories that changed are done again.
+# terms of its own. To correct it, add pages or take some out, and go on with the run (offline.py --resume):
+# only the stories that changed are done again. A new run into this folder goes by this file too; delete it
+# to have them looked for again.
 """
 
 
@@ -50,7 +51,9 @@ def read(path: Path, pages: Sequence[str]) -> list[str]:
     lines = (line.strip() for line in path.read_text().splitlines())
     firsts = [line for line in lines if line in pages or (line and not line.startswith("#"))]
     if unknown := [page for page in firsts if page not in pages]:
-        raise ValueError(f"{path} names pages that aren't in the folder: {', '.join(unknown)}")
+        raise ValueError(
+            f"{path} names pages that aren't in the folder: {', '.join(unknown)}; correct or delete it"
+        )
     return firsts
 
 

@@ -11,7 +11,7 @@ import io
 import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import dataclass, field
 
@@ -87,8 +87,12 @@ class Step:
 class Progress:
     """The steps of a run, shown while it is entered. `step` runs one of them."""
 
-    def __init__(self, console: Console | None = None):
+    def __init__(
+        self, console: Console | None = None, began: Callable[[str, float], object] = lambda step, far: None
+    ):
+        """`began`: told each step that begins, and how much of the run is done by then."""
         self.console = console or Console(file=sys.stdout)
+        self._began = began
         self.title = "Starting"
         self.steps = {key: Step(label, share) for key, (label, share) in STEPS.items()}
         self._started = time.monotonic()
@@ -124,6 +128,7 @@ class Progress:
         step.total, step.done, step.before = total, done, done / total if total else 0
         for name, value in about.items():
             setattr(step, name, value)
+        self._began(step.label, self.far()[0])
         step.started = time.monotonic()
         try:
             yield step

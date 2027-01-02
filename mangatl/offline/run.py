@@ -13,9 +13,9 @@ local model writes the English, rules decide what is good enough.
 Nothing the model is told goes from one story to another: each has its own people, notes and terms, so
 the last of a hundred is translated as well as the first. They are asked about side by side.
 
-What the model wrote is kept beside the project (offline/, a file per story) after every step, so a run
-that was stopped goes on where it was. The project is an ordinary one: `studio.py --workspace
-<output>/.mangatl` opens it.
+What the model wrote is kept beside the project (offline/, a file per story) after every step, in the
+folder of the run (mangatl.offline.runs), so one that was stopped goes on where it was. The project is an
+ordinary one: `studio.py --workspace offline_data/<run>` opens it.
 """
 
 from __future__ import annotations
@@ -40,11 +40,12 @@ from mangatl.offline import script, stories
 from mangatl.offline.lettering import WORKER, Report, Wordy, put_right
 from mangatl.offline.llm import BadAnswer, Llm, together
 from mangatl.offline.progress import Progress, Step
+from mangatl.offline.runs import keep
 from mangatl.offline.words import Line, letters, wordless
 from mangatl.studio.images import MAX_VIEW_REGIONS, closeups, contact_sheet
 from mangatl.studio.workspace import Studio, StudioProject
 
-WORKSPACE, STORIES = ".mangatl", "stories.txt"  # in the output folder
+STORIES = "stories.txt"  # in the output folder
 DRAFT_LOOK_S = 0.25  # how often the draft is asked how far it is
 NOTES_PARTS = 3  # noted, proofread, speakers
 SHORTEN_AT_ONCE = 20  # lines that need shorter words, in one question
@@ -79,11 +80,8 @@ class Done:
         for line in lines:
             kept = {k: getattr(line, k) for k in ("source", "alt", "kind", "speaker", "means", "english")}
             self.lines.setdefault(line.page, {})[line.region] = kept
-        told = {k: v for k, v in asdict(self).items() if k != "path"}
         self.path.parent.mkdir(exist_ok=True)
-        part = self.path.with_suffix(".tmp")
-        part.write_text(json.dumps(told, ensure_ascii=False, indent=1))
-        part.replace(self.path)
+        keep(self.path, {k: v for k, v in asdict(self).items() if k != "path"})
 
     def forget(self, step: str) -> None:
         """Drop what was made after `step`: it was made from something that changed."""
@@ -117,6 +115,7 @@ class Story:
 def translate_folder(
     source: Path,
     output: Path,
+    workspace: Path,
     engine: Engine,
     llm: Llm,
     *,
@@ -125,9 +124,10 @@ def translate_folder(
     known: dict[str, Any] | None = None,
     progress: Progress,
 ) -> dict[str, Any]:
-    """Every page of `source`, translated, into `output` (the same names, as PNG). `known`: names and
-    terms settled before (script.take_notes). Returns what was done and what is left."""
-    studio = Studio(engine, output / WORKSPACE, overrides)
+    """Every page of `source`, translated, into `output` (the same names, as PNG). `workspace`: where the
+    work is kept, and gone on with. `known`: names and terms settled before (script.take_notes). Returns
+    what was done and what is left."""
+    studio = Studio(engine, workspace, overrides)
     project = studio.open(source)
     if not project.files:
         raise ValueError(f"no page images in {source}")
@@ -232,8 +232,8 @@ def _draft(project: StudioProject, step: Step) -> None:
 
 def _stories(llm: Llm, project: StudioProject, pages: Sequence[str], file: Path, step: Step) -> list[Story]:
     """The stories of the folder: those its file names, or else those that the model finds."""
-    step.now = "which pages begin another story"
-    if file.exists():
+    step.now, told = "which pages begin another story", file.exists()
+    if told:
         firsts = stories.read(file, project.pages)
     elif llm.sees:
         firsts = stories.find(llm, pages, lambda page_id: project.image(page_id, "original"), step.at)
@@ -241,7 +241,7 @@ def _stories(llm: Llm, project: StudioProject, pages: Sequence[str], file: Path,
         firsts = list(pages[:1])
         if len(pages) > stories.ONE_STORY:
             log_message(f"This model can't see: if there are several stories, name them in {file}", warn=True)
-    if not file.exists() and len(pages) > stories.ONE_STORY:
+    if not told and len(pages) > stories.ONE_STORY:
         stories.write(file, firsts)
     drafted, them = set(pages), []
     for cut in stories.cut(project.pages, firsts):
@@ -249,7 +249,7 @@ def _stories(llm: Llm, project: StudioProject, pages: Sequence[str], file: Path,
             done = Done.load(project.dir / "offline", mine)
             them.append(Story(mine, read_lines(project, mine, done), done))
     log_message(f"Stories: {', '.join(story.span for story in them)}")
-    step.result = f"{len(them)} stories" if len(them) > 1 else "one"
+    step.result = (f"{len(them)} stories" if len(them) > 1 else "one") + (f", by {file.name}" if told else "")
     return them
 
 

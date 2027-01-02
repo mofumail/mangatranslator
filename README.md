@@ -128,8 +128,10 @@ Code's transcripts (advisor calls apart).
 no network:
 
 ```bash
-uv run python offline.py raws/chapter-06 translated/chapter-06
-uv run python offline.py raws/chapter-07 translated/chapter-07 --glossary translated/chapter-06/glossary.json
+uv run offline.py raws/chapter-06 translated/chapter-06
+uv run offline.py raws/chapter-07 translated/chapter-07 --glossary translated/chapter-06/glossary.json
+uv run offline.py --resume chapter-06-k3f9      # go on with a run that was stopped
+uv run offline.py --runs                        # what runs there are
 ```
 
 The studio's part is the same code; a local model (Gemma 4 12B with its vision projector, run by llama.cpp,
@@ -145,6 +147,18 @@ all of it on the same card) does the reading and writing, and measured rules do 
 | critic | what the studio measures: small, crossing its outline, covering other text, off the page, lettered too quietly |
 | letterers | each of these has its remedies (padding, hyphens, size, a move, a bigger box); every one is rendered and the best kept. Where none helps, the model writes shorter words, up to `--retries` rounds |
 
+### Runs
+
+Every start is a new run, from nothing, with a name of its own: the folder's and four random characters. What it has
+done is kept as it goes in `offline_data/<run>/`, with what it was asked for, so that one that was stopped (Ctrl-C, a
+crash, a power cut) goes on where it was with `--resume <run>` and nothing else. The beginning of a name is enough
+where only one run has it, and `--resume` alone takes the last that isn't finished. When a folder is started again
+that has an unfinished run, it says so.
+
+With `--resume`, `--model`, `--llm-url` and `--retries` may be others than before; the folders, `--glossary` and `--set`
+are those the run began with. A finished run can be gone on with too: after a correction in `stories.txt`, or for pages
+that failed. About 1 MB a page is kept; delete the folders of runs you are done with.
+
 ### Collections
 
 A gallery may hold a hundred stories of eight pages. Kept as one, they would share a cast of hundreds and every
@@ -159,8 +173,8 @@ looks for where stories begin (contact sheets, then the pages around each candid
 017.jpg
 ```
 
-Is one wrong, correct the file and run the same command again: only the stories that changed are done again. It
-can also be written beforehand; with the first page alone, the folder is one story. The first page of a subfolder
+Is one wrong, correct the file and `--resume` the run: only the stories that changed are done again. It
+can also be written beforehand, and a new run into the same output folder goes by it; with the first page alone, the folder is one story. The first page of a subfolder
 is always looked at, as it may be a story or the next chapter of one.
 
 Finding them takes half a second a page. Measured on nine books, 433 pages: one after the other, 7 of the 8 borders
@@ -195,8 +209,8 @@ Every step goes through all pages before the next one starts (drafting one by on
 time), so the finished pages come together, at the end. Ctrl-C stops it at once. What else there is to know of a run is in `logs/mangatranslator.log`.
 
 Beside the pages it writes `script.md`, `glossary.json` (in a collection each name and term says which story it is
-of) and `report.json` (what was fixed, what is left). A stopped run goes on where it was with the same command, and
-its project opens in the studio, to look at or to touch up: `uv run python studio.py --workspace translated/chapter-06/.mangatl`.
+of) and `report.json` (what was fixed, what is left). A run's project opens in the studio, to look at or to touch
+up: `uv run python studio.py --workspace offline_data/chapter-06-k3f9`.
 
 It needs `llama-server` in `bin/llama.cpp/` and three files in `models/llm/`, from
 [unsloth/gemma-4-12B-it-qat-GGUF](https://huggingface.co/unsloth/gemma-4-12B-it-qat-GGUF): the weights
