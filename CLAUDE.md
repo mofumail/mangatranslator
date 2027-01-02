@@ -203,13 +203,25 @@ uv run python eval/rebuild_check.py eval/runs/X                                 
   goes in `STEPS` with its usual seconds, which the time left is guessed from. `together` doesn't wait for its
   answers when it is stopped, and the server is in a session of its own: at Ctrl-C it stopped answering without
   ending, and the run hung on it.
-- State is in `<output>/.mangatl/<project>/offline.json`, saved after each step: a stopped run goes on.
-  Delete the output folder to start over after changing a prompt.
+- State is in `<output>/.mangatl/<project>/offline/`, a file per story named by a hash of its pages, saved after
+  each step: a stopped run goes on, and a story cut otherwise is done again. Delete the output folder to start
+  over after changing a prompt.
+- Collections (`stories.py`): nothing the model is told goes from one story to another, and a step has all stories
+  asked about side by side (`together`) before the next step starts. A missed border (two
+  stories share a cast, and lines of one may go to the people of the other: 057 of the test collection) costs less than
+  a false one (the second half doesn't know the first). On contact sheets alone title pages of chapters and changes
+  of scene begin stories, some by both of their sheets (14 false cuts in nine books); the closer look at every
+  candidate, which has to say first who is on both sides, leaves 2. Tried and dropped: 6 pages in a row (faces too small), 8 pages on each
+  side in the closer look (finds fewer), cutting without it where both sheets agree.
+- The questions asked side by side share one context, and when they outgrow it the server fails all of them, which
+  ended the run: each waits until what it may come to is free (`llm.Room`), and is asked again alone if that was
+  guessed too low.
 - One card: the studio's models are unloaded (`Engine.release`) before the language model loads, and it takes
   about 9 GB. Don't run it beside the GPU tests or the harness.
 
 ## Layout
-- `mangatl/offline/`: run.py (the steps), script.py (what the model is asked), prompts.md, words.py, effects.py,
+- `mangatl/offline/`: run.py (the steps), stories.py (where a collection's stories begin), script.py (what the
+  model is asked), prompts.md, words.py, effects.py,
   lettering.py (a problem's remedies, tried and kept when they measure better), llm.py (llama-server),
   progress.py (what the terminal shows)
 - `mangatl/studio/`: tools.py (MCP tools: names, checks, what a result shows), workspace.py (projects:

@@ -145,13 +145,39 @@ all of it on the same card) does the reading and writing, and measured rules do 
 | critic | what the studio measures: small, crossing its outline, covering other text, off the page, lettered too quietly |
 | letterers | each of these has its remedies (padding, hyphens, size, a move, a bigger box); every one is rendered and the best kept. Where none helps, the model writes shorter words, up to `--retries` rounds |
 
-It shows how far it is:
+### Collections
+
+A gallery may hold a hundred stories of eight pages. Kept as one, they would share a cast of hundreds and every
+question would carry the notes of all stories before it, so each is translated by itself, with its own people,
+notes and terms: the last one comes out as the first would alone. In a folder of more than 24 pages the model
+looks for where stories begin (contact sheets, then the pages around each candidate closer), and writes it to
+`stories.txt` in the output folder, a line for the first page of each:
+
+```
+001.jpg
+009.jpg
+017.jpg
+```
+
+Is one wrong, correct the file and run the same command again: only the stories that changed are done again. It
+can also be written beforehand; with the first page alone, the folder is one story. The first page of a subfolder
+is always looked at, as it may be a story or the next chapter of one.
+
+Finding them takes half a second a page. Measured on nine books, 433 pages: one after the other, 7 of the 8 borders
+were found; cut into 57 pieces and shuffled, 48 of 56 (those missed were pieces that start in mid-story). Of seven
+books looked at alone, 36 to 143 pages long, five stayed whole, one lost the adverts at its end to a story of their
+own, and the longest was cut twice: at a change of scene in the middle, and before its last four pages. Two stories
+taken for one still read well, but lines of one may be given to people of the other; a line in `stories.txt` parts
+them.
+
+### What it shows
 
 ```
 chapter-06, 18 pages
 
 ✓  Draft the pages                                   18 pages  55s
 ✓  Start the model                                              3s
+✓  Find the stories     one                                     0s
 ✓  Meet the characters  5 seen                                  9s
 ⠹  Look at each page    ━━━━━━━━━━━━━━━╺━━━━━━━━━━  11/18 pages  28s
    Write the notes
@@ -168,9 +194,9 @@ chapter-06, 18 pages
 Every step goes through all pages before the next one starts (drafting one by one, most others several at a
 time), so the finished pages come together, at the end. Ctrl-C stops it at once. What else there is to know of a run is in `logs/mangatranslator.log`.
 
-Beside the pages it writes `script.md`, `glossary.json` and `report.json` (what was fixed, what is left). A
-stopped run goes on where it was with the same command, and its project opens in the studio, to look at or to
-touch up: `uv run python studio.py --workspace translated/chapter-06/.mangatl`.
+Beside the pages it writes `script.md`, `glossary.json` (in a collection each name and term says which story it is
+of) and `report.json` (what was fixed, what is left). A stopped run goes on where it was with the same command, and
+its project opens in the studio, to look at or to touch up: `uv run python studio.py --workspace translated/chapter-06/.mangatl`.
 
 It needs `llama-server` in `bin/llama.cpp/` and three files in `models/llm/`, from
 [unsloth/gemma-4-12B-it-qat-GGUF](https://huggingface.co/unsloth/gemma-4-12B-it-qat-GGUF): the weights
@@ -182,6 +208,7 @@ Measured on an RTX 4070 Ti (12 GB):
 
 - a 16-page chapter from nothing in 3.7 minutes (14 s a page), 53 s of it drafting; 18 drafted pages translated and
   lettered in 2.4 minutes. Nothing is paid per page.
+- a collection of 96 pages (12 stories) from nothing in 22 minutes, 13.8 s a page.
 - lettering close to the agents': of 18 pages, 2 texts were left smaller than they should be; of the other 16, 5.
 - who says a line as the agents had it for 94 of 116 (a man and the demon he turns into counted as one; the
   slower 26B model: 103). Where it isn't, the line is mostly right all the same, in

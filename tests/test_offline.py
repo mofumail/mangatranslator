@@ -1,9 +1,11 @@
 """The offline mode without its models: the rules an English line has to pass, the passes held to
 them with a stand-in for the language model, and the lettering remedies with one for the studio."""
 
+import http.server
 import io
 import re
 import sys
+import threading
 from collections.abc import Callable
 from typing import Any
 
@@ -11,13 +13,25 @@ import pytest
 
 pytest.importorskip("PIL")
 
+from PIL import Image  # noqa: E402
 from rich.console import Console  # noqa: E402
 
 from mangatl.common.log import log_message  # noqa: E402
-from mangatl.offline import script  # noqa: E402
+from mangatl.offline import script, stories  # noqa: E402
 from mangatl.offline.effects import WORDS, draws_out, in_two, kana, known, look_alikes, may_be  # noqa: E402
 from mangatl.offline.lettering import cost, drawn_out, put_right, remedies  # noqa: E402
-from mangatl.offline.llm import MODELS, BadAnswer, Files, Llm, LlmError, command, files, together  # noqa: E402
+from mangatl.offline.llm import (  # noqa: E402
+    CONTEXT,
+    MODELS,
+    BadAnswer,
+    Files,
+    Llm,
+    LlmError,
+    Room,
+    command,
+    files,
+    together,
+)
 from mangatl.offline.progress import Progress  # noqa: E402
 from mangatl.offline.words import Line, refused, tidy, wordless  # noqa: E402
 
@@ -26,6 +40,70 @@ TERMS = [{"source": "リーフ", "english": "Leaf"}, {"source": "リーフ草", 
 
 def line(source: str = "頼む", english: str = "", **kw) -> Line:
     return Line(kw.pop("page", "1.png"), kw.pop("region", "r1"), source, english=english, **kw)
+
+
+# --- stories --------------------------------------------------------------------------------------
+class Sorter:
+    """Tells stories apart by the colour of their pages; `titles`: pages that seem to begin one."""
+
+    def __init__(self, colors: str, titles: tuple[int, ...] = ()):
+        self.colors, self.titles, self.closer = colors, titles, []
+
+    def ask(self, system, question, schema, images=(), temperature=0.0, max_tokens=8192):
+        pages = [int(n) - 1 for n in re.findall(r"p(\d+)", question)]
+        new = [k for k in pages[1:] if self.colors[k] != self.colors[k - 1]]
+        if "begins" in schema["properties"]:
+            self.closer.append(pages)
+            return {"begins": f"p{new[0] + 1}" if new else "none"}
+        return {f"p{k + 1}": {"is": "begins" if k in new or k in self.titles else "goes on"} for k in pages}
+
+
+def found(sorter: Sorter, pages: list[str] | None = None) -> list[int]:
+    pages = pages or [f"{k}.jpg" for k in range(len(sorter.colors))]
+    return [pages.index(p) for p in stories.find(sorter, pages, lambda _: Image.new("RGB", (20, 30)))]
+
+
+def test_a_collection_is_cut_into_its_stories():
+    assert found(Sorter("a" * 8 + "b" * 10 + "c" * 16)) == [0, 8, 18]
+
+
+def test_a_chapters_title_page_is_no_other_story():
+    sorter = Sorter("a" * 40, titles=(20,))
+    assert found(sorter) == [0] and sorter.closer == [[*range(16, 24)]]
+
+
+def test_a_chapter_is_one_story_without_asking():
+    sorter = Sorter("a" * 8 + "b" * 10)
+    assert found(sorter) == [0] and not sorter.closer
+
+
+def test_a_folder_is_a_story_only_when_its_people_are_others():
+    names = [f"{folder}/{k}.jpg" for folder in "xyz" for k in range(6)]
+    sorter = Sorter("a" * 12 + "b" * 6)
+    assert found(sorter, names) == [0, 12] and sorted(pages[4] for pages in sorter.closer) == [6, 12]
+
+
+def test_a_few_pages_are_no_story_of_their_own():
+    assert stories.grouped([0, 2, 20, 22, 40], 42) == [0, 20]  # a first picture, its title; a colophon
+    assert stories.grouped([0, 2, 4, 6, 8], 10) == [0, 4]  # gags of two pages
+    assert stories.grouped([0], 3) == [0]
+
+
+def test_what_is_looked_at_closer():
+    on, new, between = "goes on", "begins", "between"
+    votes = {1: [on, on], 2: [new, on], 3: [new, new], 4: [on, on], 9: [between, between], 10: [between] * 2}
+    assert stories.candidates(votes) == [3, 9]
+    assert stories.candidates(votes, [4]) == [4, 9]
+
+
+def test_the_stories_file_is_the_users_to_correct(tmp_path):
+    pages, file = ["cover.jpg", "#1.jpg", "a b/2.jpg", "a b/3.jpg"], tmp_path / "stories.txt"
+    stories.write(file, ["#1.jpg", "a b/2.jpg"])
+    assert stories.read(file, pages) == ["#1.jpg", "a b/2.jpg"]
+    assert stories.cut(pages, ["a b/2.jpg"]) == [pages[:2], pages[2:]]
+    file.write_text("# mine\n\n a b/3.jpg \n9.jpg\n")
+    with pytest.raises(ValueError, match="9.jpg"):
+        stories.read(file, pages)
 
 
 # --- words ----------------------------------------------------------------------------------------
@@ -228,6 +306,46 @@ def test_a_server_that_dies_is_started_again_with_less_on_the_card(tmp_path, mon
     with Llm("m", tmp_path / "log") as llm:
         answers = together(lambda q: llm.ask("", q, {}), ["1", "2", "3"])
     assert answers == [{"a": "yes"}] * 3
+
+
+def test_questions_side_by_side_wait_for_room_in_the_context():
+    room, held, most = Room(100), [], []
+
+    def ask(tokens: int) -> None:
+        with room.hold(tokens):
+            held.append(tokens)
+            most.append(sum(held))
+            threading.Event().wait(0.005)
+            held.remove(tokens)
+
+    together(ask, [60, 60, 30, 1000, 10, 60])  # (one longer than the context has all of it)
+    assert len(most) == 6 and max(most) <= 1000 and not held
+    assert all(total <= 100 or total == 1000 for total in most)
+
+
+def test_questions_that_came_to_more_than_the_context_are_asked_again_alone(tmp_path):
+    asked = []
+
+    class Server(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            question = self.rfile.read(int(self.headers["Content-Length"])).decode()
+            asked.append(question)
+            full = "endless" in question or len(asked) == 1
+            answer = '{"choices": [{"message": {"content": "{}"}, "finish_reason": "stop"}]}'
+            self.send_response(500 if full else 200)
+            self.end_headers()
+            self.wfile.write(b"Context size has been exceeded." if full else answer.encode())
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Server) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        llm = Llm("m", tmp_path / "log", f"http://127.0.0.1:{server.server_port}")
+        assert llm.ask("", "short", {}) == {} and len(asked) == 2
+        with pytest.raises(BadAnswer, match="longer than the context"):
+            llm.ask("", "endless" * CONTEXT, {})
+        server.shutdown()
 
 
 def test_batches_asked_side_by_side_keep_to_their_own_lines():

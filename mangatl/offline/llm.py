@@ -15,8 +15,10 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Sequence
+from collections import deque
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -41,6 +43,8 @@ DYING_S = 10  # until a server that stopped answering is gone, its last words wr
 IMAGE_SIDE = 1568  # px: the longer side of a page as the model sees it...
 IMAGE_BATCH = 1536  # tokens: an image is read in one piece, and comes to some more than it is asked to
 IMAGE_TOKENS = 1120  # ...and in how many tokens: the most Gemma takes, for small faces and lettering
+OVERFULL = "Context size has been exceeded"  # what the server says then
+LATIN_PER_TOKEN = 3  # letters; of the Japanese every one may be a token
 
 
 Tick = Callable[[int, int], object]  # told how many of how many are done
@@ -53,6 +57,10 @@ class LlmError(RuntimeError):
 class BadAnswer(LlmError):
     """The model answers, but this question with nothing that can be used: what it was asked for can
     be done without."""
+
+
+class Overfull(LlmError):
+    """The questions asked side by side came to more than the context: the server fails all of them."""
 
 
 @dataclass(frozen=True)
@@ -140,6 +148,34 @@ class Usage:
     seconds: float = 0.0
 
 
+class Room:
+    """The context, which the questions asked side by side share: each waits, in turn, until what it may
+    come to is free."""
+
+    def __init__(self, tokens: int):
+        self._free = self._all = tokens
+        self._turn = threading.Condition()
+        self._waiting: deque[object] = deque()
+
+    @contextmanager
+    def hold(self, tokens: int) -> Iterator[None]:
+        tokens, me = min(tokens, self._all), object()
+        with self._turn:
+            self._waiting.append(me)
+            try:
+                self._turn.wait_for(lambda: self._waiting[0] is me and self._free >= tokens)
+                self._free -= tokens
+            finally:  # (stopped while it waits, it isn't in the others' way)
+                self._waiting.remove(me)
+                self._turn.notify_all()
+        try:
+            yield
+        finally:
+            with self._turn:
+                self._free += tokens
+                self._turn.notify_all()
+
+
 @dataclass
 class Llm:
     """A model to ask. `url`: an OpenAI-compatible server that is running already (then nothing is
@@ -150,6 +186,7 @@ class Llm:
     url: str | None = None
     sees: bool = True  # whether it can be shown images
     usage: Usage = field(default_factory=Usage)
+    _room: Room = field(default_factory=lambda: Room(CONTEXT))
     _process: subprocess.Popen | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _starting: threading.Lock = field(default_factory=threading.Lock)
@@ -250,8 +287,10 @@ class Llm:
             "chat_template_kwargs": {"enable_thinking": False},
             "cache_prompt": True,
         }
+        # (an answer's most is twice what it needs: script._tokens)
+        need = _tokens(system + question) + len(content) * IMAGE_TOKENS + max_tokens // 2
         for n in range(ANSWER_TRIES):
-            text, whole = self._answer({**body, "temperature": temperature + WARMER * n})
+            text, whole = self._answer({**body, "temperature": temperature + WARMER * n}, need)
             try:
                 if whole:
                     return json.loads(text)
@@ -260,24 +299,43 @@ class Llm:
             log_message(f"An answer of no use ({'not JSON' if whole else 'cut off'}): {text!r:.200}")
         raise BadAnswer(f"no usable answer in {ANSWER_TRIES} tries")
 
-    def _answer(self, body: dict) -> tuple[str, bool]:
-        """What the model says, and whether it came to an end within its tokens."""
-        since = time.monotonic()
+    def _answer(self, body: dict, need: int) -> tuple[str, bool]:
+        """What the model says, and whether it came to an end within its tokens. `need`: the part of the
+        context it may take."""
         try:
-            answer = _post(f"{(url := self.url)}/v1/chat/completions", body)
-        except BadAnswer:
-            raise
-        except LlmError:
-            if not self._again(url or ""):
-                raise
-            answer = _post(f"{self.url}/v1/chat/completions", body)
+            answer, seconds = self._asked(body, need)
+        except Overfull:  # one of those beside it came to more than was thought: now alone
+            try:
+                answer, seconds = self._asked(body, CONTEXT)
+            except Overfull as e:
+                raise BadAnswer(f"the question is longer than the context: {e}") from e
         told, choice = answer.get("usage") or {}, answer["choices"][0]
         with self._lock:
             self.usage.calls += 1
             self.usage.read += told.get("prompt_tokens", 0)
             self.usage.written += told.get("completion_tokens", 0)
-            self.usage.seconds += time.monotonic() - since
+            self.usage.seconds += seconds
         return choice["message"]["content"], choice.get("finish_reason") != "length"
+
+    def _asked(self, body: dict, need: int) -> tuple[dict, float]:
+        """The server's answer and its seconds; of one that died, the next one's."""
+        with self._room.hold(need):
+            since = time.monotonic()
+            try:
+                answer = _post(f"{(url := self.url)}/v1/chat/completions", body)
+            except (BadAnswer, Overfull):
+                raise
+            except LlmError:
+                if not self._again(url or ""):
+                    raise
+                answer = _post(f"{self.url}/v1/chat/completions", body)
+            return answer, time.monotonic() - since
+
+
+def _tokens(text: str) -> int:
+    """How many tokens a text has, at most."""
+    latin = sum(map(str.isascii, text))
+    return len(text) - latin + latin // LATIN_PER_TOKEN
 
 
 def together[A, B](do: Callable[[A], B], questions: Sequence[A], tick: Tick | None = None) -> list[B]:
@@ -311,7 +369,9 @@ def _post(url: str, body: dict) -> dict:
         with urllib.request.urlopen(request, timeout=ANSWER_TIMEOUT_S) as r:
             return json.loads(r.read())
     except urllib.error.HTTPError as e:
+        said = e.read().decode(errors="replace")[:400]
         refused = BadAnswer if e.code < 500 else LlmError  # (the question's fault, or the server's)
-        raise refused(f"the model refused the question: {e.read().decode(errors='replace')[:400]}") from e
+        refused = Overfull if OVERFULL in said else refused
+        raise refused(f"the model refused the question: {said}") from e
     except (urllib.error.URLError, OSError) as e:
         raise LlmError(f"the model doesn't answer: {e}") from e

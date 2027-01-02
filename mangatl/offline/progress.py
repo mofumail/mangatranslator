@@ -28,6 +28,7 @@ from mangatl.common.log import log_message, show_on
 STEPS = {
     "draft": ("Draft the pages", 53),
     "start the model": ("Start the model", 5),
+    "stories": ("Find the stories", 5),
     "meet": ("Meet the characters", 9),
     "look": ("Look at each page", 46),
     "notes": ("Write the notes", 33),
@@ -59,10 +60,10 @@ class Step:
     stopped: bool = False  # before its end
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
-    def add(self, now: str = "") -> None:
-        """One page more is done. From any thread."""
+    def add(self, now: str = "", pages: float = 1) -> None:
+        """So many pages more are done. From any thread."""
         with self._lock:
-            self.at(self.done + 1, now=now)
+            self.at(self.done + pages, now=now)
 
     def at(self, done: float, total: int | None = None, now: str = "") -> None:
         self.done, self.total, self.now = done, total or self.total, now or self.now

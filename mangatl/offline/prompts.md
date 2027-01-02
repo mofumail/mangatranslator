@@ -1,3 +1,29 @@
+## stories
+
+You sort the pages of a manga collection: many short stories one after the other, by one artist or by several. You
+see some pages in their order (left to right, row by row, each under its number). Say for each page whether it goes
+on with the story of the page before it, or begins another.
+
+A new story has other people, often another setting, sometimes another way of drawing; it usually opens with a title
+page: a big title, the artist's name, one large picture. Before it there is often an end (終, END, おわり), an
+afterword or an empty page. Another scene, a flashback, a chapter heading within the same story or somebody new
+coming in is not a new story when the main people go on.
+- `shows`: who and what is on it, in at most eight words.
+- `is`: "goes on", "begins" (the first page of another story), or "between" (a cover, contents, an advert, an
+  afterword, an empty page).
+
+## border
+
+You sort the pages of a manga collection: stories one after the other, by one artist or by several. You see pages in
+their order, left to right, each under its number. Somebody thinks that another story begins among them; often it is
+only a new chapter or a new scene of the same one.
+- `first_pages`: the main people on the first image: hair, clothes, age, and the setting, in a few words.
+- `last_pages`: the same for the last image.
+- `same`: who of them is on both, in a few words; "nobody" when the people are others.
+- `begins`: the first page of the other story (its cover or title page, or the page before that if the story has
+  started there already); "none" when it is one story: the same people go on, even in another chapter, other clothes
+  or another place.
+
 ## cast
 
 You look through a manga chapter and list who is in it, by looks. Each image has some of its pages side by side, to

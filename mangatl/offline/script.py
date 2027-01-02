@@ -12,6 +12,7 @@ import json
 import re
 from collections import Counter
 from collections.abc import Iterable, Iterator, Sequence
+from copy import deepcopy
 from difflib import SequenceMatcher
 from functools import cache
 from itertools import pairwise
@@ -93,7 +94,7 @@ def _short(read: str) -> dict[str, Any]:
     return {"type": "string", "maxLength": 2 * len(read) + 8}
 
 
-def _object(**properties: Any) -> dict[str, Any]:
+def object_of(**properties: Any) -> dict[str, Any]:
     return {
         "type": "object",
         "properties": properties,
@@ -107,19 +108,19 @@ def _list(item: dict, most: int | None = None) -> dict[str, Any]:
 
 
 def _line(**properties: Any) -> dict[str, Any]:
-    return _object(line={"type": "integer"}, **properties)
+    return object_of(line={"type": "integer"}, **properties)
 
 
-NOTES = _object(
+NOTES = object_of(
     story=TEXT,
-    people=_list(_object(name=TEXT, japanese=TEXT, labels=_list(TEXT), pronoun=TEXT, voice=TEXT)),
-    terms=_list(_object(japanese=TEXT, english=TEXT)),
+    people=_list(object_of(name=TEXT, japanese=TEXT, labels=_list(TEXT), pronoun=TEXT, voice=TEXT)),
+    terms=_list(object_of(japanese=TEXT, english=TEXT)),
 )
-REWRITES = _object(rewrites=_list(_line(now=TEXT, why=TEXT, text=TEXT)))
+REWRITES = object_of(rewrites=_list(_line(now=TEXT, why=TEXT, text=TEXT)))
 
 
 def _numbered(numbers: Iterable[int], item: dict) -> dict[str, Any]:
-    return _object(**{str(n): item for n in numbers})
+    return object_of(**{str(n): item for n in numbers})
 
 
 # --- looking at the pages -------------------------------------------------------------------------
@@ -129,7 +130,7 @@ def meet(llm: Asks, images: Sequence[Image.Image], lines: list[Line], cast: dict
     known = "\n".join(f"- {label}: {looks}" for label, looks in cast.items())
     question = f"# Known from the pages before (leave them out)\n{known}\n\n" if known else ""
     question += f"# The script\n{_script(lines, {}, room=False)}"
-    shape = _object(people=_list(_object(label=TEXT, looks=TEXT), CAST_MOST))
+    shape = object_of(people=_list(object_of(label=TEXT, looks=TEXT), CAST_MOST))
     answer = llm.ask(prompt("cast"), question, shape, images, max_tokens=_tokens(CAST_MOST))
     for person in answer["people"]:
         if person["label"].strip():
@@ -146,11 +147,11 @@ def look(llm: Asks, image: Image.Image, lines: list[Line], cast: dict[str, str],
     question = f"# The people\n{people}\n\n# Said just before\n"
     question += "\n".join(line.source for line in before) or "(the story starts here)"
     question += f"\n\n# The texts of this page\n{texts or '(none)'}"
-    about = _object(
+    about = object_of(
         speaker={"type": "string", "enum": [*cast, SOMEBODY_ELSE, NOBODY]},
         kind={"type": "string", "enum": list(KINDS)},
     )
-    shape = _object(scene=TEXT, texts=_object(**{line.region: about for line in lines}))
+    shape = object_of(scene=TEXT, texts=object_of(**{line.region: about for line in lines}))
     answer = llm.ask(prompt("look"), question, shape, [image], max_tokens=_tokens(len(lines)))
     for line in lines:
         told = answer["texts"][line.region]
@@ -176,15 +177,15 @@ def read_close(llm: Asks, image: Image.Image, lines: list[Line], scene: str) -> 
     for x in lines:
         rows.append(f"{x.region}: " + " or ".join(filter(None, (x.source, x.alt))))
         japanese = _short(max(x.source, x.alt or "", key=len))
-        shapes[x.region] = _object(japanese=japanese)
+        shapes[x.region] = object_of(japanese=japanese)
         if _effect(x):
             listed = choices[x.region][:MAX_CHOICES]
             rows[-1] += f" (one of: {', '.join(listed)})" if listed else ""
             choice = {"type": "string", "enum": [*listed, NONE_OF_THESE]}
             english = {"type": "string", "maxLength": MAX_EFFECT}
-            shapes[x.region] = _object(japanese=japanese, choice=choice, english=english)
+            shapes[x.region] = object_of(japanese=japanese, choice=choice, english=english)
     question = f"# The page\n{scene}\n\n# What the machine read\n" + "\n".join(rows)
-    answer = llm.ask(prompt("close"), question, _object(**shapes), [image], max_tokens=_tokens(len(lines)))
+    answer = llm.ask(prompt("close"), question, object_of(**shapes), [image], max_tokens=_tokens(len(lines)))
     for line in lines:
         told = answer[line.region]
         seen = told["japanese"].strip()
@@ -241,7 +242,7 @@ def take_notes(
 ) -> dict[str, Any]:
     """The story, the people (name, labels, pronoun, voice) and the terms of the chapter, a section at a time; `known`: what there is already (an earlier chapter's), which stands. Names and terms the
     script doesn't have are left out: a model likes to add what it knows of a series."""
-    notes = {"story": "", "people": list(known.get("people", [])), "terms": list(known.get("terms", []))}
+    notes = {"story": "", **deepcopy({k: known.get(k, []) for k in ("people", "terms")})}
     for mine in batches(lines, SECTION_LINES):
         question = f"# What you noted before\n{notes_text(notes, None) or '(nothing)'}\n\n"
         seen = "\n".join(f"- {name}: {looks}" for name, looks in cast.items())
@@ -347,7 +348,7 @@ def who_says(llm: Asks, lines: list[Line], notes: dict[str, Any]) -> list[str]:
         for n, line in enumerate(batch, 1):
             rows += [f"## Page {line.page}"] if line.page != page else []
             rows, page = [*rows, f"{n}. {line.source}"], line.page
-        answers = _object(means=TEXT, proof=TEXT, who={"type": "string", "enum": names or [""]})
+        answers = object_of(means=TEXT, proof=TEXT, who={"type": "string", "enum": names or [""]})
         question = f"# Notes\n{notes_text(notes, batch)}\n\n# The lines\n" + "\n".join(rows)
         try:
             shape = _numbered(range(1, len(batch) + 1), answers)
@@ -415,7 +416,7 @@ def proofread(llm: Asks, lines: list[Line], scenes: dict[str, str], notes: dict[
     for section in batches(lines, SECTION_LINES):
         numbers = {id(line): n for n, line in enumerate(section, 1)}
         # (without a limit it is tempted to go through all of them)
-        shape = _object(misread=_list(_line(japanese=TEXT), len(section) // MISREAD_LINES + 1))
+        shape = object_of(misread=_list(_line(japanese=TEXT), len(section) // MISREAD_LINES + 1))
         question = f"# Notes\n{notes_text(notes, section)}\n\n# The script\n"
         question += _script(section, scenes, numbers, room=False)
         try:

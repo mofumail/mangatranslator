@@ -10,6 +10,9 @@ the same command goes on where a stopped run was, and the studio opens it to loo
 (studio.py --workspace <output>/.mangatl).
 
 For the next chapter, pass this one's names on: --glossary translated/chapter-01/glossary.json
+
+A folder of more than 24 pages may be a collection of stories: where each begins is found, and every one
+is translated by itself. They are listed in <output>/stories.txt, to be corrected if one is wrong.
 """
 
 import argparse
@@ -82,6 +85,10 @@ def main() -> int:
     (output / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=1))
     left = sum(len(regions) for regions in report["left"].values())
     print(f"{len(report['pages'])} pages in {output} ({sum(report['seconds'].values()) / 60:.1f} min)")
+    if len(report["stories"]) > 1:
+        print(
+            f"{len(report['stories'])} stories; is one cut wrong? Correct {output / 'stories.txt'}, run again"
+        )
     print(f"{len(report['fixed'])} lettering problems fixed, {left} left, {len(report['blank'])} texts blank")
     for page, error in report["errors"].items():
         print(f"not drafted: {page}: {error}", file=sys.stderr)
