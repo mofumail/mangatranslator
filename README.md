@@ -81,7 +81,7 @@ al., AAAI 2021; CC BY-NC 4.0): *Tojime no Siora*, `eval/in/tojime_no_siora/`.
    export_project          ──►        script.md, .cbz, what's still unresolved
 ```
 
-No language model runs in the studio. Everything that needs judgment is left to the agent:
+No language model runs in the studio (but for the [offline mode](#offline-mode-no-agent)). Everything that needs judgment is left to the agent:
 translation, voice, names, which lettering a bubble calls for, whether a detection is really text,
 and whether a page reads well. The studio does what models do reliably (detection, inpainting, OCR)
 and reports exact measurements back, so the agent never has to guess whether its text fits.
@@ -121,6 +121,51 @@ turn (7k tokens started like this; 52k in an everyday session with plugins and o
 so start it as above rather than in your everyday session; `--strict-mcp-config --mcp-config <config with mangatl-studio>` keeps your
 other MCP servers out of it too. [`eval/usage.py`](eval/usage.py) reports what a run cost from Claude
 Code's transcripts (advisor calls apart).
+
+## Offline mode: no agent
+
+`offline.py` takes a folder of pages and writes the finished ones to another, with no agent, no MCP client and
+no network:
+
+```bash
+uv run python offline.py raws/chapter-06 translated/chapter-06
+uv run python offline.py raws/chapter-07 translated/chapter-07 --glossary translated/chapter-06/glossary.json
+```
+
+The studio's part is the same code; a local model (Gemma 4 12B with its vision projector, run by llama.cpp,
+all of it on the same card) does the reading and writing, and measured rules do the judging:
+
+| Agents | Offline |
+|---|---|
+| translator reads the pages | **meet**: the model looks through the whole chapter and lists who is in it; **look**: then each page: what happens, who of them speaks and what each text is; texts the OCR passes disagree on are read again close up |
+| glossary and notes | **notes**: the story, the people and how they talk, the terms; then the script is proofread with them, and speakers corrected where the words prove who it is ("my attack") |
+| translator writes the script | **translate**: page after page, with what came before in view. A line that breaks a rule (left in Japanese, cut short, a name not as in the glossary, a comment) goes back with the reason, up to `--retries` times |
+| sound effects | a table of some 670 effects ([`effects.py`](mangatl/offline/effects.py)), also used to correct misread ones |
+| editor | **edit**: the English as a whole, stiff lines rewritten |
+| critic | what the studio measures: small, crossing its outline, covering other text, off the page, lettered too quietly |
+| letterers | each of these has its remedies (padding, hyphens, size, a move, a bigger box); every one is rendered and the best kept. Where none helps, the model writes shorter words, up to `--retries` rounds |
+
+Beside the pages it writes `script.md`, `glossary.json` and `report.json` (what was fixed, what is left). A
+stopped run goes on where it was with the same command, and its project opens in the studio, to look at or to
+touch up: `uv run python studio.py --workspace translated/chapter-06/.mangatl`.
+
+It needs `llama-server` in `bin/llama.cpp/` and three files in `models/llm/`, from
+[unsloth/gemma-4-12B-it-qat-GGUF](https://huggingface.co/unsloth/gemma-4-12B-it-qat-GGUF): the weights
+(`gemma-4-12B-it-qat-UD-Q4_K_XL.gguf`, 6.4 GB), the vision projector (`mmproj-F16.gguf`) and the small model
+that guesses ahead for it (`mtp-gemma-4-12B-it.gguf`, 0.2 GB: more than twice the speed). `--model` takes another
+one ([`llm.py`](mangatl/offline/llm.py)) or any `.gguf`, `--llm-url` a server that runs already.
+
+Measured on an RTX 4070 Ti (12 GB):
+
+- a 16-page chapter from nothing in 3.7 minutes (14 s a page), 53 s of it drafting; 18 drafted pages translated and
+  lettered in 2.4 minutes. Nothing is paid per page.
+- lettering close to the agents': of 18 pages, 2 texts were left smaller than they should be; of the other 16, 5.
+- who says a line as the agents had it for 94 of 116 (a man and the demon he turns into counted as one; the
+  slower 26B model: 103). Where it isn't, the line is mostly right all the same, in
+  the wrong voice.
+- the English is plain and mostly right, below the agents' in two things: idioms ("ついてねえ", "no luck", came
+  out as "I'm not being helpful") and, now and then, whose "his" or "your" it is. Read `script.md` once
+  before you publish a chapter; what needs a better line can be changed in the studio.
 
 ## The tools
 
@@ -225,9 +270,7 @@ Not yet possible:
 
 The agent reports these as it meets them.
 
-The project started as a fully local batch translator (Gemma via llama.cpp behind a CLI and a web
-reader). That path is gone: the agent translates, and a local model can still drive the studio
-through any open-source MCP agent.
+A local model can also drive the studio through any open-source MCP agent.
 
 ## Development
 
@@ -248,10 +291,13 @@ meant to alter output.
 
 ```
 studio.py             entry point: MCP server + inspector UI
+offline.py            entry point: a folder in, finished pages out, no agent
 mangatl/settings.py   the settings (`--set`) and the default style sheet
 mangatl/studio/       tools.py (MCP tools), workspace.py (projects: drafts, edits, renders), book.py
                       (a project's files, claims, reviews, notes, glossary), report.py (what agents
                       are told), images.py (what they are shown), web.py + static/ (UI), playbook.md
+mangatl/offline/      run.py (the steps), script.py (what the model is asked), prompts.md, words.py (rules for a
+                      line), effects.py (sound effects), lettering.py (remedies), llm.py (llama.cpp)
 mangatl/pipeline/     draft.py (a file drafted, long strips cut into sections), work.py (a stored
                       page loaded to work on), regions.py (regions edited by hand)
 mangatl/detect/       bubbles, text on the art, tilt, panels and reading order

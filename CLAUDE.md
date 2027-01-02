@@ -3,7 +3,8 @@
 A manga translation studio driven by agents. `studio.py` runs a local server (UI on 7870, MCP at
 `/mcp`): it drafts pages (detect, clean, OCR, size the lettering), and an agent (e.g. a separate
 Claude Code instance with the MCP added) translates and letters them. The agent-side workflow is
-`mangatl/studio/playbook.md`. No LLM runs in this codebase.
+`mangatl/studio/playbook.md`. No LLM runs in the studio. `offline.py` is the exception: a folder in, finished
+pages out, with a local model (llama.cpp) in place of the agents (`mangatl/offline/`, below).
 
 ## How we work
 - Incremental, per run: the user runs the studio on a chapter with a separate Claude instance (kept
@@ -173,7 +174,38 @@ uv run python eval/rebuild_check.py eval/runs/X                                 
   older projects and runs unloadable, so take a new `ref` after settings changes.
 - The MCP SDK is v2 (`mcp.server.mcpserver.MCPServer`, not FastMCP); sync tools run in worker threads.
 
+## Offline mode (`offline.py`, `mangatl/offline/`)
+- It drives the studio's own code (`StudioProject`: draft, edit, `try_variants`) and adds only what agents did.
+  A change to drafting or lettering reaches it by itself; don't fork either for it.
+- The model (Gemma 4 12B, no thinking) is asked small questions whose answer is held to a JSON schema, and its
+  answers are checked by rules (`words.py`), a table (`effects.py`) or a render (`lettering.py`). Judge a change on a
+  chapter's whole script beside the agents' (`script.md`), not on one line.
+- Speed is all of the model on the card: the 12B with its draft model (MTP) writes 120 tokens a second, 230 over
+  four questions at once (`together`), against 40 for the 26B, which doesn't fit 12 GB at any quant (2-bit: 9.5 GB
+  and its context; slower than the 12B, and it mixed speakers up). `--fit` left some of it off the card (1.5x
+  slower), hence `-ngl 99`. Drafting leaves 334 MB of CUDA on the card, which ended a run from nothing when the
+  context was 16-bit: test on a folder that isn't drafted yet. A server that dies is started again, partly on the CPU.
+- Every answer has a `max_tokens` fitted to its question: the 12B runs in circles now and then (8,000 tokens, a minute).
+- Who speaks, as the agents had it on ch6 (116 lines, a man and the demon he turns into counted as one; the 26B: 103). Looking page by page and naming people as they come:
+  91 or 30, by luck, as two men got one label. So the chapter is looked through first, pages side by side
+  (`script.meet`), and its people are the choices for every page: 94 and 95. Tried and dropped: thinking (4,000-5,000
+  tokens and no answer, twice), a second look once the names are known, whom each name belongs to by its pages,
+  whether two speakers are one person in two shapes (it has the proof and says no: harmless, they talk the same way).
+- Looking, the model takes the nearest face for the speaker; reading the lines alone it knows who *must* have said
+  them but guesses where they don't tell. So words win only with proof (`script.who_says`: "my attack", a name
+  called, whose pronoun it is). That pass's literal reading of each line (`Line.means`) goes to the translator and the
+  editor: without it "his" and "your" were mixed up, and described ("asks why he is alive") it did the same.
+- Sound effects: read close up without a list, the model makes them up (ガッ as シュッ five times), and overrules
+  right reads. It chooses among look-alikes of what the OCR read (`effects.may_be`), and a read that is in the table
+  stands. The edit pass must quote the line it changes (`now`), or its rewrites slip to neighbours.
+- State is in `<output>/.mangatl/<project>/offline.json`, saved after each step: a stopped run goes on.
+  Delete the output folder to start over after changing a prompt.
+- One card: the studio's models are unloaded (`Engine.release`) before the language model loads, and it takes
+  about 9 GB. Don't run it beside the GPU tests or the harness.
+
 ## Layout
+- `mangatl/offline/`: run.py (the steps), script.py (what the model is asked), prompts.md, words.py, effects.py,
+  lettering.py (a problem's remedies, tried and kept when they measure better), llm.py (llama-server)
 - `mangatl/studio/`: tools.py (MCP tools: names, checks, what a result shows), workspace.py (projects:
   drafts, edits, renders with outcomes, export), book.py (a project's files without its pages:
   state, claims, reviews, notes, glossary, activity), report.py (what agents are told about a

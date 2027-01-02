@@ -1,0 +1,306 @@
+"""The local language model of the offline mode: a llama.cpp server of its own, started for a run and
+stopped after it, and questions to it that come back as JSON of a given shape.
+
+Every question carries a JSON schema the server holds the model to, so an answer always parses and
+has every line that was asked for: what it says is checked by the caller (mangatl.offline.words).
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import socket
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from PIL import Image
+
+from mangatl.common.log import log_message
+from mangatl.settings import ROOT
+from mangatl.studio.images import encode, fit
+
+BINARY = ROOT / "bin" / "llama.cpp" / "llama-server"
+LLM_DIR = ROOT / "models" / "llm"
+CONTEXT = 32768  # tokens, of all questions at once: one on a 40-page section's script, or AT_ONCE small ones
+AT_ONCE = 4  # questions answered side by side: twice the tokens a second of one after the other
+DRAFTED = 4  # tokens the draft model guesses ahead; four in five are right
+VRAM_MARGIN_MB = 1200  # left free on the card: the desktop's, and what an image takes to read
+START_TIMEOUT_S = 600  # 14 GB from a hard disk take two minutes
+READ_BYTES = 1 << 24
+ANSWER_TIMEOUT_S = 900
+ANSWER_TRIES, WARMER = 3, 0.3  # an answer that runs in circles is asked for again, this much freer
+DYING_S = 10  # until a server that stopped answering is gone, its last words written
+IMAGE_SIDE = 1568  # px: the longer side of a page as the model sees it...
+IMAGE_BATCH = 1536  # tokens: an image is read in one piece, and comes to some more than it is asked to
+IMAGE_TOKENS = 1120  # ...and in how many tokens: the most Gemma takes, for small faces and lettering
+
+
+class LlmError(RuntimeError):
+    """The model can't be started, or doesn't answer."""
+
+
+class BadAnswer(LlmError):
+    """The model answers, but this question with nothing that can be used: what it was asked for can
+    be done without."""
+
+
+@dataclass(frozen=True)
+class Weights:
+    gguf: str
+    mmproj: str | None  # the vision projector (None: it reads text only)
+    draft: str | None = None  # a small model that guesses its next tokens for it to check: 2.4x as fast
+
+
+MODELS = {
+    # all of it on a 12 GB card, which the larger ones aren't: 134 tokens a second against 40
+    "gemma-12b": Weights("gemma-4-12B-it-qat-UD-Q4_K_XL.gguf", "mmproj-F16.gguf", "mtp-gemma-4-12B-it.gguf"),
+    "gemma-26b": Weights("gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf", "gemma-4-26B-A4B-mmproj-F16.gguf"),
+    "qwen-35b": Weights("Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf", None),
+}
+
+
+@dataclass(frozen=True)
+class Files:
+    """The files of a model; what it can do without is None when it isn't there."""
+
+    gguf: Path
+    mmproj: Path | None = None
+    draft: Path | None = None
+
+    def read(self) -> None:
+        """Have the system keep them in memory, so that the server finds them there."""
+        for path in filter(None, (self.gguf, self.mmproj, self.draft)):
+            with open(path, "rb", buffering=0) as f:
+                while f.read(READ_BYTES):
+                    pass
+
+
+def files(name: str) -> Files:
+    """The files of a model in MODELS, or of a .gguf given by its path."""
+    known = MODELS.get(name)
+    gguf = LLM_DIR / known.gguf if known else Path(name).expanduser().resolve()
+    if not gguf.is_file():
+        raise LlmError(f"no model {gguf}; known: {', '.join(MODELS)}, or the path of a .gguf")
+    if known is None:
+        return Files(gguf)
+    mmproj, draft = (LLM_DIR / part if part else None for part in (known.mmproj, known.draft))
+    if mmproj and not mmproj.is_file():
+        log_message(f"No vision projector {mmproj}: the model won't see the pages", show=True)
+        mmproj = None
+    if draft and not draft.is_file():
+        log_message(f"No draft model {draft}: the model writes half as fast", show=True)
+        draft = None
+    return Files(gguf, mmproj, draft)
+
+
+def command(model: Files, port: int, whole: bool) -> list[str]:
+    """llama-server's command line. `whole`: all of it on the card; else as many layers as fit beside
+    VRAM_MARGIN_MB, the rest in memory (1.5x as slow for the few that --fit leaves out of a model that
+    would fit). No thinking, which costs minutes a page and doesn't translate better. Questions share
+    the context, and nothing of one is kept for the next: copying it took longer than reading it again.
+    The context is stored in 8 bits: 1.1 GB less, as fast, and room for what else is on the card."""
+    flags = f"-c {CONTEXT} -np {AT_ONCE} -kvu -fa on -b 2048 -ub {IMAGE_BATCH} --cache-ram 0"
+    flags += " -ctk q8_0 -ctv q8_0"
+    flags += " -ngl 99 --fit off" if whole else f" --fit on --fit-target {VRAM_MARGIN_MB}"
+    flags += " --reasoning off --no-webui"
+    size = str(IMAGE_TOKENS)
+    sees = ["--mmproj", str(model.mmproj), "--image-min-tokens", size, "--image-max-tokens", size]
+    drafts = ["-md", str(model.draft), "--spec-type", "draft-mtp", "--spec-draft-n-max", str(DRAFTED)]
+    return [
+        *(str(BINARY), "-m", str(model.gguf)),
+        *(sees if model.mmproj else ["--no-mmproj"]),
+        *(drafts if model.draft else []),
+        *("--host", "127.0.0.1", "--port", str(port)),
+        *flags.split(),
+    ]
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+@dataclass
+class Usage:
+    calls: int = 0
+    read: int = 0  # tokens
+    written: int = 0
+    seconds: float = 0.0
+
+
+@dataclass
+class Llm:
+    """A model to ask. `url`: an OpenAI-compatible server that is running already (then nothing is
+    started or stopped)."""
+
+    name: str
+    log: Path
+    url: str | None = None
+    sees: bool = True  # whether it can be shown images
+    usage: Usage = field(default_factory=Usage)
+    _process: subprocess.Popen | None = None
+    _lock: threading.Lock = field(default_factory=threading.Lock)
+    _starting: threading.Lock = field(default_factory=threading.Lock)
+
+    def warm(self) -> None:
+        """Start reading the weights from disk, while the card is still in use."""
+        if self.url is None:
+            threading.Thread(target=files(self.name).read, daemon=True).start()
+
+    def __enter__(self) -> Llm:
+        if self.url is None:
+            self._start()
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        if self._process is not None:
+            self._process.terminate()
+            try:
+                self._process.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                self._process.kill()
+                self._process.wait()
+            self._process = None
+
+    def _start(self) -> None:
+        if not BINARY.is_file():
+            raise LlmError(f"no llama-server at {BINARY}")
+        model = files(self.name)
+        self.sees = model.mmproj is not None
+        log_message(f"Starting {model.gguf.stem} (log: {self.log})", show=True)
+        since = time.monotonic()
+        self.log.unlink(missing_ok=True)
+        try:
+            # (one that has a draft model fits a 12 GB card, if little else is on it)
+            if model.draft is None or not self._up(model, whole=True):
+                if model.draft:
+                    log_message("The card is too full for all of the model: it will be slower", show=True)
+                if not self._up(model, whole=False):
+                    raise LlmError(f"llama-server stopped: see {self.log}")
+        except BaseException:
+            self.__exit__()
+            raise
+        log_message(f"{model.gguf.stem} ready in {time.monotonic() - since:.0f}s", show=True)
+
+    def _up(self, model: Files, whole: bool) -> bool:
+        """Start the server and wait for it; False: it stopped."""
+        port, since = free_port(), time.monotonic()
+        url = f"http://127.0.0.1:{port}"
+        with open(self.log, "a") as out:
+            self._process = subprocess.Popen(command(model, port, whole), stdout=out, stderr=out)
+        while not _healthy(url):
+            if self._process.poll() is not None:
+                return False
+            if time.monotonic() - since > START_TIMEOUT_S:
+                raise LlmError(f"llama-server isn't ready after {START_TIMEOUT_S} s: see {self.log}")
+            time.sleep(0.5)
+        self.url = url
+        return True
+
+    def _again(self, url: str) -> bool:
+        """Start a server that died (the card ran full) with less of the model on the card. Whether
+        there is one to ask now, in place of the one at `url`."""
+        with self._starting:
+            if self.url != url:  # (another question saw to it)
+                return True
+            try:
+                if self._process is None or self._process.wait(timeout=DYING_S) is None:
+                    return False
+            except subprocess.TimeoutExpired:  # it lives: the question failed for another reason
+                return False
+            log_message("The model's server stopped: started again, with less of it on the card", show=True)
+            return self._up(files(self.name), whole=False)
+
+    def ask(
+        self,
+        system: str,
+        question: str,
+        schema: dict[str, Any],
+        images: Sequence[Image.Image] = (),
+        temperature: float = 0.0,
+        max_tokens: int = 8192,
+    ) -> Any:
+        """The model's answer, as data of `schema`. A higher temperature for a question asked again:
+        at 0 it says the same. BadAnswer when it can't give one."""
+        content: list[dict] = [
+            {"type": "image_url", "image_url": {"url": _data_url(fit(image, IMAGE_SIDE))}}
+            for image in (images if self.sees else ())
+        ]
+        body = {
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": [*content, {"type": "text", "text": question}]},
+            ],
+            "top_p": 0.95,
+            "max_tokens": max_tokens,
+            "response_format": {"type": "json_schema", "json_schema": {"name": "answer", "schema": schema}},
+            "chat_template_kwargs": {"enable_thinking": False},
+            "cache_prompt": True,
+        }
+        for n in range(ANSWER_TRIES):
+            text, whole = self._answer({**body, "temperature": temperature + WARMER * n})
+            try:
+                if whole:
+                    return json.loads(text)
+            except (json.JSONDecodeError, TypeError):
+                pass
+            log_message(f"An answer of no use ({'not JSON' if whole else 'cut off'}): {text!r:.200}")
+        raise BadAnswer(f"no usable answer in {ANSWER_TRIES} tries")
+
+    def _answer(self, body: dict) -> tuple[str, bool]:
+        """What the model says, and whether it came to an end within its tokens."""
+        since = time.monotonic()
+        try:
+            answer = _post(f"{(url := self.url)}/v1/chat/completions", body)
+        except BadAnswer:
+            raise
+        except LlmError:
+            if not self._again(url or ""):
+                raise
+            answer = _post(f"{self.url}/v1/chat/completions", body)
+        told, choice = answer.get("usage") or {}, answer["choices"][0]
+        with self._lock:
+            self.usage.calls += 1
+            self.usage.read += told.get("prompt_tokens", 0)
+            self.usage.written += told.get("completion_tokens", 0)
+            self.usage.seconds += time.monotonic() - since
+        return choice["message"]["content"], choice.get("finish_reason") != "length"
+
+
+def together[A, B](do: Callable[[A], B], questions: Sequence[A]) -> list[B]:
+    """What `do` gives for each, in their order, asked side by side: for what doesn't build on each other."""
+    with ThreadPoolExecutor(AT_ONCE) as pool:
+        return list(pool.map(do, questions))
+
+
+def _data_url(image: Image.Image) -> str:
+    return "data:image/jpeg;base64," + base64.b64encode(encode(image, quality=90)).decode()
+
+
+def _healthy(url: str) -> bool:
+    try:
+        with urllib.request.urlopen(f"{url}/health", timeout=2) as r:
+            return r.status == 200
+    except (urllib.error.URLError, OSError):
+        return False
+
+
+def _post(url: str, body: dict) -> dict:
+    request = urllib.request.Request(url, json.dumps(body).encode(), {"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=ANSWER_TIMEOUT_S) as r:
+            return json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        refused = BadAnswer if e.code < 500 else LlmError  # (the question's fault, or the server's)
+        raise refused(f"the model refused the question: {e.read().decode(errors='replace')[:400]}") from e
+    except (urllib.error.URLError, OSError) as e:
+        raise LlmError(f"the model doesn't answer: {e}") from e

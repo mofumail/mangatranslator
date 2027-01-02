@@ -245,6 +245,10 @@ class Engine:
     def close(self) -> None:
         """Stop the jobs, then unload every model."""
         self.jobs.close()
+        self.release()
+
+    def release(self) -> None:
+        """Unload every idle model: the device is for something else now."""
         with self._lock:
             for m in [m for m, e in self._loaded.items() if e.users == 0]:
                 self._unload(m)

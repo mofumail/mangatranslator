@@ -447,36 +447,53 @@ class StudioProject(Book):
             self.edited(page_id, used + under, art=True)
         return {**_only(info, new), "replaced": replaced, "cleaned": cleaned}
 
-    def preview(self, page_id: str, region_id: str, variants: list[dict]) -> tuple[Image.Image, list[dict]]:
-        """Render up to MAX_PREVIEWS variants ({"text", "style"}: the style merges into the region's
-        own) of one region without keeping any; returns them side by side, and their outcomes."""
+    def _trials(
+        self, page_id: str, region_id: str, variants: Sequence[dict]
+    ) -> Iterator[tuple[WorkPage, Image.Image, dict[str, dict]]]:
+        """The page rendered with each variant ({"text", "style"}: the style merges into the region's
+        own) of one region, and every region's outcome in it. Nothing is kept."""
         self.drafted(page_id)
-        if not variants:
-            raise StudioError("give at least one variant ({text, style})")
-        crops, results = [], []
         with self._locks[self.file_of(page_id)]:
             w = self.work(page_id)
             ids = [r.id for r in w.regions]
             if region_id not in ids:
                 raise StudioError(f"no translatable region {region_id} on {page_id}; its regions: {ids}")
             region = w.page.region(region_id)
-            for n, variant in enumerate(variants[:MAX_PREVIEWS], 1):
+            for variant in variants:
                 r = replace(
                     region,
                     translation=str(variant.get("text", region.translation)).strip(),
                     style=self._merged_style(region, variant.get("style") or {}),
                 )
                 page = replace(w.page, regions=[r if other is region else other for other in w.regions])
-                image, outcomes = render(replace(w, page=page))
-                o = outcomes[region_id]
-                tried = {"translation": r.translation, "kind": r.kind, **o}
-                problem = problem_of(tried, o, w.page.dialogue_size)
-                measured = {k: v for k, v in o.items() if k not in FLAGS}
-                hint = hint_of(tried, o, bool(problem))
-                results.append({"variant": n, **measured, "problem": problem, "hint": hint})
-                shown = [r.bbox, o.get("text_box"), r.style and r.style.box]
-                crops.append(crop_around(image, [b for b in shown if b]))
+                tried = replace(w, page=page)
+                yield tried, *render(tried)
+
+    def preview(self, page_id: str, region_id: str, variants: list[dict]) -> tuple[Image.Image, list[dict]]:
+        """Up to MAX_PREVIEWS variants of one region (_trials), side by side, and their outcomes."""
+        if not variants:
+            raise StudioError("give at least one variant ({text, style})")
+        crops, results = [], []
+        trials = self._trials(page_id, region_id, variants[:MAX_PREVIEWS])
+        for n, (w, image, outcomes) in enumerate(trials, 1):
+            r, o = w.page.region(region_id), outcomes[region_id]
+            problem, hint = _judged(w, r, o)
+            measured = {k: v for k, v in o.items() if k not in FLAGS}
+            results.append({"variant": n, **measured, "problem": problem, "hint": hint})
+            shown = [r.bbox, o.get("text_box"), r.style and r.style.box]
+            crops.append(crop_around(image, [b for b in shown if b]))
         return side_by_side(crops, [str(r["variant"]) for r in results]), results
+
+    def try_variants(self, page_id: str, region_id: str, variants: Sequence[dict]) -> list[dict]:
+        """How each variant of one region (_trials) would come out: its outcome, `problem` and `hint`,
+        and under `others` what is plainly wrong with the page's other regions then."""
+        results = []
+        for w, _, outcomes in self._trials(page_id, region_id, variants):
+            judged = {r.id: _judged(w, r, outcomes[r.id]) for r in w.regions if not r.dismissed}
+            problem, hint = judged.pop(region_id)
+            others = {rid: wrong for rid, (found, _) in judged.items() if (wrong := plainly_wrong(found))}
+            results.append({**outcomes[region_id], "problem": problem, "hint": hint, "others": others})
+        return results
 
     # ------------------------------------------------------------------ style sheet
     def style_sheet(self) -> dict:
@@ -841,6 +858,13 @@ def region_info(w: WorkPage, r: Region, order: int, o: dict, linked: list[str]) 
     if hint := hint_of(region, o, bool(problem)):
         region["hint"] = hint
     return region
+
+
+def _judged(w: WorkPage, r: Region, o: dict) -> tuple[str | None, str | None]:
+    """The problem and the hint of a region's outcome."""
+    told = {"translation": r.translation, "kind": r.kind, **o}
+    problem = problem_of(told, o, w.page.dialogue_size)
+    return problem, hint_of(told, o, bool(problem))
 
 
 def bubble_shape(mask: np.ndarray | None) -> str | None:
